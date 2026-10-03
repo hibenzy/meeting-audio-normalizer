@@ -2556,7 +2556,7 @@ GUI Visual Acceptance
 
 本机 0.4.3 验证结果：Debug/Release 构建通过，两套 CTest 均 6/6，Release CLI `self-test` 通过。Release GUI 几何矩阵在统一 Per-Monitor DPI V2 坐标上下文下通过，覆盖默认、高级、诊断、受限尺寸、最大化/还原和合成 125%/150% 最小跟踪尺寸；所有可见子控件无矩形相交或客户区越界，窗口留在工作区。合成 150% 不等于真实 150% 视觉验收。设备级 `tools/validate_phase1.ps1` 此前已通过：WASAPI 会话音量闭环及原音量（40%）恢复成功。当前桌面自动化接口不能提供原生截图，因此截图人工检查、真实 150% DPI 和多显示器拖动仍未完成。
 
-0.4.3 Release/CTest 复核通过；版本包已在本地生成，ZIP 内 GUI、解压目录 GUI 与 Release 构建产物的 SHA-256 一致。提交并推送后再更新此项为远端已发布。真实 150% DPI、多显示器交互和主观截图检查仍为 0.4.x UI/UX 阶段的未完成验收风险；首次运行向导按既定决定继续 Deferred：
+0.4.3 Release/CTest 复核通过；版本包内 GUI、解压目录 GUI 与 Release 构建产物的 SHA-256 一致。提交 `c445eeb` 已推送至 Git 服务器 `main`，本地与远端同步。真实 150% DPI、多显示器交互和主观截图检查仍为 0.4.x UI/UX 阶段的未完成验收风险；首次运行向导按既定决定继续 Deferred：
 
 ```text
 GUI Visual Acceptance
