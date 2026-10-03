@@ -2768,3 +2768,12 @@ powershell -ExecutionPolicy Bypass -File .\tools\validate_phase1.ps1 `
 1. 用上述 Release GUI 检查普通/最大化下高级设置的三条轨道及会话音量条；反馈仍有误时附新截图及分辨率/缩放比例。
 2. 有相应显示器/端点时补验真实 100%、150%、多显示器及 5.1/7.1；没有硬件时明确保留为未覆盖项。
 3. 不改变架构边界或正式 0.4.4 包；只有在需要正式交付时另行更新版本号、生成包并核验哈希。
+
+---
+
+# 79. 2026-10-04 最大化指标卡空间利用调整
+
+- 最大化绘图区的 6 张指标卡原先每张宽度上限为 220 个逻辑像素；在 1920×1080、100% 缩放下会留下不必要的水平空白。上限提高至 320，卡片仍由网格按实际绘图区宽度计算，不改变控件布局或用户设置。
+- 1920 逻辑像素宽时每卡约 304 px，卡片总宽约 1884 px；1536 逻辑像素宽（1920 屏幕的 125% 缩放）时每卡约 240 px，网格仍贴合可用宽度。
+- 新的隔离 Release 构建目录 `build-vs-release-layout` 已完整构建；Release CTest 6/6 通过，CLI `self-test` 通过。
+- 当前旧版 Release GUI 窗口仍开着，布局验证脚本会拒绝同名进程以免错误附着；未关闭该窗口，因此本轮没有对新卡片宽度重跑几何脚本。原生截图通道仍返回 `FrameArrived timed out: timed out waiting on channel`。新版本 GUI 位于 `build-vs-release-layout/Release/meeting_normalizer_gui.exe`，待窗口退出后再运行几何矩阵并做目视复核。

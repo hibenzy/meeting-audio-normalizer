@@ -1904,7 +1904,7 @@ void GuiApp::DrawVisualization(HDC hdc) {
     const int cardWidth = std::clamp(
         (areaWidth - 32 - (cardColumns - 1) * cardGap) / cardColumns,
         100,
-        220);
+        320);
     const int graphStart = cardTop + cardRows * (cardHeight + 5) + 8;
     const int nominalGraphHeight = 195;
     const int availableGraphHeight = areaHeight - graphStart - 16;
