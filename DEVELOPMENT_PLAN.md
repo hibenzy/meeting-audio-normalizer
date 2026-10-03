@@ -2558,7 +2558,7 @@ GUI Visual Acceptance
 
 本机 0.4.4 验证结果：Debug/Release 构建通过，两套 CTest 均 6/6，Release CLI `self-test` 通过。GUI 几何矩阵在统一 Per-Monitor DPI V2 坐标上下文下通过，覆盖默认窄宽度 700/640/500、高级、诊断、受限尺寸、最大化/还原，以及模拟 125%/150% `WM_DPICHANGED` 后的实际控件矩形；所有可见子控件无矩形相交或客户区越界，窗口留在工作区。合成 DPI 不等于真实 DPI 视觉验收。设备级 `tools/validate_phase1.ps1` 此前已通过：WASAPI 会话音量闭环及原音量（40%）恢复成功。当前桌面自动化接口不能提供原生截图，因此截图人工检查、真实 150% DPI 和多显示器拖动仍未完成。
 
-0.4.4 发布包已生成并验证；包内 GUI、解压目录 GUI 与 Release 构建产物 SHA-256 一致（GUI `B157F489C2587DB131A22C439D4DF00137D1D32149874CFBF57DA578270EA9F4`，ZIP `F9B9E12D2280EDC076B178194695FF2FC9898C1BA96126437408B78B0427F4F0`）。远端发布状态在推送完成后记录。真实 150% DPI、多显示器交互和主观截图检查仍为 0.4.x UI/UX 阶段的未完成验收风险；首次运行向导按既定决定继续 Deferred：
+0.4.4 发布包已生成并验证；包内 GUI、解压目录 GUI 与 Release 构建产物 SHA-256 一致（GUI `B157F489C2587DB131A22C439D4DF00137D1D32149874CFBF57DA578270EA9F4`，ZIP `F9B9E12D2280EDC076B178194695FF2FC9898C1BA96126437408B78B0427F4F0`）。发布提交 `8cbdfeb` 已推送到 Git 服务器 `main`。真实 150% DPI、多显示器交互和主观截图检查仍为 0.4.x UI/UX 阶段的未完成验收风险；首次运行向导按既定决定继续 Deferred：
 
 ```text
 GUI Visual Acceptance
