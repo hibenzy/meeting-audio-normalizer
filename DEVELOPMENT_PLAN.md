@@ -2794,7 +2794,8 @@ powershell -ExecutionPolicy Bypass -File .\tools\validate_phase1.ps1 `
 - `build-vs-release-layout` Release 与 Debug 全量构建成功；两种配置 CTest 均 6/6 通过。
 - Release CLI `self-test` 通过。
 - 对紧凑轨道行/条带几何进行 3–2000 逻辑像素高度穷举，1998 个高度均产生三条互不重叠且位于各自行单元内的轨道；绘图区外溢由 GDI 裁剪限制。
-- 代码级布局矩阵与截图验收尚未重跑：本机 PID 16700 的窗口仍由旧文件 `build-vs-release/Release/meeting_normalizer_gui.exe` 运行；新版与旧版共用 `Local\MeetingAudioNormalizer.SingleInstance`，启动新版只会唤前旧窗口。该进程保持未终止，避免在未知均衡状态时强制退出而漏掉会话音量恢复。Computer Use 原生截图通道此前持续超时。
+- 代码级布局矩阵与截图验收尚未重跑：本机 PID 16700 的窗口仍由旧文件 `build-vs-release/Release/meeting_normalizer_gui.exe` 运行；新版与旧版共用 `Local\MeetingAudioNormalizer.SingleInstance`，启动新版只会唤前旧窗口。该进程保持未终止，避免在未知均衡状态时强制退出而漏掉会话音量恢复。
+- 2026-10-04 再次枚举到唯一的旧版 GUI 窗口，但两次 `get_window_state` 分别返回 `FrameArrived timed out: timed out waiting on channel` 与 `window capture timed out: timed out waiting on channel`。按 Computer Use 恢复规则停止本轮 UI 操作；未点击任何控件，也未假设均衡状态。
 
 ## 下一步与验收边界
 
