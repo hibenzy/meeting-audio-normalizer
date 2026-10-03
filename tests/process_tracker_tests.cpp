@@ -1,3 +1,7 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+
 #include "meeting_audio/process_tracker.h"
 
 #include <Windows.h>
@@ -24,10 +28,10 @@ void TestSyntheticTree() {
     std::vector<DWORD> tree;
     assert(ProcessTracker::BuildProcessTree(processes, 10, &tree));
     assert(tree.size() == 4);
-    assert(std::find(tree.begin(), tree.end(), 10) != tree.end());
-    assert(std::find(tree.begin(), tree.end(), 20) != tree.end());
-    assert(std::find(tree.begin(), tree.end(), 30) != tree.end());
-    assert(std::find(tree.begin(), tree.end(), 50) != tree.end());
+    assert(std::find(tree.begin(), tree.end(), DWORD{10}) != tree.end());
+    assert(std::find(tree.begin(), tree.end(), DWORD{20}) != tree.end());
+    assert(std::find(tree.begin(), tree.end(), DWORD{30}) != tree.end());
+    assert(std::find(tree.begin(), tree.end(), DWORD{50}) != tree.end());
     assert(!ProcessTracker::BuildProcessTree(processes, 99, &tree));
     assert(ProcessTracker::PathsEqual(
         L"C:\\Users\\Test\\Zoom.exe",

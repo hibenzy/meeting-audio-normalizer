@@ -1,6 +1,11 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+
 #include "meeting_audio/level_analyzer.h"
 
 #include <audioclient.h>
+#include <ksmedia.h>
 
 #include <cassert>
 #include <cmath>
@@ -52,6 +57,96 @@ void TestSilentBuffer() {
     assert(stats.silent);
     assert(stats.rmsDbfs == -96.0f);
     assert(stats.peakDbfs == -96.0f);
+}
+
+float MeasureChannelLoudness(
+    DWORD channelMask,
+    std::uint16_t channels,
+    std::uint16_t activeChannel) {
+    assert(activeChannel < channels);
+
+    WAVEFORMATEXTENSIBLE format{};
+    format.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+    format.Format.nChannels = channels;
+    format.Format.wBitsPerSample = 32;
+    format.Format.nBlockAlign = sizeof(float) * channels;
+    format.Format.nSamplesPerSec = 48000;
+    format.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+    format.dwChannelMask = channelMask;
+    format.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+
+    meeting_audio::LoudnessAnalyzer analyzer;
+    assert(analyzer.Initialize(format.Format));
+
+    constexpr std::uint32_t kFramesPerPacket = 480;
+    constexpr int kPacketCount = 50;
+    std::vector<float> samples(kFramesPerPacket * channels);
+    double phase = 0.0;
+    constexpr double phaseStep = 2.0 * std::numbers::pi * 1000.0 / 48000.0;
+    meeting_audio::LoudnessStats latest;
+    for (int packet = 0; packet < kPacketCount; ++packet) {
+        for (std::uint32_t frame = 0; frame < kFramesPerPacket; ++frame) {
+            samples[frame * channels + activeChannel] =
+                0.25f * static_cast<float>(std::sin(phase));
+            phase += phaseStep;
+            if (phase >= 2.0 * std::numbers::pi) {
+                phase -= 2.0 * std::numbers::pi;
+            }
+        }
+        latest = analyzer.Analyze(
+            reinterpret_cast<const BYTE*>(samples.data()),
+            kFramesPerPacket,
+            format.Format,
+            0);
+    }
+
+    assert(latest.momentaryValid);
+    return latest.momentaryLufs;
+}
+
+void TestMultichannelLoudnessWeights() {
+    constexpr std::uint16_t kFivePointOneChannels = 6;
+    const float front51 = MeasureChannelLoudness(
+        KSAUDIO_SPEAKER_5POINT1, kFivePointOneChannels, 0);
+    const float lfe51 = MeasureChannelLoudness(
+        KSAUDIO_SPEAKER_5POINT1, kFivePointOneChannels, 3);
+    const float backLeft51 = MeasureChannelLoudness(
+        KSAUDIO_SPEAKER_5POINT1, kFivePointOneChannels, 4);
+    const float backRight51 = MeasureChannelLoudness(
+        KSAUDIO_SPEAKER_5POINT1, kFivePointOneChannels, 5);
+    const float sideLeft51 = MeasureChannelLoudness(
+        KSAUDIO_SPEAKER_5POINT1_SURROUND, kFivePointOneChannels, 4);
+    const float sideRight51 = MeasureChannelLoudness(
+        KSAUDIO_SPEAKER_5POINT1_SURROUND, kFivePointOneChannels, 5);
+
+    assert(lfe51 == -96.0f);
+    assert(std::abs((backLeft51 - front51) - 1.5f) < 0.08f);
+    assert(std::abs((backRight51 - front51) - 1.5f) < 0.08f);
+    assert(std::abs((sideLeft51 - front51) - 1.5f) < 0.08f);
+    assert(std::abs((sideRight51 - front51) - 1.5f) < 0.08f);
+
+    constexpr std::uint16_t kSevenPointOneChannels = 8;
+    const float front71 = MeasureChannelLoudness(
+        KSAUDIO_SPEAKER_7POINT1_SURROUND, kSevenPointOneChannels, 0);
+    const float lfe71 = MeasureChannelLoudness(
+        KSAUDIO_SPEAKER_7POINT1_SURROUND, kSevenPointOneChannels, 3);
+    const float backLeft71 = MeasureChannelLoudness(
+        KSAUDIO_SPEAKER_7POINT1_SURROUND, kSevenPointOneChannels, 4);
+    const float backRight71 = MeasureChannelLoudness(
+        KSAUDIO_SPEAKER_7POINT1_SURROUND, kSevenPointOneChannels, 5);
+    const float sideLeft71 = MeasureChannelLoudness(
+        KSAUDIO_SPEAKER_7POINT1_SURROUND, kSevenPointOneChannels, 6);
+    const float sideRight71 = MeasureChannelLoudness(
+        KSAUDIO_SPEAKER_7POINT1_SURROUND, kSevenPointOneChannels, 7);
+
+    assert(lfe71 == -96.0f);
+    assert(std::abs(backLeft71 - front71) < 0.08f);
+    assert(std::abs(backRight71 - front71) < 0.08f);
+    assert(std::abs((sideLeft71 - front71) - 1.5f) < 0.08f);
+    assert(std::abs((sideRight71 - front71) - 1.5f) < 0.08f);
+
+    const float unmappedChannel = MeasureChannelLoudness(0, 6, 3);
+    assert(std::abs(unmappedChannel - front51) < 0.08f);
 }
 
 void TestKWeightedLoudnessWindows() {
@@ -139,5 +234,6 @@ int main() {
     TestFloatStereoRmsAndPeak();
     TestSilentBuffer();
     TestKWeightedLoudnessWindows();
+    TestMultichannelLoudnessWeights();
     return 0;
 }

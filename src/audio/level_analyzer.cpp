@@ -50,6 +50,46 @@ Coefficients MakeDeManHighPass(double sampleRate) {
         (1.0 - k / q + k * k) / denominator};
 }
 
+std::vector<double> MakeChannelWeights(const WAVEFORMATEX& format) {
+    std::vector<double> weights(format.nChannels, 1.0);
+    if (format.wFormatTag != WAVE_FORMAT_EXTENSIBLE ||
+        format.cbSize < sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)) {
+        return weights;
+    }
+
+    const auto& extensible = reinterpret_cast<const WAVEFORMATEXTENSIBLE&>(format);
+    const DWORD channelMask = extensible.dwChannelMask;
+    if (channelMask == 0) {
+        return weights;
+    }
+
+    constexpr DWORD kBackPair = SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT;
+    constexpr DWORD kSidePair = SPEAKER_SIDE_LEFT | SPEAKER_SIDE_RIGHT;
+    constexpr DWORD kFrontThree =
+        SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_FRONT_CENTER;
+    const bool hasSidePair = (channelMask & kSidePair) == kSidePair;
+    const bool backPairIsFivePointOneSurround = !hasSidePair &&
+        (channelMask == (kFrontThree | SPEAKER_LOW_FREQUENCY | kBackPair) ||
+         channelMask == (kFrontThree | kBackPair));
+
+    std::size_t channel = 0;
+    for (DWORD speaker = 1; speaker != 0 && channel < weights.size(); speaker <<= 1) {
+        if ((channelMask & speaker) == 0) {
+            continue;
+        }
+
+        if (speaker == SPEAKER_LOW_FREQUENCY) {
+            weights[channel] = 0.0;
+        } else if (speaker == SPEAKER_SIDE_LEFT || speaker == SPEAKER_SIDE_RIGHT ||
+            (backPairIsFivePointOneSurround &&
+                (speaker == SPEAKER_BACK_LEFT || speaker == SPEAKER_BACK_RIGHT))) {
+            weights[channel] = 1.41;
+        }
+        ++channel;
+    }
+    return weights;
+}
+
 template <typename T>
 T ReadUnaligned(const BYTE* data) {
     T value{};
@@ -73,6 +113,7 @@ bool LoudnessAnalyzer::Initialize(const WAVEFORMATEX& format) {
     Reset();
     sampleRate_ = format.nSamplesPerSec;
     channels_ = format.nChannels;
+    channelWeights_ = MakeChannelWeights(format);
     const auto shelf = MakeDeManHighShelf(sampleRate_);
     const auto highPass = MakeDeManHighPass(sampleRate_);
     preFilters_.resize(channels_);
@@ -91,6 +132,7 @@ void LoudnessAnalyzer::Reset() {
     channels_ = 0;
     preFilters_.clear();
     highPassFilters_.clear();
+    channelWeights_.clear();
     energies_.clear();
     energySum_ = 0.0;
     initialized_ = false;
@@ -118,8 +160,7 @@ LoudnessStats LoudnessAnalyzer::Analyze(
                 frameData, channel, format);
             const double filtered = Filter(
                 highPassFilters_[channel], Filter(preFilters_[channel], sample));
-            const double channelWeight = (channel == 3 || channel == 4) ? 1.41 : 1.0;
-            energy += channelWeight * filtered * filtered;
+            energy += channelWeights_[channel] * filtered * filtered;
         }
         energies_.push_back(energy);
         energySum_ += energy;

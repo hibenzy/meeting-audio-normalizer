@@ -72,17 +72,22 @@ GUI 版本支持扫描当前音频会话、选择会议应用、用滑块设置�
 在 Visual Studio Developer Command Prompt 或已加载 MSVC 环境的 PowerShell 中执行：
 
 ```powershell
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
-cmake --build build
-ctest --test-dir build --output-on-failure
+cmake -S . -B build-vs -G "Visual Studio 18 2026" -A x64 -DBUILD_TESTING=ON
+cmake --build build-vs --config Debug --parallel
+ctest --test-dir build-vs -C Debug --output-on-failure
+
+cmake --build build-vs --config Release --parallel
+ctest --test-dir build-vs -C Release --output-on-failure
 ```
 
-如果没有 Ninja，可以使用 Visual Studio 生成器：
+在本机 CMake 4.3 / 简体中文 MSVC 环境中，Ninja 生成器会把本地化的 `/showIncludes` 前缀写错，导致 Ninja 依赖数据库不记录头文件依赖；这可能让头文件变更后仍链接旧目标文件。因此建议使用 Visual Studio 生成器。若使用其他 Visual Studio 版本，请替换为本机 CMake 支持且已安装的生成器名称。
+
+连接默认播放设备后，可把设备级验证明确指向 Visual Studio Release 产物，避免误测其他构建目录：
 
 ```powershell
-cmake -S . -B build -G "Visual Studio 18 2026" -A x64 -DBUILD_TESTING=ON
-cmake --build build --config Debug
-ctest --test-dir build -C Debug --output-on-failure
+powershell -ExecutionPolicy Bypass -File .\tools\validate_phase1.ps1 `
+  -NormalizerPath .\build-vs\Release\meeting_normalizer.exe `
+  -ToneSourcePath .\build-vs\Release\meeting_tone_source.exe
 ```
 
 生成可运行的 Release GUI 和命令行程序：
@@ -104,22 +109,22 @@ ctest --test-dir build-release-manual -C Release --output-on-failure
 
 ## 运行
 
-Ninja 生成器的可执行文件位于 `build` 目录：
+Visual Studio 生成器的可执行文件位于对应配置子目录（例如 `build-vs\Release`）：
 
 ```powershell
-.\build\meeting_normalizer.exe sessions
-.\build\meeting_normalizer.exe monitor 10
-.\build\meeting_normalizer.exe monitor-process 1234 10
-.\build\meeting_normalizer.exe set-session-volume 0 60
-.\build\meeting_normalizer.exe set-process-volume 1234 60
-.\build\meeting_normalizer.exe normalize-process 1234 60 -20
-.\build\meeting_normalizer.exe self-test
+.\build-vs\Release\meeting_normalizer.exe sessions
+.\build-vs\Release\meeting_normalizer.exe monitor 10
+.\build-vs\Release\meeting_normalizer.exe monitor-process 1234 10
+.\build-vs\Release\meeting_normalizer.exe set-session-volume 0 60
+.\build-vs\Release\meeting_normalizer.exe set-process-volume 1234 60
+.\build-vs\Release\meeting_normalizer.exe normalize-process 1234 60 -20
+.\build-vs\Release\meeting_normalizer.exe self-test
 ```
 
 GUI 版本：
 
 ```powershell
-.\build\meeting_normalizer_gui.exe
+.\build-vs\Release\meeting_normalizer_gui.exe
 ```
 
 GUI 启动后会显示当前有音频会话的应用，Zoom、Teams、Webex 等会议应用会优先显示。列表优先使用 `Zoom`、`Teams`、`Chrome` 等易读名称，PID 和会话信息作为次级信息保留；列表会在启动后自动检查会话变化，也可以点击“刷新”立即更新。主窗口可以拖动边框或四角调整大小，也可以使用标题栏的最大化、还原和最小化按钮；窗口缩小时会保持最小可用尺寸，窗口放大时实时可视化区域会优先扩展，底部状态信息仍保持在窗口内。

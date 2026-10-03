@@ -10,15 +10,18 @@
 
 ## Build, Test, and Development Commands
 
-Use a Visual Studio Developer PowerShell or another shell with MSVC available:
+Use a Visual Studio Developer PowerShell or another shell with MSVC available. On this repository's current Windows setup, prefer the Visual Studio generator: the CMake 4.3 Ninja generator wrote a corrupted localized MSVC `/showIncludes` prefix and Ninja recorded zero header dependencies, which can leave stale objects after header changes.
 
 ```powershell
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
-cmake --build build
-ctest --test-dir build --output-on-failure
+cmake -S . -B build-vs -G "Visual Studio 18 2026" -A x64 -DBUILD_TESTING=ON
+cmake --build build-vs --config Debug --parallel
+ctest --test-dir build-vs -C Debug --output-on-failure
+
+cmake --build build-vs --config Release --parallel
+ctest --test-dir build-vs -C Release --output-on-failure
 ```
 
-For a Visual Studio generator, use `cmake --build build --config Debug` and pass `-C Debug` to `ctest`. Run the CLI self-test with `.\build\meeting_normalizer.exe self-test`. Device-level validation requires a default playback device:
+For a Visual Studio generator, executables are under `build-vs\Debug` or `build-vs\Release`. Run the Release CLI self-test with `.\build-vs\Release\meeting_normalizer.exe self-test`. Device-level validation requires a default playback device:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\tools\validate_phase1.ps1

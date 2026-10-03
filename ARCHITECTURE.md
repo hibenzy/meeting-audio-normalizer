@@ -623,6 +623,10 @@ Short-term LUFS 当前只用于观察。
 
 当前不使用 Integrated LUFS 作为实时控制主指标。
 
+### 多声道映射与权重
+
+当输入为 `WAVEFORMATEXTENSIBLE` 且带有有效扬声器掩码时，按 `dwChannelMask` 中置位顺序映射样本流声道；`SPEAKER_LOW_FREQUENCY` 不参与响度能量累积，surround 声道权重按 BS.1770 使用 1.41。Windows 7.1 布局的后置声道保持单位权重，侧置 surround 使用 1.41；未提供掩码或非扩展格式时使用单位权重，避免仅凭索引猜测扬声器角色。通道掩码位序遵循 [Microsoft WAVEFORMATEXTENSIBLE 文档](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ksmedia/ns-ksmedia-waveformatextensible)，响度权重依据 [ITU-R BS.1770-5](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.1770-5-202311-I%21%21PDF-E.pdf) 与 [ITU-R BS.2217-2 的多声道映射表](https://www.itu.int/dms_pub/itu-r/opb/rep/R-REP-BS.2217-2-2016-PDF-E.pdf)。
+
 原因：
 
 Integrated LUFS 包含较长历史，不适合快速响应会议中：

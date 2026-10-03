@@ -43,6 +43,7 @@ private:
     std::uint16_t channels_ = 0;
     std::vector<Biquad> preFilters_;
     std::vector<Biquad> highPassFilters_;
+    std::vector<double> channelWeights_;
     std::deque<double> energies_;
     double energySum_ = 0.0;
     bool initialized_ = false;

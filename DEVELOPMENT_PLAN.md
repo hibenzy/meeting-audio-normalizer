@@ -2711,14 +2711,14 @@ Feedback Controller Internals
 - 本轮布局矩阵断言的是 Win32 子控件矩形，不能验证父窗口自绘区域中的三条图形轨道像素是否正确显示。Computer Use 原生窗口截图连续超时，因此仍需人工目视确认高级设置下三条轨道。
 - 尚未在真实 100%/150% 显示缩放和多显示器间拖动环境做视觉验收；模拟 DPI 消息不替代真实显示器测试。
 - WASAPI 验证仅覆盖当前 Windows 默认播放端点和合成测试音；不等于真实会议软件、真实会议网络或不同声卡驱动的完整验收。
-- 未知多声道扬声器布局下 LUFS 通道权重仍值得单独核对；当前实现没有用端点通道掩码区分标准布局，本轮不据此改变测量算法。
+- 常见 5.1/7.1 LUFS 通道权重已在 #78 按 `WAVEFORMATEXTENSIBLE` 通道掩码实现并加入单元测试；真实多声道端点仍未有设备级验证。
 - 代码和文档验证不代表正式安装包已重建；如要交付二进制，应由 Release 构建重新生成单独测试包并核对哈希，正式 0.4.4 包保持原样。
 
 ## 下一轮建议顺序
 
 1. 在用户实际桌面目视检查普通/最大化窗口的高级设置三条轨道及会话音量条；保存截图作为 UI 验收证据。
 2. 有条件时再测真实 100%、150% DPI 和至少一次跨显示器移动/最大化/还原；若无对应显示器环境，记录为未覆盖而不要用模拟结果替代。
-3. 核对常见 5.1/7.1 声道布局下的 LUFS 通道权重，先确定 `WAVEFORMATEXTENSIBLE` 通道掩码到声道索引的映射，再添加针对性测试后决定是否改算法。
+3. 如有可用的多声道播放端点，补做真实 5.1/7.1 捕获验证；不应以软件生成的声道样本测试替代设备级验证。
 4. 以上验收之外没有已知阻塞当前 C++ 单元测试、CLI 自检或 WASAPI 会话恢复的缺陷；不要仅为完成审计而扩展首次运行向导或改写音频架构。
 
 ## 可复用验证命令
@@ -2726,13 +2726,45 @@ Feedback Controller Internals
 在带有 MSVC x64 工具链的 Visual Studio Developer PowerShell 中，从仓库根目录运行：
 
 ```powershell
-cmake -S . -B build-debug-current -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
-cmake --build build-debug-current
-ctest --test-dir build-debug-current --output-on-failure
+cmake -S . -B build-vs -G "Visual Studio 18 2026" -A x64 -DBUILD_TESTING=ON
+cmake --build build-vs --config Debug --parallel
+ctest --test-dir build-vs -C Debug --output-on-failure
 
-cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-cmake --build build-release
-ctest --test-dir build-release --output-on-failure
-.\tools\validate_gui_layout.ps1 -GuiPath .\build-debug-current\meeting_normalizer_gui.exe
-.\tools\validate_phase1.ps1 -ToneSeconds 8 -NormalizeSeconds 3
+cmake --build build-vs --config Release --parallel
+ctest --test-dir build-vs -C Release --output-on-failure
+.\tools\validate_gui_layout.ps1 -GuiPath .\build-vs\Release\meeting_normalizer_gui.exe
+powershell -ExecutionPolicy Bypass -File .\tools\validate_phase1.ps1 `
+  -NormalizerPath .\build-vs\Release\meeting_normalizer.exe `
+  -ToneSourcePath .\build-vs\Release\meeting_tone_source.exe `
+  -ToneSeconds 8 -NormalizeSeconds 3
 ```
+
+---
+
+# 78. 2026-10-04 LUFS 多声道映射与干净构建复核
+
+## 完成本轮开发
+
+- 修复 LUFS 分析器把固定索引 3/4 一律加权的缺陷。现在依据 `WAVEFORMATEXTENSIBLE.dwChannelMask` 按扬声器位从低到高对应流中的声道顺序；LFE 不计入响度，5.1-back 的后置环绕与 5.1-side 的侧置环绕按标准环绕权重处理；Windows 7.1 布局中后置声道保持单位权重、侧置环绕加权。缺少扩展格式/掩码时退回单位权重，不猜测声道角色。
+- 新增 5.1-back、5.1-side、7.1 和无掩码的确定性测试，覆盖 LFE 排除、环绕权重及左右映射。Release 测试在包含 `<cassert>` 前显式取消 `NDEBUG`，确保优化构建不会因断言被编译掉而产生“假通过”；同时修复进程树测试的有符号/无符号比较警告。
+- 检出本机 Ninja 依赖跟踪故障：CMake 4.3 生成的 `CMakeFiles/rules.ninja` 中 `msvc_deps_prefix` 在中文环境成为乱码，而 MSVC 实际输出为“注意: 包含文件:”；`ninja -t deps` 对 `main.cpp.obj` 确认 `#deps 0`。因此头文件变更可能留下旧对象，并曾在新旧分析器对象混用时导致 CLI 访问冲突。`VSLANG=1033` 未修复生成前缀；本项目改为使用 Visual Studio/MSBuild 生成器完成验证，并更新本文件、`AGENTS.md` 和 README 构建命令。旧 Ninja 目录不应再用于本轮的验证结论。
+
+## 验证结果
+
+- Visual Studio 2026 / MSVC x64 新目录 Debug、Release 均完整构建；两套 CTest 各 6/6 通过。新增通道测试在 Debug 和 Release 都执行通过。
+- `/analyze` Debug 全项目构建通过，未报告静态分析告警。
+- Release CLI 对当前默认 WASAPI 端点完成合成音频会话均衡；确认“Original session volume restored”，会话音量恢复至 40%。`tools/validate_phase1.ps1` 已增加可选 EXE 路径参数，能直接验证 Visual Studio 配置目录，不会误调用旧 `build/` 产物。
+- Release GUI 几何脚本覆盖高级设置/诊断、80%–150%缩放请求、紧凑/受限窗口、最大化/还原和模拟 DPI；38 个可见子控件矩形无重叠/越界，最大化客户区 1920×1001。
+- `git diff --check` 通过。正式版本号与 `dist/` 发布包未改动。
+
+## 尚未完成的验收
+
+- 原生桌面截图捕获本轮仍超时，无法目视确认自绘的三条图形轨道在真实应用窗口中的像素呈现；需用户检查新 Release GUI：`build-vs-release/Release/meeting_normalizer_gui.exe`。
+- 真实 100%/150% DPI、多显示器拖动和真实多声道端点尚未验证。模拟 DPI 与合成声道测试不等同于这些设备级场景。
+- Ninja 旧构建目录和其中的二进制/CTest 结果不作为可靠验证产物。可复用 VS 生成器命令已同步至 `AGENTS.md` 与 README。
+
+## 交接优先级
+
+1. 用上述 Release GUI 检查普通/最大化下高级设置的三条轨道及会话音量条；反馈仍有误时附新截图及分辨率/缩放比例。
+2. 有相应显示器/端点时补验真实 100%、150%、多显示器及 5.1/7.1；没有硬件时明确保留为未覆盖项。
+3. 不改变架构边界或正式 0.4.4 包；只有在需要正式交付时另行更新版本号、生成包并核验哈希。

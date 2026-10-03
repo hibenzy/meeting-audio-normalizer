@@ -3,20 +3,33 @@ param(
     [int]$ToneSeconds = 15,
     [int]$NormalizeSeconds = 5,
     [double]$ToneAmplitude = 0.10,
-    [double]$TargetDbfs = -20.0
+    [double]$TargetDbfs = -20.0,
+    [string]$NormalizerPath,
+    [string]$ToneSourcePath
 )
 
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
-$normalizer = Join-Path $root 'meeting_normalizer.exe'
-$toneSource = Join-Path $root 'meeting_tone_source.exe'
+$normalizer = $NormalizerPath
+$toneSource = $ToneSourcePath
 
-if (-not (Test-Path -LiteralPath $normalizer)) {
-    $normalizer = Join-Path $root 'build\meeting_normalizer.exe'
+if ([string]::IsNullOrWhiteSpace($normalizer)) {
+    $normalizer = Join-Path $root 'meeting_normalizer.exe'
+    if (-not (Test-Path -LiteralPath $normalizer)) {
+        $normalizer = Join-Path $root 'build\meeting_normalizer.exe'
+    }
+} else {
+    $normalizer = (Resolve-Path -LiteralPath $normalizer -ErrorAction Stop).Path
 }
-if (-not (Test-Path -LiteralPath $toneSource)) {
-    $toneSource = Join-Path $root 'build\meeting_tone_source.exe'
+
+if ([string]::IsNullOrWhiteSpace($toneSource)) {
+    $toneSource = Join-Path $root 'meeting_tone_source.exe'
+    if (-not (Test-Path -LiteralPath $toneSource)) {
+        $toneSource = Join-Path $root 'build\meeting_tone_source.exe'
+    }
+} else {
+    $toneSource = (Resolve-Path -LiteralPath $toneSource -ErrorAction Stop).Path
 }
 
 if (-not (Test-Path -LiteralPath $normalizer)) {
