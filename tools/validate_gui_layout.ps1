@@ -26,6 +26,9 @@ public static class GuiLayoutValidator
     private const uint WmCommand = 0x0111;
     private const uint WmGetMinMaxInfo = 0x0024;
     private const uint WmDpiChanged = 0x02E0;
+    private const uint CbSetCurSel = 0x014E;
+    private const uint CbGetCurSel = 0x0147;
+    private const uint CbnSelChange = 1;
     private const uint SwpNoZOrder = 0x0004;
     private const uint SwpNoActivate = 0x0010;
     private const int SwMaximize = 3;
@@ -59,6 +62,8 @@ public static class GuiLayoutValidator
     [DllImport("user32.dll")]
     private static extern IntPtr SendMessage(IntPtr window, uint message,
         IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetDlgItem(IntPtr window, int controlId);
     [DllImport("user32.dll")]
     private static extern bool PostMessage(IntPtr window, uint message,
         IntPtr wParam, IntPtr lParam);
@@ -168,6 +173,24 @@ public static class GuiLayoutValidator
             Thread.Sleep(250);
             results.Add(Audit(window, "advanced + diagnostics"));
 
+            IntPtr uiScaleCombo = GetDlgItem(window, 1023);
+            for (int index = 0; index < 8; index++)
+            {
+                SendMessage(uiScaleCombo, CbSetCurSel, new IntPtr(index), IntPtr.Zero);
+                IntPtr notification = new IntPtr((int)((CbnSelChange << 16) | 1023));
+                SendMessage(window, WmCommand, notification, uiScaleCombo);
+                Thread.Sleep(250);
+                int appliedIndex = SendMessage(uiScaleCombo, CbGetCurSel,
+                    IntPtr.Zero, IntPtr.Zero).ToInt32();
+                results.Add(Audit(window, String.Format(
+                    "advanced + diagnostics requested UI scale {0}%; applied {1}%",
+                    80 + index * 10, 80 + appliedIndex * 10)));
+            }
+            SendMessage(uiScaleCombo, CbSetCurSel, new IntPtr(2), IntPtr.Zero);
+            SendMessage(window, WmCommand,
+                new IntPtr((int)((CbnSelChange << 16) | 1023)), uiScaleCombo);
+            Thread.Sleep(250);
+
             ResizeForTest(window, 780, 680);
             Thread.Sleep(250);
             results.Add(Audit(window, "advanced + diagnostics at compact minimum"));
@@ -203,16 +226,30 @@ public static class GuiLayoutValidator
             Thread.Sleep(250);
             results.Add(Audit(window, "restored"));
 
+            IntPtr scaleNotification = new IntPtr((int)((CbnSelChange << 16) | 1023));
+            SendMessage(uiScaleCombo, CbSetCurSel, new IntPtr(7), IntPtr.Zero);
+            SendMessage(window, WmCommand, scaleNotification, uiScaleCombo);
+            Thread.Sleep(250);
+            ShowWindow(window, SwMaximize);
+            Thread.Sleep(250);
+            results.Add(Audit(window, "maximized at largest supported UI scale", false));
+            ShowWindow(window, SwRestore);
+            Thread.Sleep(250);
+            results.Add(Audit(window, "restored at largest supported UI scale"));
+            SendMessage(uiScaleCombo, CbSetCurSel, new IntPtr(2), IntPtr.Zero);
+            SendMessage(window, WmCommand, scaleNotification, uiScaleCombo);
+            Thread.Sleep(250);
+
             SimulateDpiChange(window, 120, 780, 680);
             Thread.Sleep(250);
-            results.Add(AssertMinimumTrackSize(window, 120, 440, 674,
+            results.Add(AssertMinimumTrackSize(window, 120, 440, 650,
                 "simulated WM_DPICHANGED at 125% (OS DPI unchanged)"));
             results.Add(Audit(window,
                 "simulated WM_DPICHANGED layout at 125% (OS DPI unchanged)"));
 
             SimulateDpiChange(window, 144, 780, 680);
             Thread.Sleep(250);
-            results.Add(AssertMinimumTrackSize(window, 144, 440, 674,
+            results.Add(AssertMinimumTrackSize(window, 144, 440, 650,
                 "simulated WM_DPICHANGED at 150% (OS DPI unchanged)"));
             results.Add(Audit(window,
                 "simulated WM_DPICHANGED layout at 150% (OS DPI unchanged)"));

@@ -30,6 +30,7 @@ int main() {
     expected.targetLufs = -17.5f;
     expected.silenceGateDbfs = -65.0f;
     expected.targetMetric = meeting_audio::TargetMetric::MomentaryLufs;
+    expected.uiScalePercent = 120;
     expected.correctionSpeedDbPerSecond = 3.5f;
     expected.maxCorrectionMagnitudeDb = 24.0f;
     expected.controlIntervalMs = 175;
@@ -51,6 +52,7 @@ int main() {
     assert(std::abs(actual.targetLufs - expected.targetLufs) < 0.001f);
     assert(std::abs(actual.silenceGateDbfs - expected.silenceGateDbfs) < 0.001f);
     assert(actual.targetMetric == expected.targetMetric);
+    assert(actual.uiScalePercent == expected.uiScalePercent);
     assert(std::abs(actual.correctionSpeedDbPerSecond - expected.correctionSpeedDbPerSecond) < 0.001f);
     assert(std::abs(actual.maxCorrectionMagnitudeDb - expected.maxCorrectionMagnitudeDb) < 0.001f);
     assert(actual.controlIntervalMs == expected.controlIntervalMs);
@@ -77,6 +79,7 @@ int main() {
     assert(std::abs(legacyPreset.maxCorrectionMagnitudeDb - 36.0f) < 0.001f);
     assert(legacyPreset.controlIntervalMs == 200);
     assert(std::abs(legacyPreset.silenceGateDbfs - (-72.0f)) < 0.001f);
+    assert(legacyPreset.uiScalePercent == 100);
     assert(!legacyPreset.hasWindowPlacement);
 
     {
@@ -84,6 +87,12 @@ int main() {
         invalid << "silence_gate_dbfs=-20\n";
     }
     meeting_audio::Preset invalidPreset;
+    assert(!meeting_audio::LoadPreset(path.c_str(), &invalidPreset, &error));
+
+    {
+        std::ofstream invalidScale(path, std::ios::trunc);
+        invalidScale << "ui_scale_percent=77\n";
+    }
     assert(!meeting_audio::LoadPreset(path.c_str(), &invalidPreset, &error));
 
     DeleteFileW(path.c_str());

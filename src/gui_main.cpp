@@ -42,6 +42,8 @@ constexpr wchar_t kWindowClassName[] = L"MeetingAudioNormalizerWindow";
 constexpr wchar_t kSingleInstanceMutexName[] = L"Local\\MeetingAudioNormalizer.SingleInstance";
 constexpr wchar_t kSettingsFileName[] = L"MeetingAudioNormalizer.settings";
 constexpr wchar_t kQuickGuideFileName[] = L"使用说明.txt";
+constexpr wchar_t kQuickGuidePromptText[] =
+    L"快速开始：选择会议应用；播放声音时检测并设置目标，再开始均衡。完整步骤见程序目录的“使用说明.txt”。";
 constexpr int kWindowWidth = 780;
 constexpr int kWindowHeight = 660;
 constexpr int kExpandedWindowHeight = 1020;
@@ -70,6 +72,7 @@ constexpr UINT ID_CONTROL_INTERVAL = 1019;
 constexpr UINT ID_ADVANCED = 1020;
 constexpr UINT ID_DIAGNOSTICS = 1021;
 constexpr UINT ID_AUTOSTART = 1022;
+constexpr UINT ID_UI_SCALE = 1023;
 constexpr UINT ID_TRAY_OPEN = 2001;
 constexpr UINT ID_TRAY_START = 2002;
 constexpr UINT ID_TRAY_STOP = 2003;
@@ -218,6 +221,8 @@ private:
     void ConstrainWindowPosition(WINDOWPOS* position) const;
     void RecreateFonts();
     void ApplyFontsToControls();
+    int MaximumUiScalePercent(bool advanced) const;
+    void SetUiScale(int percent);
     void RefreshTargets(bool announce = true);
     void UpdateSelectedTargetInfo();
     void UpdateDiagnostics();
@@ -275,6 +280,8 @@ private:
     HINSTANCE instance_ = nullptr;
     HWND window_ = nullptr;
     HWND sessionCombo_ = nullptr;
+    HWND titleLabel_ = nullptr;
+    HWND targetAppNameLabel_ = nullptr;
     HWND controlModeLabel_ = nullptr;
     HWND targetSlider_ = nullptr;
     HWND targetMetricCombo_ = nullptr;
@@ -309,12 +316,15 @@ private:
     HWND diagnosticsButton_ = nullptr;
     HWND diagnosticsLabel_ = nullptr;
     HWND autoStartCheck_ = nullptr;
+    HWND uiScaleNameLabel_ = nullptr;
+    HWND uiScaleCombo_ = nullptr;
     HWND applySettingsButton_ = nullptr;
     HWND saveSettingsButton_ = nullptr;
     HWND restoreSettingsButton_ = nullptr;
     HFONT font_ = nullptr;
     HFONT compactFont_ = nullptr;
     UINT dpi_ = USER_DEFAULT_SCREEN_DPI;
+    int uiScalePercent_ = 100;
     TargetMetric activeTargetMetric_ = TargetMetric::RmsDbfs;
     int rmsTargetSliderPosition_ = -200;
     int lufsTargetSliderPosition_ = -180;
@@ -520,11 +530,53 @@ bool GuiApp::Create() {
 }
 
 int GuiApp::Scale(int value) const {
-    return MulDiv(value, static_cast<int>(dpi_), USER_DEFAULT_SCREEN_DPI);
+    return MulDiv(value, static_cast<int>(dpi_) * uiScalePercent_,
+        USER_DEFAULT_SCREEN_DPI * 100);
 }
 
 int GuiApp::Logical(int value) const {
-    return MulDiv(value, USER_DEFAULT_SCREEN_DPI, static_cast<int>(dpi_));
+    return MulDiv(value, USER_DEFAULT_SCREEN_DPI * 100,
+        static_cast<int>(dpi_) * uiScalePercent_);
+}
+
+int GuiApp::MaximumUiScalePercent(bool advanced) const {
+    RECT workArea{};
+    RECT windowRect{};
+    RECT client{};
+    if (!GetWindowWorkArea(&workArea) || !GetWindowRect(window_, &windowRect) ||
+        !GetClientRect(window_, &client)) {
+        return 100;
+    }
+    const int nonClientHeight = std::max(0,
+        static_cast<int>(windowRect.bottom - windowRect.top) -
+        static_cast<int>(client.bottom - client.top));
+    const int availableClientHeight = std::max(1,
+        static_cast<int>(workArea.bottom - workArea.top) - nonClientHeight);
+    const int clientWidth = static_cast<int>(client.right - client.left);
+    for (int percent = 150; percent >= 80; percent -= 10) {
+        const int logicalWidth = MulDiv(clientWidth, USER_DEFAULT_SCREEN_DPI * 100,
+            static_cast<int>(dpi_) * percent);
+        const int requiredHeight = !advanced ? 360 : logicalWidth < 762 ? 680 : 646;
+        const int logicalHeight = MulDiv(availableClientHeight,
+            USER_DEFAULT_SCREEN_DPI * 100, static_cast<int>(dpi_) * percent);
+        if (logicalHeight >= requiredHeight) {
+            return percent;
+        }
+    }
+    return 80;
+}
+
+void GuiApp::SetUiScale(int percent) {
+    const int validatedPercent = std::min(
+        std::clamp(percent, 80, 150), MaximumUiScalePercent(advancedVisible_));
+    if (uiScalePercent_ == validatedPercent) {
+        return;
+    }
+    uiScalePercent_ = validatedPercent;
+    RecreateFonts();
+    ApplyFontsToControls();
+    LayoutControls();
+    InvalidateRect(window_, nullptr, TRUE);
 }
 
 bool GuiApp::GetWindowWorkArea(RECT* workArea) const {
@@ -602,8 +654,8 @@ void GuiApp::CreateControls() {
         SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
         return control;
     };
-    label(L"会议音量均衡", 20, 14, 280, 26);
-    label(L"目标应用", 20, 52, 70, 22);
+    titleLabel_ = label(L"会议音量均衡", 20, 14, 280, 26);
+    targetAppNameLabel_ = label(L"目标应用", 20, 52, 70, 22);
     sessionCombo_ = CreateWindowW(L"COMBOBOX", nullptr,
         WS_CHILD | WS_VISIBLE | WS_VSCROLL | CBS_DROPDOWNLIST,
         Scale(100), Scale(48), Scale(585), Scale(160), window_,
@@ -694,6 +746,16 @@ void GuiApp::CreateControls() {
         reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_AUTOSTART)), instance_, nullptr);
     SendMessageW(autoStartCheck_, BM_SETCHECK,
         IsAutoStartEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
+    uiScaleNameLabel_ = label(L"界面缩放", 20, 342, 65, 22);
+    uiScaleCombo_ = CreateWindowW(L"COMBOBOX", nullptr,
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | CBS_DROPDOWNLIST,
+        Scale(100), Scale(338), Scale(90), Scale(120), window_,
+        reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_UI_SCALE)), instance_, nullptr);
+    for (int percent = 80; percent <= 150; percent += 10) {
+        SendMessageW(uiScaleCombo_, CB_ADDSTRING, 0,
+            reinterpret_cast<LPARAM>(std::format(L"{}%", percent).c_str()));
+    }
+    SendMessageW(uiScaleCombo_, CB_SETCURSEL, 2, 0);
     ApplyFontsToControls();
     LayoutControls();
     SetAdvancedVisibility(false);
@@ -717,7 +779,8 @@ void GuiApp::ApplyFontsToControls() {
                          startButton_, probeButton_, stopButton_, applySettingsButton_, advancedButton_,
                          saveSettingsButton_, restoreSettingsButton_, refreshButton_,
                          diagnosticsButton_,
-                         autoStartCheck_,
+                         autoStartCheck_, titleLabel_, targetAppNameLabel_,
+                         uiScaleNameLabel_, uiScaleCombo_,
                          controlModeLabel_,
                          targetLevelNameLabel_, targetValueLabel_,
                          systemVolumeValueLabel_, sessionVolumeValueLabel_,
@@ -767,6 +830,8 @@ void GuiApp::LayoutControls() {
     visualizationLeft_ = Scale(kWindowMargin);
     visualizationRight_ = Scale(right);
 
+    place(titleLabel_, 20, 14, 280, 26, true);
+    place(targetAppNameLabel_, 20, 52, 70, 22, true);
     place(sessionCombo_, 100, 48, std::max(80, refreshX - 10 - 100), 160, true);
     place(controlModeLabel_, kWindowMargin, 86, 70, 22, true);
     place(targetMetricCombo_, 100, 82, narrowLayout ? 160 : 175, 120, true);
@@ -803,7 +868,17 @@ void GuiApp::LayoutControls() {
     const int minimumAdvancedClientHeight = narrowLayout ? 610 : 578;
     const bool showAutoStart = showAdvanced &&
         clientHeight >= (diagnosticsVisible_ ? minimumAdvancedClientHeight : minimumAdvancedClientHeight - 48);
-    place(autoStartCheck_, kWindowMargin, compactAdvanced ? 342 : 440, 300, 28, showAutoStart);
+    const int preferenceRowY = compactAdvanced ? 342 : 440;
+    const int uiScaleComboWidth = 90;
+    const int uiScaleComboX = std::max(kWindowMargin + 65, right - uiScaleComboWidth);
+    const int uiScaleLabelX = uiScaleComboX - 68;
+    const int autoStartWidth = std::min(280,
+        std::max(0, uiScaleLabelX - kWindowMargin - 10));
+    place(autoStartCheck_, kWindowMargin, preferenceRowY,
+        autoStartWidth, 28, showAutoStart && autoStartWidth >= 250);
+    place(uiScaleNameLabel_, uiScaleLabelX, preferenceRowY, 65, 22, showAdvanced);
+    place(uiScaleCombo_, uiScaleComboX, preferenceRowY - 4,
+        uiScaleComboWidth, 120, showAdvanced);
 
     const int primaryY = showAdvanced ? (compactAdvanced ? 378 : 472)
         : (narrowLayout ? 154 : 116);
@@ -820,9 +895,11 @@ void GuiApp::LayoutControls() {
     place(stopButton_, narrowLayout ? 262 : stopX, actionY, 110, 28, true);
     place(refreshButton_, refreshX, 48, refreshWidth, 26, true);
 
-    visualizationTop_ = showAdvanced
+    const int minimumVisualizationTop = actionY + 28 + 12;
+    const int visualizationTopLogical = std::max(minimumVisualizationTop, showAdvanced
         ? (compactAdvanced ? (narrowLayout ? 450 : 418) : (narrowLayout ? 548 : 512))
-        : (narrowLayout ? 224 : 170);
+        : (narrowLayout ? 224 : 170));
+    visualizationTop_ = Scale(visualizationTopLogical);
     const int statusHeight = compactAdvanced && !quickGuideVisible_ ? 48 : 72;
     const int selectionHeight = compactAdvanced ? 32 : 42;
     const int statusY = clientHeight - kWindowMargin - statusHeight;
@@ -831,8 +908,8 @@ void GuiApp::LayoutControls() {
     const int selectionGap = compactAdvanced ? 8 : 18;
     const int selectionY = statusY - selectionGap - selectionHeight -
         (diagnosticsVisible_ ? diagnosticsHeight + diagnosticsGap : 0);
-    visualizationBottom_ = std::max(visualizationTop_,
-        selectionY - (compactAdvanced ? 12 : 20));
+    visualizationBottom_ = Scale(std::max(visualizationTopLogical,
+        selectionY - (compactAdvanced ? 12 : 20)));
     const int diagnosticsButtonWidth = 120;
     place(selectionInfoLabel_, kWindowMargin, selectionY,
         explanationWidth - diagnosticsButtonWidth - 10,
@@ -874,6 +951,14 @@ void GuiApp::LayoutControls() {
 
 void GuiApp::SetAdvancedVisibility(bool visible) {
     if (visible) {
+        const int maximumScale = MaximumUiScalePercent(true);
+        if (uiScalePercent_ > maximumScale) {
+            SetUiScale(maximumScale);
+            SendMessageW(uiScaleCombo_, CB_SETCURSEL, (maximumScale - 80) / 10, 0);
+            SetStatus(std::format(
+                L"当前显示器的可用高度有限，界面缩放已自动调整为 {}% 以完整显示高级设置和三条指示条。",
+                maximumScale));
+        }
         RECT workArea{};
         if (GetWindowWorkArea(&workArea)) {
             const int workWidth = Logical(workArea.right - workArea.left);
@@ -1199,7 +1284,7 @@ void GuiApp::UpdateUi() {
     UpdateDiagnostics();
     SetControlState(snapshot.running);
     if (quickGuideVisible_) {
-        SetWindowTextW(statusLabel_, quickGuideText_.c_str());
+        SetWindowTextW(statusLabel_, kQuickGuidePromptText);
     } else {
         SetStatus(snapshot.error.empty() ? snapshot.state : snapshot.error);
     }
@@ -1397,6 +1482,7 @@ bool GuiApp::ReadSettingsFromControls(meeting_audio::Preset* settings) {
     settings->maxCorrectionMagnitudeDb = maxCorrection;
     settings->controlIntervalMs = controlInterval;
     settings->targetMetric = ReadTargetMetric();
+    settings->uiScalePercent = uiScalePercent_;
     settings->targetDbfs = rmsTargetSliderPosition_ / 10.0f;
     settings->targetLufs = lufsTargetSliderPosition_ / 10.0f;
     if (settings->targetMetric == TargetMetric::MomentaryLufs) {
@@ -1427,8 +1513,8 @@ void GuiApp::CaptureWindowPlacement(meeting_audio::Preset* settings) {
     const RECT& normal = placement.rcNormalPosition;
     settings->windowX = normal.left;
     settings->windowY = normal.top;
-    settings->windowWidth = std::max(kWindowWidth, static_cast<int>(normal.right - normal.left));
-    settings->windowHeight = std::max(kWindowHeight, static_cast<int>(normal.bottom - normal.top));
+    settings->windowWidth = std::max(Scale(kWindowWidth), static_cast<int>(normal.right - normal.left));
+    settings->windowHeight = std::max(Scale(kWindowHeight), static_cast<int>(normal.bottom - normal.top));
     settings->windowMaximized = placement.showCmd == SW_SHOWMAXIMIZED;
     settings->hasWindowPlacement = true;
 }
@@ -1440,8 +1526,8 @@ void GuiApp::RestoreWindowPlacement(const meeting_audio::Preset& settings) {
     RECT saved{
         settings.windowX,
         settings.windowY,
-        settings.windowX + std::max(kWindowWidth, settings.windowWidth),
-        settings.windowY + std::max(kWindowHeight, settings.windowHeight)};
+        settings.windowX + std::max(Scale(kWindowWidth), settings.windowWidth),
+        settings.windowY + std::max(Scale(kWindowHeight), settings.windowHeight)};
     HMONITOR monitor = MonitorFromRect(&saved, MONITOR_DEFAULTTONEAREST);
     MONITORINFO monitorInfo{sizeof(MONITORINFO)};
     if (monitor == nullptr || !GetMonitorInfoW(monitor, &monitorInfo)) {
@@ -1473,6 +1559,9 @@ void GuiApp::SaveSettingsSnapshot() {
 }
 
 void GuiApp::ApplySettingsToControls(const meeting_audio::Preset& settings) {
+    const int uiScaleIndex = std::clamp((settings.uiScalePercent - 80) / 10, 0, 7);
+    SendMessageW(uiScaleCombo_, CB_SETCURSEL, uiScaleIndex, 0);
+    SetUiScale(settings.uiScalePercent);
     SendMessageW(systemVolumeSlider_, TBM_SETPOS, TRUE, settings.systemVolumePercent);
     SendMessageW(sessionVolumeSlider_, TBM_SETPOS, TRUE, settings.sessionVolumePercent);
     SendMessageW(correctionSpeedSlider_, TBM_SETPOS, TRUE,
@@ -1597,7 +1686,7 @@ void GuiApp::ShowQuickGuidePrompt() {
     LoadOrCreateQuickGuide();
     quickGuideVisible_ = true;
     if (statusLabel_ != nullptr) {
-        SetWindowTextW(statusLabel_, quickGuideText_.c_str());
+        SetWindowTextW(statusLabel_, kQuickGuidePromptText);
     }
 }
 
@@ -1752,7 +1841,8 @@ void GuiApp::DrawVisualization(HDC hdc) {
     SetViewportOrgEx(hdc, visualizationLeft_, visualizationTop_, nullptr);
     SetMapMode(hdc, MM_ANISOTROPIC);
     SetWindowExtEx(hdc, USER_DEFAULT_SCREEN_DPI, USER_DEFAULT_SCREEN_DPI, nullptr);
-    SetViewportExtEx(hdc, static_cast<int>(dpi_), static_cast<int>(dpi_), nullptr);
+    const int effectiveDpi = MulDiv(static_cast<int>(dpi_), uiScalePercent_, 100);
+    SetViewportExtEx(hdc, effectiveDpi, effectiveDpi, nullptr);
     RECT area{
         0,
         0,
@@ -1798,75 +1888,131 @@ void GuiApp::DrawVisualization(HDC hdc) {
         : (snapshot.running || probeRunning_ || snapshot.rmsDbfs > -95.5f);
     const float measuredLevel = useLufs ? snapshot.momentaryLufs : snapshot.rmsDbfs;
 
-    drawText(L"均衡效果", RECT{16, 8, 180, 32}, DT_LEFT | DT_VCENTER);
-    drawText(
-        useLufs
-            ? L"当前按 Momentary LUFS 控制（约 400 ms）；Short-term LUFS 仅供观察；颜色表示偏小、接近或偏大。"
-            : L"当前按 RMS dBFS 快速控制；LUFS 仅供观察；颜色表示偏小、接近或偏大。",
-        RECT{170, 8, 750, 32}, DT_LEFT | DT_VCENTER);
-
     const COLORREF blue = RGB(45, 116, 191);
     const COLORREF green = RGB(47, 158, 91);
     const COLORREF orange = RGB(224, 137, 41);
     const COLORREF red = RGB(210, 72, 67);
     const COLORREF gray = RGB(130, 139, 148);
+    const int areaWidth = static_cast<int>(area.right);
+    const int areaHeight = static_cast<int>(area.bottom);
+    const int cardTop = 40;
+    const int cardHeight = 48;
+    const int cardGap = 12;
+    const int cardColumns = areaWidth < 820 ? 3 : 6;
+    const int cardRows = (6 + cardColumns - 1) / cardColumns;
+    const int cardWidth = std::clamp(
+        (areaWidth - 32 - (cardColumns - 1) * cardGap) / cardColumns,
+        100,
+        220);
+    const int graphStart = cardTop + cardRows * (cardHeight + 5) + 8;
+    const int nominalGraphHeight = 195;
+    const int availableGraphHeight = areaHeight - graphStart - 16;
     const int visualizationHeight = Logical(visualizationBottom_ - visualizationTop_);
-    if (visualizationHeight < 160) {
-        const int areaWidth = static_cast<int>(area.right);
-        const int areaHeight = static_cast<int>(area.bottom);
-        const std::wstring currentValue = hasMeasurement
-            ? std::format(L"{:.1f} {}", measuredLevel, useLufs ? L"LUFS" : L"dBFS")
-            : L"--";
-        drawText(std::format(L"当前 {}    目标 {:.1f} {}    调整 {:+.1f} dB",
-                currentValue, targetLevel, useLufs ? L"LUFS" : L"dBFS",
-                snapshot.running ? snapshot.correctionDb : 0.0f),
-            RECT{12, 0, std::max(13, areaWidth - 12), std::min(21, areaHeight)},
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        const int barLeft = 16;
+    const bool compactVisualization = visualizationHeight < 160 || availableGraphHeight < 190;
+    int selectedSessionPercent = 0;
+    bool hasSelectedSessionVolume = false;
+    const int selectedTarget = static_cast<int>(SendMessageW(sessionCombo_, CB_GETCURSEL, 0, 0));
+    if (snapshot.running) {
+        selectedSessionPercent = static_cast<int>(std::lround(snapshot.volumePercent));
+        hasSelectedSessionVolume = true;
+    } else if (selectedTarget >= 0 && selectedTarget < static_cast<int>(targets_.size()) &&
+        targets_[selectedTarget].sessionCount > 0) {
+        selectedSessionPercent = static_cast<int>(std::lround(
+            targets_[selectedTarget].volumePercent));
+        hasSelectedSessionVolume = true;
+    }
+    selectedSessionPercent = std::clamp(selectedSessionPercent, 0, 100);
+    drawText(L"均衡效果", RECT{16, 8, 180, 32}, DT_LEFT | DT_VCENTER);
+    if (!compactVisualization) {
+        drawText(
+            useLufs
+                ? L"当前按 Momentary LUFS 控制（约 400 ms）；Short-term LUFS 仅供观察；颜色表示偏小、接近或偏大。"
+                : L"当前按 RMS dBFS 快速控制；LUFS 仅供观察；颜色表示偏小、接近或偏大。",
+            RECT{190, 8, areaWidth - 16, 32}, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+    if (compactVisualization) {
+        const int labelRight = std::min(144, areaWidth / 3);
+        const int barLeft = std::max(labelRight + 6, 150);
         const int barRight = std::max(barLeft + 1, areaWidth - 16);
-        const int barTop = std::max(22, areaHeight - 18);
-        const int barBottom = std::max(barTop + 1, areaHeight - 2);
-        RECT bar{barLeft, barTop, barRight, barBottom};
-        fill(bar, RGB(232, 235, 239));
-        auto levelToX = [&](float level) {
-            const float normalized = std::clamp((level + 60.0f) / 60.0f, 0.0f, 1.0f);
-            return barLeft + static_cast<int>(std::lround(normalized * (barRight - barLeft)));
+        const int firstRowTop = 34;
+        const int rowHeight = std::max(1, (areaHeight - firstRowTop - 4) / 3);
+        const int barHeight = std::clamp(rowHeight - 3, 5, 12);
+        auto drawCompactRow = [&](int row, const std::wstring& labelText, auto drawTrack) {
+            const int rowTop = firstRowTop + row * rowHeight;
+            const int barTop = rowTop + (rowHeight - barHeight) / 2;
+            drawText(labelText, RECT{12, rowTop, labelRight, rowTop + rowHeight},
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            RECT track{barLeft, barTop, barRight, barTop + barHeight};
+            fill(track, RGB(232, 235, 239));
+            drawTrack(track);
+            frame(track, RGB(184, 191, 198));
         };
-        const int lowerBoundary = levelToX(targetLevel - 1.0f);
-        const int upperBoundary = levelToX(targetLevel + 1.0f);
-        fill(RECT{barLeft, barTop, lowerBoundary, barBottom}, blue);
-        fill(RECT{lowerBoundary, barTop, upperBoundary, barBottom}, green);
-        fill(RECT{upperBoundary, barTop, barRight, barBottom}, red);
-        frame(bar, RGB(184, 191, 198));
-        if (hasMeasurement) {
-            const int measuredX = levelToX(measuredLevel);
-            fill(RECT{measuredX - 2, barTop - 2, measuredX + 3, barBottom + 2},
-                useLufs ? blue : orange);
-        }
+        const int barWidth = barRight - barLeft;
+        auto levelToCompactX = [&](float level) {
+            const float normalized = std::clamp((level + 60.0f) / 60.0f, 0.0f, 1.0f);
+            return barLeft + static_cast<int>(std::lround(normalized * barWidth));
+        };
+        drawCompactRow(0, useLufs ? L"1. LUFS / 目标" : L"1. RMS / 目标",
+            [&](RECT track) {
+                const int lowerBoundary = levelToCompactX(targetLevel - 1.0f);
+                const int upperBoundary = levelToCompactX(targetLevel + 1.0f);
+                fill(RECT{barLeft, track.top, lowerBoundary, track.bottom}, blue);
+                fill(RECT{lowerBoundary, track.top, upperBoundary, track.bottom}, green);
+                fill(RECT{upperBoundary, track.top, barRight, track.bottom}, red);
+                const int targetX = levelToCompactX(targetLevel);
+                fill(RECT{targetX - 1, track.top - 2, targetX + 2, track.bottom + 2}, RGB(25, 70, 130));
+                if (hasMeasurement) {
+                    const int measuredX = levelToCompactX(measuredLevel);
+                    fill(RECT{measuredX - 2, track.top - 2, measuredX + 3, track.bottom + 2},
+                        measuredLevel < targetLevel - 1.0f ? blue
+                            : measuredLevel > targetLevel + 1.0f ? red : green);
+                }
+            });
+        drawCompactRow(1, L"2. 当前调整",
+            [&](RECT track) {
+                const float magnitude = maxCorrectionSlider_ == nullptr ? 18.0f
+                    : static_cast<float>(SendMessageW(maxCorrectionSlider_, TBM_GETPOS, 0, 0));
+                const float correction = snapshot.running ? snapshot.correctionDb : 0.0f;
+                const int zeroX = barLeft + barWidth / 2;
+                const int correctionX = barLeft + static_cast<int>(std::lround(
+                    std::clamp((correction + magnitude) / (2.0f * magnitude), 0.0f, 1.0f) * barWidth));
+                fill(RECT{zeroX, track.top, zeroX + 1, track.bottom}, RGB(75, 82, 91));
+                if (correctionX > zeroX) {
+                    fill(RECT{zeroX, track.top, correctionX, track.bottom}, blue);
+                } else {
+                    fill(RECT{correctionX, track.top, zeroX, track.bottom}, red);
+                }
+            });
+        drawCompactRow(2, L"3. 会话音量",
+            [&](RECT track) {
+                if (hasSelectedSessionVolume) {
+                    const int volumeX = barLeft + static_cast<int>(std::lround(
+                        selectedSessionPercent / 100.0f * barWidth));
+                    fill(RECT{barLeft, track.top, volumeX, track.bottom}, orange);
+                }
+            });
 
         SelectObject(hdc, previousFont);
         DeleteObject(visualizationFont);
         RestoreDC(hdc, savedDc);
         return;
     }
-    const int cardTop = 40;
-    const int cardHeight = 48;
-    const int cardGap = 5;
-    const int cardWidth = 115;
     const int cardLeft = 16;
     auto drawCard = [&](int index,
                         const std::wstring& caption,
                         const std::wstring& value,
                         COLORREF valueColor) {
-        const int left = cardLeft + index * (cardWidth + cardGap);
-        RECT card{left, cardTop, left + cardWidth, cardTop + cardHeight};
+        const int column = index % cardColumns;
+        const int row = index / cardColumns;
+        const int left = cardLeft + column * (cardWidth + cardGap);
+        const int top = cardTop + row * (cardHeight + 5);
+        RECT card{left, top, left + cardWidth, top + cardHeight};
         fill(card, RGB(255, 255, 255));
         frame(card, RGB(218, 224, 231));
-        drawText(caption, RECT{left + 8, cardTop + 4, left + cardWidth - 8, cardTop + 22},
+        drawText(caption, RECT{left + 8, top + 4, left + cardWidth - 8, top + 22},
             DT_LEFT | DT_VCENTER);
         SetTextColor(hdc, valueColor);
-        drawText(value, RECT{left + 8, cardTop + 22, left + cardWidth - 8, cardTop + 45},
+        drawText(value, RECT{left + 8, top + 22, left + cardWidth - 8, top + 45},
             DT_LEFT | DT_VCENTER);
         SetTextColor(hdc, RGB(35, 43, 52));
     };
@@ -1878,12 +2024,19 @@ void GuiApp::DrawVisualization(HDC hdc) {
     drawCard(2, L"Short-term LUFS", snapshot.shortTermLufsValid ? std::format(L"{:.1f}", snapshot.shortTermLufs) : L"--", snapshot.shortTermLufsValid ? blue : gray);
     drawCard(3, L"目标控制音量",
         std::format(L"{:.1f} {}", targetLevel, useLufs ? L"LUFS" : L"dBFS"), blue);
-    drawCard(4, L"会话音量", snapshot.running ? std::format(L"{:.1f}%", snapshot.volumePercent) : L"--", snapshot.running ? orange : gray);
+    drawCard(4, L"会话音量",
+        hasSelectedSessionVolume ? std::format(L"{}%", selectedSessionPercent) : L"--",
+        hasSelectedSessionVolume ? orange : gray);
     drawCard(5, L"当前调整", snapshot.running ? std::format(L"{:+.1f} dB", snapshot.correctionDb) : L"--", !snapshot.running ? gray : snapshot.correctionDb >= 0.0f ? blue : red);
 
     const int barLeft = 150;
-    const int barRight = 720;
+    const int barRight = std::max(barLeft + 1, areaWidth - 24);
     const int barWidth = barRight - barLeft;
+    const float graphScale = std::clamp(
+        static_cast<float>(availableGraphHeight) / nominalGraphHeight, 1.0f, 1.75f);
+    const auto graphY = [graphStart, graphScale](int nominalY) {
+        return graphStart + static_cast<int>(std::lround((nominalY - 96) * graphScale));
+    };
     auto levelToX = [&](float level) {
         const float normalized = std::clamp((level + 60.0f) / 60.0f, 0.0f, 1.0f);
         return barLeft + static_cast<int>(std::lround(normalized * barWidth));
@@ -1892,8 +2045,8 @@ void GuiApp::DrawVisualization(HDC hdc) {
     drawText(
         useLufs ? L"1. Momentary LUFS 与目标（蓝：偏小会提高；绿：接近目标；红：偏大会降低）"
                 : L"1. 实时 RMS 与目标（蓝：偏小会提高；绿：接近目标；红：偏大会降低）",
-        RECT{16, 96, 760, 114}, DT_LEFT | DT_VCENTER);
-    RECT rmsBar{barLeft, 116, barRight, 136};
+        RECT{16, graphY(96), areaWidth - 16, graphY(114)}, DT_LEFT | DT_VCENTER);
+    RECT rmsBar{barLeft, graphY(116), barRight, graphY(136)};
     fill(rmsBar, RGB(232, 235, 239));
     const int lowerBoundary = levelToX(targetLevel - 1.0f);
     const int upperBoundary = levelToX(targetLevel + 1.0f);
@@ -1914,16 +2067,20 @@ void GuiApp::DrawVisualization(HDC hdc) {
         const int currentX = levelToX(measuredLevel);
         fill(RECT{currentX - 4, rmsBar.top - 7, currentX + 5, rmsBar.bottom + 7}, markerColor);
     }
-    drawText(L"-60", RECT{barLeft - 18, 139, barLeft + 20, 157}, DT_LEFT | DT_VCENTER);
-    drawText(useLufs ? L"0 LUFS" : L"0 dBFS", RECT{barRight - 45, 139, barRight + 4, 157}, DT_RIGHT | DT_VCENTER);
+    drawText(L"-60",
+        RECT{barLeft - 18, graphY(139), barLeft + 20, graphY(157)},
+        DT_LEFT | DT_VCENTER);
+    drawText(useLufs ? L"0 LUFS" : L"0 dBFS",
+        RECT{barRight - 45, graphY(139), barRight + 4, graphY(157)},
+        DT_RIGHT | DT_VCENTER);
     drawText(
         std::format(L"目标 {:.0f}", targetLevel),
-        RECT{targetX - 28, 139, targetX + 36, 157}, DT_CENTER | DT_VCENTER);
+        RECT{targetX - 28, graphY(139), targetX + 36, graphY(157)}, DT_CENTER | DT_VCENTER);
 
     drawText(
         L"2. 当前调整：向右为提高会话音量，向左为降低会话音量（相对开始均衡时的音量）",
-        RECT{16, 163, 760, 181}, DT_LEFT | DT_VCENTER);
-    RECT correctionBar{barLeft, 183, barRight, 203};
+        RECT{16, graphY(163), areaWidth - 16, graphY(181)}, DT_LEFT | DT_VCENTER);
+    RECT correctionBar{barLeft, graphY(183), barRight, graphY(203)};
     fill(correctionBar, RGB(232, 235, 239));
     const float correction = snapshot.running ? snapshot.correctionDb : 0.0f;
     const float correctionMagnitude = maxCorrectionSlider_ == nullptr
@@ -1950,26 +2107,37 @@ void GuiApp::DrawVisualization(HDC hdc) {
     LineTo(hdc, correctionZero, correctionBar.bottom + 4);
     SelectObject(hdc, previousPen);
     DeleteObject(centerPen);
-    drawText(std::format(L"降低 -{} dB", static_cast<int>(correctionMagnitude)), RECT{barLeft - 4, 206, barLeft + 76, 224}, DT_LEFT | DT_VCENTER);
-    drawText(L"0", RECT{correctionZero - 12, 206, correctionZero + 12, 224}, DT_CENTER | DT_VCENTER);
-    drawText(std::format(L"提高 +{} dB", static_cast<int>(correctionMagnitude)), RECT{barRight - 76, 206, barRight + 4, 224}, DT_RIGHT | DT_VCENTER);
+    drawText(std::format(L"降低 -{} dB", static_cast<int>(correctionMagnitude)),
+        RECT{barLeft - 4, graphY(206), barLeft + 76, graphY(224)},
+        DT_LEFT | DT_VCENTER);
+    drawText(L"0",
+        RECT{correctionZero - 12, graphY(206), correctionZero + 12, graphY(224)},
+        DT_CENTER | DT_VCENTER);
+    drawText(std::format(L"提高 +{} dB", static_cast<int>(correctionMagnitude)),
+        RECT{barRight - 76, graphY(206), barRight + 4, graphY(224)},
+        DT_RIGHT | DT_VCENTER);
 
     drawText(
         L"3. 当前会话音量：Windows 音量混合器中目标程序的实际滑块位置",
-        RECT{16, 230, 760, 248}, DT_LEFT | DT_VCENTER);
-    RECT sessionBar{barLeft, 250, barRight, 270};
+        RECT{16, graphY(230), areaWidth - 16, graphY(248)}, DT_LEFT | DT_VCENTER);
+    RECT sessionBar{barLeft, graphY(250), barRight, graphY(270)};
     fill(sessionBar, RGB(232, 235, 239));
-    const float sessionPercent = snapshot.running
-        ? std::clamp(snapshot.volumePercent, 0.0f, 100.0f) : 0.0f;
-    const int sessionX = barLeft + static_cast<int>(std::lround(sessionPercent / 100.0f * barWidth));
-    if (snapshot.running) {
+    const int sessionX = barLeft + static_cast<int>(std::lround(
+        selectedSessionPercent / 100.0f * barWidth));
+    if (hasSelectedSessionVolume) {
         fill(RECT{barLeft, sessionBar.top, sessionX, sessionBar.bottom}, orange);
     }
     frame(sessionBar, RGB(184, 191, 198));
-    drawText(L"0%", RECT{barLeft - 14, 273, barLeft + 18, 291}, DT_LEFT | DT_VCENTER);
+    drawText(L"0%",
+        RECT{barLeft - 14, graphY(273), barLeft + 18, graphY(291)},
+        DT_LEFT | DT_VCENTER);
     const int sessionCenter = (barLeft + barRight) / 2;
-    drawText(L"50%", RECT{sessionCenter - 18, 273, sessionCenter + 18, 291}, DT_CENTER | DT_VCENTER);
-    drawText(L"100%", RECT{barRight - 20, 273, barRight + 8, 291}, DT_RIGHT | DT_VCENTER);
+    drawText(L"50%",
+        RECT{sessionCenter - 18, graphY(273), sessionCenter + 18, graphY(291)},
+        DT_CENTER | DT_VCENTER);
+    drawText(L"100%",
+        RECT{barRight - 20, graphY(273), barRight + 8, graphY(291)},
+        DT_RIGHT | DT_VCENTER);
 
     SelectObject(hdc, previousFont);
     DeleteObject(visualizationFont);
@@ -2773,6 +2941,21 @@ LRESULT GuiApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
+        case ID_UI_SCALE:
+            if (HIWORD(wParam) == CBN_SELCHANGE) {
+                const int selectedScale = static_cast<int>(SendMessageW(uiScaleCombo_, CB_GETCURSEL, 0, 0));
+                if (selectedScale >= 0) {
+                    const int percent = 80 + selectedScale * 10;
+                    SetUiScale(percent);
+                    SendMessageW(uiScaleCombo_, CB_SETCURSEL,
+                        (uiScalePercent_ - 80) / 10, 0);
+                    SetStatus(uiScalePercent_ == percent
+                        ? std::format(L"界面缩放已调整为 {}%；点击“保存设置”可在下次启动时保留。", percent)
+                        : std::format(L"受当前显示器可用空间限制，界面缩放已调整为 {}%；点击“保存设置”可保留。",
+                            uiScalePercent_));
+                }
+            }
+            break;
         case ID_REFRESH: RefreshTargets(); break;
         case ID_START: StartNormalization(); break;
         case ID_STOP: StopNormalization(); break;

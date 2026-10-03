@@ -13,6 +13,7 @@ struct Preset {
     float targetLufs = -18.0f;
     float silenceGateDbfs = -72.0f;
     TargetMetric targetMetric = TargetMetric::RmsDbfs;
+    int uiScalePercent = 100;
     float correctionSpeedDbPerSecond = 9.0f;
     float maxCorrectionMagnitudeDb = 36.0f;
     int controlIntervalMs = 200;

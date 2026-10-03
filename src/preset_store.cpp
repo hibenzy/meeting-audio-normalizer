@@ -60,13 +60,14 @@ bool SavePreset(const std::wstring& path, const Preset& preset, std::wstring* er
         SetError(errorMessage, L"无法写入设置文件");
         return false;
     }
-    output << "version=7\n"
+    output << "version=8\n"
            << "system_volume_percent=" << preset.systemVolumePercent << "\n"
            << "session_volume_percent=" << preset.sessionVolumePercent << "\n"
            << "target_dbfs=" << preset.targetDbfs << "\n"
            << "target_lufs=" << preset.targetLufs << "\n"
            << "silence_gate_dbfs=" << preset.silenceGateDbfs << "\n"
            << "target_metric=" << (preset.targetMetric == TargetMetric::MomentaryLufs ? "momentary_lufs" : "rms_dbfs") << "\n"
+           << "ui_scale_percent=" << preset.uiScalePercent << "\n"
            << "correction_speed_db_per_second=" << preset.correctionSpeedDbPerSecond << "\n"
            << "max_correction_magnitude_db=" << preset.maxCorrectionMagnitudeDb << "\n"
            << "control_interval_ms=" << preset.controlIntervalMs << "\n"
@@ -120,6 +121,8 @@ bool LoadPreset(const std::wstring& path, Preset* preset, std::wstring* errorMes
             if (value == L"momentary_lufs") loaded.targetMetric = TargetMetric::MomentaryLufs;
             else if (value == L"rms_dbfs") loaded.targetMetric = TargetMetric::RmsDbfs;
             else { SetError(errorMessage, L"控制模式设置值无效"); return false; }
+        } else if (key == L"ui_scale_percent") {
+            if (!ParseInt(value, &loaded.uiScalePercent)) { SetError(errorMessage, L"界面缩放设置值无效"); return false; }
         } else if (key == L"correction_speed_db_per_second") {
             if (!ParseFloat(value, &loaded.correctionSpeedDbPerSecond)) { SetError(errorMessage, L"调整速度设置值无效"); return false; }
         } else if (key == L"max_correction_magnitude_db") {
@@ -174,6 +177,11 @@ bool LoadPreset(const std::wstring& path, Preset* preset, std::wstring* errorMes
     }
     if (loaded.controlIntervalMs < 50 || loaded.controlIntervalMs > 500) {
         SetError(errorMessage, L"设置文件中的检测间隔超出允许范围（50-500 ms）");
+        return false;
+    }
+    if (loaded.uiScalePercent < 80 || loaded.uiScalePercent > 150 ||
+        loaded.uiScalePercent % 10 != 0) {
+        SetError(errorMessage, L"设置文件中的界面缩放超出允许范围（80%-150%，步长10%）");
         return false;
     }
     *preset = std::move(loaded);
