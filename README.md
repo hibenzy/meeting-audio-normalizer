@@ -2,7 +2,13 @@
 
 Windows 视频会议音量均衡辅助应用的 Phase 1 GUI/命令行原型。
 
-当前发布版本：`0.4.2`。
+当前发布版本：`0.4.3`。
+
+## 0.4.3 发布说明
+
+- 修复 120 DPI 与受限宽度下的控制模式标签、底部选择信息和相邻控件重叠；布局根据实际像素边界为相邻控件保留间距。
+- 布局自动化验收器固定使用 Per-Monitor DPI Awareness V2 坐标上下文，避免测试进程坐标虚拟化造成误报。
+- Release GUI 几何矩阵覆盖默认、高级/诊断、紧凑尺寸、最大化/还原和合成 125%/150% DPI 尺寸换算，均通过。
 
 ## 0.4.2 发布说明
 
@@ -141,4 +147,4 @@ powershell -ExecutionPolicy Bypass -File .\tools\validate_phase1.ps1
 
 程序目录下的 `MeetingAudioNormalizer.settings` 是固定设置文件。启动时如果文件存在，程序会把其中的设置读入界面；如果文件不存在，会自动创建默认文件：控制模式 RMS dBFS、系统音量 `100%`、目标会话音量 `50%`、调整速度 `9.0 dB/s`、最大调整量 `±36 dB`、检测间隔 `200 ms`。点击“保存设置”会覆盖该文件，点击“恢复设置”会重新读取该文件；文件不存在时会提示先保存设置。滑块拖动会立即应用到 Windows 音量或运行中的均衡器；如果要把当前值持久化到设置文件，仍需点击“保存设置”。
 
-关于信息中的版本号和开发者信息位于 `include/meeting_audio/version.h`。修改后重新编译 Release 版本即可。发布新版本时，先执行 Release 构建和 CTest，把新的 EXE、`使用说明.txt` 和说明文件复制到 `dist\MeetingAudioNormalizer-v{版本号}-x64`，再生成带版本号的 ZIP。当前发布版本为 `0.4.2`。
+关于信息中的版本号和开发者信息位于 `include/meeting_audio/version.h`。修改后重新编译 Release 版本即可。发布新版本时，先执行 Release 构建和 CTest，把新的 EXE、`使用说明.txt` 和说明文件复制到 `dist\MeetingAudioNormalizer-v{版本号}-x64`，再生成带版本号的 ZIP。当前发布版本为 `0.4.3`。

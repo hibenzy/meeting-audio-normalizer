@@ -64,6 +64,8 @@ public static class GuiLayoutValidator
         IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr window);
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
     [DllImport("kernel32.dll")]
     private static extern int MulDiv(int number, int numerator, int denominator);
 
@@ -114,6 +116,12 @@ public static class GuiLayoutValidator
 
     public static string Run(string executablePath)
     {
+        IntPtr previousDpiContext = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        if (previousDpiContext == IntPtr.Zero)
+        {
+            throw new InvalidOperationException("Unable to set the layout validator thread to Per-Monitor DPI Aware V2.");
+        }
+
         var process = Process.Start(new ProcessStartInfo(executablePath)
         {
             UseShellExecute = false,
@@ -203,6 +211,7 @@ public static class GuiLayoutValidator
                 process.Kill();
                 process.WaitForExit();
             }
+            SetThreadDpiAwarenessContext(previousDpiContext);
         }
     }
 

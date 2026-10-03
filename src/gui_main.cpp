@@ -275,6 +275,7 @@ private:
     HINSTANCE instance_ = nullptr;
     HWND window_ = nullptr;
     HWND sessionCombo_ = nullptr;
+    HWND controlModeLabel_ = nullptr;
     HWND targetSlider_ = nullptr;
     HWND targetMetricCombo_ = nullptr;
     HWND targetLevelNameLabel_ = nullptr;
@@ -621,7 +622,7 @@ void GuiApp::CreateControls() {
         return control;
     };
 
-    label(L"控制模式", 20, 86, 70, 22);
+    controlModeLabel_ = label(L"控制模式", 20, 86, 70, 22);
     targetMetricCombo_ = CreateWindowW(L"COMBOBOX", nullptr,
         WS_CHILD | WS_VISIBLE | WS_VSCROLL | CBS_DROPDOWNLIST,
         Scale(100), Scale(82), Scale(175), Scale(120), window_,
@@ -717,6 +718,7 @@ void GuiApp::ApplyFontsToControls() {
                          saveSettingsButton_, restoreSettingsButton_, refreshButton_,
                          diagnosticsButton_,
                          autoStartCheck_,
+                         controlModeLabel_,
                          targetLevelNameLabel_, targetValueLabel_,
                          systemVolumeValueLabel_, sessionVolumeValueLabel_,
                          correctionSpeedValueLabel_, maxCorrectionValueLabel_, controlIntervalValueLabel_}) {
@@ -766,6 +768,7 @@ void GuiApp::LayoutControls() {
     visualizationRight_ = Scale(right);
 
     place(sessionCombo_, 100, 48, std::max(80, refreshX - 10 - 100), 160, true);
+    place(controlModeLabel_, kWindowMargin, 86, 70, 22, true);
     place(targetMetricCombo_, 100, 82, narrowLayout ? 160 : 175, 120, true);
     place(targetLevelNameLabel_, narrowLayout ? kWindowMargin : 285,
         narrowLayout ? 116 : 86, 110, 22, true);
@@ -835,6 +838,34 @@ void GuiApp::LayoutControls() {
         selectionHeight, true);
     place(diagnosticsButton_, right - diagnosticsButtonWidth, selectionY,
         diagnosticsButtonWidth, 28, true);
+
+    // Keep static labels clear of adjacent controls using the actual pixel
+    // rectangles. DPI rounding and constrained work areas can otherwise turn
+    // logical-coordinate gaps into visible overlaps.
+    auto constrainLabelBefore = [&](HWND labelControl, HWND followingControl) {
+        if (labelControl == nullptr || followingControl == nullptr) {
+            return;
+        }
+        RECT labelRect{};
+        RECT followingRect{};
+        POINT clientOrigin{};
+        if (!GetWindowRect(labelControl, &labelRect) ||
+            !GetWindowRect(followingControl, &followingRect) ||
+            !ClientToScreen(window_, &clientOrigin)) {
+            return;
+        }
+        const int labelX = labelRect.left - clientOrigin.x;
+        const int labelY = labelRect.top - clientOrigin.y;
+        const int availableWidth = followingRect.left - clientOrigin.x -
+            labelX - Scale(8);
+        if (availableWidth > 0 && labelRect.right > followingRect.left - Scale(8)) {
+            SetWindowPos(labelControl, nullptr, labelX, labelY, availableWidth,
+                labelRect.bottom - labelRect.top, moveFlags);
+        }
+    };
+    constrainLabelBefore(controlModeLabel_, targetMetricCombo_);
+    constrainLabelBefore(selectionInfoLabel_, diagnosticsButton_);
+
     place(diagnosticsLabel_, kWindowMargin, selectionY + selectionHeight + diagnosticsGap,
         explanationWidth, diagnosticsHeight, diagnosticsVisible_);
     place(statusLabel_, kWindowMargin, statusY, explanationWidth, statusHeight, true);
