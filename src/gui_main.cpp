@@ -1839,16 +1839,17 @@ void GuiApp::UpdateSliderLabels() {
 
 void GuiApp::DrawVisualization(HDC hdc) {
     const int savedDc = SaveDC(hdc);
-    SetViewportOrgEx(hdc, visualizationLeft_, visualizationTop_, nullptr);
     SetMapMode(hdc, MM_ANISOTROPIC);
     SetWindowExtEx(hdc, USER_DEFAULT_SCREEN_DPI, USER_DEFAULT_SCREEN_DPI, nullptr);
     const int effectiveDpi = MulDiv(static_cast<int>(dpi_), uiScalePercent_, 100);
     SetViewportExtEx(hdc, effectiveDpi, effectiveDpi, nullptr);
+    SetViewportOrgEx(hdc, visualizationLeft_, visualizationTop_, nullptr);
     RECT area{
         0,
         0,
         Logical(visualizationRight_ - visualizationLeft_),
         Logical(visualizationBottom_ - visualizationTop_)};
+    IntersectClipRect(hdc, area.left, area.top, area.right, area.bottom);
     HBRUSH background = CreateSolidBrush(RGB(248, 250, 253));
     FillRect(hdc, &area, background);
     DeleteObject(background);
@@ -1923,7 +1924,9 @@ void GuiApp::DrawVisualization(HDC hdc) {
         hasSelectedSessionVolume = true;
     }
     selectedSessionPercent = std::clamp(selectedSessionPercent, 0, 100);
-    drawText(L"均衡效果", RECT{16, 8, 180, 32}, DT_LEFT | DT_VCENTER);
+    if (!compactVisualization || areaHeight >= 110) {
+        drawText(L"均衡效果", RECT{16, 8, 180, 32}, DT_LEFT | DT_VCENTER);
+    }
     if (!compactVisualization) {
         drawText(
             useLufs
@@ -1935,15 +1938,20 @@ void GuiApp::DrawVisualization(HDC hdc) {
         const int labelRight = std::min(144, areaWidth / 3);
         const int barLeft = std::max(labelRight + 6, 150);
         const int barRight = std::max(barLeft + 1, areaWidth - 16);
-        const int firstRowTop = 34;
-        const int rowHeight = std::max(1, (areaHeight - firstRowTop - 4) / 3);
-        const int barHeight = std::clamp(rowHeight - 3, 5, 12);
+        const int firstRowTop = areaHeight >= 110
+            ? 34 : std::min(4, areaHeight / 10);
+        const int rowHeight = std::max(1, (areaHeight - firstRowTop) / 3);
+        const int barHeight = std::clamp(rowHeight - 3, 1, 12);
         auto drawCompactRow = [&](int row, const std::wstring& labelText, auto drawTrack) {
             const int rowTop = firstRowTop + row * rowHeight;
-            const int barTop = rowTop + (rowHeight - barHeight) / 2;
-            drawText(labelText, RECT{12, rowTop, labelRight, rowTop + rowHeight},
+            if (rowTop >= areaHeight) {
+                return;
+            }
+            const int rowBottom = std::min(areaHeight, rowTop + rowHeight);
+            const int barTop = rowTop + std::max(0, (rowHeight - barHeight) / 2);
+            drawText(labelText, RECT{12, rowTop, labelRight, rowBottom},
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            RECT track{barLeft, barTop, barRight, barTop + barHeight};
+            RECT track{barLeft, barTop, barRight, std::min(rowBottom, barTop + barHeight)};
             fill(track, RGB(232, 235, 239));
             drawTrack(track);
             frame(track, RGB(184, 191, 198));

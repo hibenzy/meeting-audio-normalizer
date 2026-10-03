@@ -2777,3 +2777,26 @@ powershell -ExecutionPolicy Bypass -File .\tools\validate_phase1.ps1 `
 - 1920 逻辑像素宽时每卡约 304 px，卡片总宽约 1884 px；1536 逻辑像素宽（1920 屏幕的 125% 缩放）时每卡约 240 px，网格仍贴合可用宽度。
 - 新的隔离 Release 构建目录 `build-vs-release-layout` 已完整构建；Release CTest 6/6 通过，CLI `self-test` 通过。
 - 当前旧版 Release GUI 窗口仍开着，布局验证脚本会拒绝同名进程以免错误附着；未关闭该窗口，因此本轮没有对新卡片宽度重跑几何脚本。原生截图通道仍返回 `FrameArrived timed out: timed out waiting on channel`。新版本 GUI 位于 `build-vs-release-layout/Release/meeting_normalizer_gui.exe`，待窗口退出后再运行几何矩阵并做目视复核。
+
+---
+
+# 80. 2026-10-04 紧凑绘图区裁剪与轨道边界复核
+
+## 修复
+
+- 自绘 HDC 的映射设置顺序调整为先设置映射模式/比例，再设置视口原点；避免映射模式变更影响绘图区原点定位。
+- 对父窗口绘制增加绘图区裁剪区域，指标卡、文本和轨道均不能画到面板外，避免图形覆盖相邻控件。
+- 紧凑绘图区高度不足 110 逻辑像素时隐藏标题并压缩首行留白；轨道高度最低降到 1 像素，并按行单元裁剪，避免最低高度情况下条带行相互覆盖或越出面板。
+
+## 验证
+
+- `build-vs-release-layout` Release 与 Debug 全量构建成功；两种配置 CTest 均 6/6 通过。
+- Release CLI `self-test` 通过。
+- 对紧凑轨道行/条带几何进行 3–2000 逻辑像素高度穷举，1998 个高度均产生三条互不重叠且位于各自行单元内的轨道；绘图区外溢由 GDI 裁剪限制。
+- 代码级布局矩阵与截图验收尚未重跑：本机 PID 16700 的窗口仍由旧文件 `build-vs-release/Release/meeting_normalizer_gui.exe` 运行；新版与旧版共用 `Local\MeetingAudioNormalizer.SingleInstance`，启动新版只会唤前旧窗口。该进程保持未终止，避免在未知均衡状态时强制退出而漏掉会话音量恢复。Computer Use 原生截图通道此前持续超时。
+
+## 下一步与验收边界
+
+1. 先在旧 GUI 中停止均衡并通过托盘“退出”正常关闭，再启动本节新版 `build-vs-release-layout/Release/meeting_normalizer_gui.exe`；否则单实例机制展示的仍是旧二进制。
+2. 旧进程结束后重跑 `tools/validate_gui_layout.ps1 -GuiPath .\build-vs-release-layout\Release\meeting_normalizer_gui.exe`，再人工检查普通窗口/最大化/高级设置下三条轨道及会话音量条。
+3. 本节修复已通过构建、单元测试和轨道几何穷举，但不能替代 Win32 子控件矩阵及真实像素截图验收；正式 0.4.4 包未更新。
