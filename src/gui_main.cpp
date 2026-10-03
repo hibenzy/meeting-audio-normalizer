@@ -947,6 +947,10 @@ void GuiApp::LayoutControls() {
     place(diagnosticsLabel_, kWindowMargin, selectionY + selectionHeight + diagnosticsGap,
         explanationWidth, diagnosticsHeight, diagnosticsVisible_);
     place(statusLabel_, kWindowMargin, statusY, explanationWidth, statusHeight, true);
+
+    const RECT visualizationRect{
+        visualizationLeft_, visualizationTop_, visualizationRight_, visualizationBottom_};
+    InvalidateRect(window_, &visualizationRect, FALSE);
 }
 
 void GuiApp::SetAdvancedVisibility(bool visible) {
