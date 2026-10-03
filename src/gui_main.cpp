@@ -805,7 +805,8 @@ void GuiApp::LayoutControls() {
         clientHeight >= (diagnosticsVisible_ ? minimumAdvancedClientHeight : minimumAdvancedClientHeight - 48);
     place(autoStartCheck_, kWindowMargin, compactAdvanced ? 342 : 440, 300, 28, showAutoStart);
 
-    const int primaryY = showAdvanced ? (compactAdvanced ? 378 : 472) : 116;
+    const int primaryY = showAdvanced ? (compactAdvanced ? 378 : 472)
+        : (narrowLayout ? 154 : 116);
     place(applySettingsButton_, kWindowMargin, primaryY, 82, 28, true);
     place(saveSettingsButton_, kWindowMargin + 87, primaryY, 82, 28, true);
     place(restoreSettingsButton_, kWindowMargin + 174, primaryY, 82, 28, true);
@@ -821,7 +822,7 @@ void GuiApp::LayoutControls() {
 
     visualizationTop_ = showAdvanced
         ? (compactAdvanced ? (narrowLayout ? 450 : 418) : (narrowLayout ? 548 : 512))
-        : (narrowLayout ? 210 : 170);
+        : (narrowLayout ? 224 : 170);
     const int statusHeight = compactAdvanced && !quickGuideVisible_ ? 48 : 72;
     const int selectionHeight = compactAdvanced ? 32 : 42;
     const int statusY = clientHeight - kWindowMargin - statusHeight;

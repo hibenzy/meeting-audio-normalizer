@@ -143,6 +143,23 @@ public static class GuiLayoutValidator
             Thread.Sleep(250);
             results.Add(Audit(window, "default"));
 
+            var defaultNarrowSizes = new[]
+            {
+                new Point { X = 700, Y = 660 },
+                new Point { X = 640, Y = 660 },
+                new Point { X = 500, Y = 660 }
+            };
+            foreach (Point size in defaultNarrowSizes)
+            {
+                ResizeForTest(window, size.X, size.Y);
+                Thread.Sleep(250);
+                results.Add(Audit(window, String.Format(
+                    "default at constrained {0}x{1}", size.X, size.Y)));
+            }
+
+            ResizeForTest(window, 780, 660);
+            Thread.Sleep(250);
+
             SendMessage(window, WmCommand, new IntPtr(1020), IntPtr.Zero);
             Thread.Sleep(250);
             results.Add(Audit(window, "advanced"));
@@ -190,11 +207,15 @@ public static class GuiLayoutValidator
             Thread.Sleep(250);
             results.Add(AssertMinimumTrackSize(window, 120, 440, 674,
                 "simulated WM_DPICHANGED at 125% (OS DPI unchanged)"));
+            results.Add(Audit(window,
+                "simulated WM_DPICHANGED layout at 125% (OS DPI unchanged)"));
 
             SimulateDpiChange(window, 144, 780, 680);
             Thread.Sleep(250);
             results.Add(AssertMinimumTrackSize(window, 144, 440, 674,
                 "simulated WM_DPICHANGED at 150% (OS DPI unchanged)"));
+            results.Add(Audit(window,
+                "simulated WM_DPICHANGED layout at 150% (OS DPI unchanged)"));
 
             SimulateDpiChange(window, originalDpi, 1100, 900);
             Thread.Sleep(250);
