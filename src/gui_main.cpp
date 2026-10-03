@@ -360,24 +360,24 @@ std::wstring FileName(const std::wstring& path) {
 }
 
 std::filesystem::path SettingsFilePath() {
-    wchar_t modulePath[32768]{};
-    const DWORD length = GetModuleFileNameW(nullptr, modulePath,
-        static_cast<DWORD>(std::size(modulePath)));
-    if (length == 0 || length >= std::size(modulePath)) {
+    std::wstring modulePath(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, modulePath.data(),
+        static_cast<DWORD>(modulePath.size()));
+    if (length == 0 || length >= modulePath.size()) {
         return std::filesystem::current_path() / kSettingsFileName;
     }
-    return std::filesystem::path(std::wstring(modulePath, length)).parent_path() /
+    return std::filesystem::path(modulePath.substr(0, length)).parent_path() /
         kSettingsFileName;
 }
 
 std::filesystem::path QuickGuideFilePath() {
-    wchar_t modulePath[32768]{};
-    const DWORD length = GetModuleFileNameW(nullptr, modulePath,
-        static_cast<DWORD>(std::size(modulePath)));
-    if (length == 0 || length >= std::size(modulePath)) {
+    std::wstring modulePath(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, modulePath.data(),
+        static_cast<DWORD>(modulePath.size()));
+    if (length == 0 || length >= modulePath.size()) {
         return std::filesystem::current_path() / kQuickGuideFileName;
     }
-    return std::filesystem::path(std::wstring(modulePath, length)).parent_path() /
+    return std::filesystem::path(modulePath.substr(0, length)).parent_path() /
         kQuickGuideFileName;
 }
 
@@ -1049,18 +1049,19 @@ bool GuiApp::SetAutoStartEnabled(bool enabled) const {
     if (FAILED(result)) {
         return false;
     }
-    wchar_t modulePath[32768]{};
-    const DWORD length = GetModuleFileNameW(nullptr, modulePath,
-        static_cast<DWORD>(std::size(modulePath)));
-    if (length == 0 || length >= std::size(modulePath)) {
+    std::wstring modulePath(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, modulePath.data(),
+        static_cast<DWORD>(modulePath.size()));
+    if (length == 0 || length >= modulePath.size()) {
         shellLink->Release();
         return false;
     }
-    result = shellLink->SetPath(modulePath);
+    modulePath.resize(length);
+    result = shellLink->SetPath(modulePath.c_str());
     if (SUCCEEDED(result)) result = shellLink->SetArguments(L"--startup");
     if (SUCCEEDED(result)) {
         const std::filesystem::path workingDirectory =
-            std::filesystem::path(std::wstring(modulePath, length)).parent_path();
+            std::filesystem::path(modulePath).parent_path();
         result = shellLink->SetWorkingDirectory(workingDirectory.c_str());
     }
     IPersistFile* persistFile = nullptr;
@@ -3237,7 +3238,11 @@ int GuiApp::Run() {
 
 }  // namespace
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int) {
+int WINAPI wWinMain(
+    _In_ HINSTANCE instance,
+    _In_opt_ HINSTANCE,
+    _In_ PWSTR commandLine,
+    _In_ int) {
     if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
         SetProcessDPIAware();
     }

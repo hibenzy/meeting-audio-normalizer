@@ -109,7 +109,9 @@ LoudnessStats LoudnessAnalyzer::Analyze(
     }
 
     for (std::uint32_t frame = 0; frame < frames; ++frame) {
-        const BYTE* frameData = data + frame * format.nBlockAlign;
+        const BYTE* frameData = silent
+            ? nullptr
+            : data + frame * format.nBlockAlign;
         double energy = 0.0;
         for (std::uint16_t channel = 0; channel < channels_; ++channel) {
             const double sample = silent ? 0.0 : LevelAnalyzer::ReadSample(

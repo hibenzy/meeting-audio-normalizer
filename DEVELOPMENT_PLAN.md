@@ -2680,3 +2680,59 @@ Feedback Controller Internals
 - 已生成独立测试包 `dist/MeetingAudioNormalizer-0.4.4-ui-test-4-x64.zip`；包内 GUI 与 Release 产物 SHA-256 均为 `548857B736DBA17AE2BC362F04729DC47C98D4E277E827BA40EAAB188D75B5E7`，ZIP SHA-256 为 `9C70D8C96209D10326C0C19D3A51767B64F7445E44626563AF506156F11150E2`。
 - 几何矩阵证明可见子控件无相互重叠或越界；尚未用截图对自绘三条轨道作像素级人工确认，真实 100%/150% DPI 与多显示器也仍待实际桌面验收。
 - 本里程碑不更新版本号或覆盖正式包；正式发布版本仍为 0.4.4。
+
+---
+
+# 77. 2026-10-04 全项目审计与开发交接
+
+## 当前状态
+
+- 正式版本基线仍为 0.4.4；本轮没有修改版本号，也没有覆盖 `dist/` 中的正式发布包。
+- 当前主分支基点为 `e4e132f`。用户确认缩放设置和三条紧凑指示轨道被删除属于误改；本轮已保留仓库中原有实现，并未回退这两项功能。
+- 审查覆盖 GUI 布局与生命周期、音频分析/采集、反馈与均衡流程、进程树识别、会话音量读写/恢复、CLI、自检、设置/预设持久化、构建配置和验证脚本。未发现更多已复现的功能性故障。
+
+## 本轮修复
+
+1. 静音 WASAPI 缓冲区允许 `data == nullptr`。分析器此前仍会对空指针做帧偏移运算；现在静音帧不计算/解引用缓冲区地址，现有静音输入测试覆盖此路径。
+2. 进程路径和模块路径的 32K 字符缓冲区从栈数组移至 `std::wstring` 堆存储，覆盖会话管理、进程跟踪、GUI 设置/快速指南路径和登录启动快捷方式。路径容量及失败回退行为保持不变，避免这些函数各自占用约 64 KB 栈空间。
+3. `wWinMain` 参数补齐与 Windows SDK 一致的 SAL 注解，消除 MSVC 静态分析的签名注解不匹配提示。
+4. `ARCHITECTURE.md` 产品基线元数据由过期的 0.3.1 校正为实际 0.4.4；架构边界和决策未改变。
+
+## 验证证据
+
+- Visual Studio 2026 / MSVC x64：Debug、Release、Release GUI 均成功构建；额外 `/analyze` 构建成功，修复上述栈使用提示及签名注解提示后无 MSVC 分析告警。
+- Debug CTest 6/6、Release CTest 6/6 通过；Release CLI `self-test` 通过。
+- `tools/validate_gui_layout.ps1` 通过。当前桌面实际 DPI 为 120（Windows 显示缩放 125%）；覆盖普通/高级/诊断、80%–150% 缩放请求（超过可用上限时正确限制至 110%）、受限尺寸、窄窗口、最大化/还原及模拟 125%/150% DPI 变化。最大化客户区 1920×1001；检查到的 38 个可见控件矩形均无相交或越界。
+- `tools/validate_phase1.ps1 -ToneSeconds 8 -NormalizeSeconds 3` 通过。WASAPI 测试音会话从 40% 调整后恢复至 40%，清理测试音进程成功。
+- `git diff --check` 通过。
+
+## 交接边界与剩余风险
+
+- 本轮布局矩阵断言的是 Win32 子控件矩形，不能验证父窗口自绘区域中的三条图形轨道像素是否正确显示。Computer Use 原生窗口截图连续超时，因此仍需人工目视确认高级设置下三条轨道。
+- 尚未在真实 100%/150% 显示缩放和多显示器间拖动环境做视觉验收；模拟 DPI 消息不替代真实显示器测试。
+- WASAPI 验证仅覆盖当前 Windows 默认播放端点和合成测试音；不等于真实会议软件、真实会议网络或不同声卡驱动的完整验收。
+- 未知多声道扬声器布局下 LUFS 通道权重仍值得单独核对；当前实现没有用端点通道掩码区分标准布局，本轮不据此改变测量算法。
+- 代码和文档验证不代表正式安装包已重建；如要交付二进制，应由 Release 构建重新生成单独测试包并核对哈希，正式 0.4.4 包保持原样。
+
+## 下一轮建议顺序
+
+1. 在用户实际桌面目视检查普通/最大化窗口的高级设置三条轨道及会话音量条；保存截图作为 UI 验收证据。
+2. 有条件时再测真实 100%、150% DPI 和至少一次跨显示器移动/最大化/还原；若无对应显示器环境，记录为未覆盖而不要用模拟结果替代。
+3. 核对常见 5.1/7.1 声道布局下的 LUFS 通道权重，先确定 `WAVEFORMATEXTENSIBLE` 通道掩码到声道索引的映射，再添加针对性测试后决定是否改算法。
+4. 以上验收之外没有已知阻塞当前 C++ 单元测试、CLI 自检或 WASAPI 会话恢复的缺陷；不要仅为完成审计而扩展首次运行向导或改写音频架构。
+
+## 可复用验证命令
+
+在带有 MSVC x64 工具链的 Visual Studio Developer PowerShell 中，从仓库根目录运行：
+
+```powershell
+cmake -S . -B build-debug-current -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
+cmake --build build-debug-current
+ctest --test-dir build-debug-current --output-on-failure
+
+cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+cmake --build build-release
+ctest --test-dir build-release --output-on-failure
+.\tools\validate_gui_layout.ps1 -GuiPath .\build-debug-current\meeting_normalizer_gui.exe
+.\tools\validate_phase1.ps1 -ToneSeconds 8 -NormalizeSeconds 3
+```

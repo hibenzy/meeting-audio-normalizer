@@ -28,11 +28,11 @@ ProcessDetails QueryProcessDetails(DWORD processId) {
         return {};
     }
 
-    wchar_t buffer[32768]{};
-    DWORD size = static_cast<DWORD>(std::size(buffer));
+    std::wstring buffer(32768, L'\0');
+    DWORD size = static_cast<DWORD>(buffer.size());
     ProcessDetails details;
-    if (QueryFullProcessImageNameW(process, 0, buffer, &size)) {
-        details.imagePath.assign(buffer, size);
+    if (QueryFullProcessImageNameW(process, 0, buffer.data(), &size)) {
+        details.imagePath.assign(buffer.data(), size);
     }
     FILETIME creationTime{};
     FILETIME exitTime{};

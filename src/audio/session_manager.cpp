@@ -86,16 +86,16 @@ std::wstring SessionManager::ProcessPath(DWORD processId) {
         return L"<unavailable>";
     }
 
-    wchar_t buffer[32768]{};
-    DWORD size = static_cast<DWORD>(std::size(buffer));
-    const BOOL success = QueryFullProcessImageNameW(process, 0, buffer, &size);
+    std::wstring buffer(32768, L'\0');
+    DWORD size = static_cast<DWORD>(buffer.size());
+    const BOOL success = QueryFullProcessImageNameW(process, 0, buffer.data(), &size);
     CloseHandle(process);
 
     if (!success) {
         return L"<unavailable>";
     }
 
-    return std::wstring(buffer, size);
+    return buffer.substr(0, size);
 }
 
 bool SessionManager::Refresh(std::wstring* errorMessage) {
