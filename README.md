@@ -1,0 +1,144 @@
+# Meeting Audio Normalizer
+
+Windows 视频会议音量均衡辅助应用的 Phase 1 GUI/命令行原型。
+
+当前发布版本：`0.4.2`。
+
+## 0.4.2 发布说明
+
+- 完成 0.4.x 主界面与操作流程更新：可调整窗口大小，支持折叠高级设置和诊断信息，并优化紧凑窗口布局。
+- 修正窄窗口下目标滑块标签与轨道重叠、缩小窗口后底部提示与操作相交的问题；窗口会限制在当前显示器工作区内，空间不足时高级设置会拒绝展开或自动收起。
+- 增加系统托盘状态、当前用户可选的 Windows 登录启动，以及登录后隐藏到托盘。
+- Debug/Release 自动测试、WASAPI 设备验证，以及 1920×1080（125%）和 1280×720（96%）桌面下的控件几何回归通过；覆盖窄窗口、最大化/还原和工作区边界。
+- 注意：本版尚未完成真实 150% DPI、多显示器拖动和截图人工视觉验收；合成 150% DPI 测试仅检查消息处理与尺寸换算。
+
+当前原型验证三项底层能力：
+
+- 枚举默认播放设备上的音频会话。
+- 读取默认播放设备的 WASAPI Loopback，并显示 RMS/Peak 电平。
+- 对捕获 PCM 计算 BS.1770 风格 K 加权的 Momentary/Short-term LUFS，并在 GUI 中显示。
+- 按会话索引设置会话级音量。
+- 按进程捕获音频，并以会话音量反馈控制逐步接近目标 RMS dBFS 或 Momentary LUFS。
+- 自动控制期间检测外部音量变化，短暂让用户操作接管。
+- 控制结束时恢复目标进程的原始会话音量。
+- Windows 原生控制面板和系统托盘常驻入口。
+
+GUI 版本支持扫描当前音频会话、选择会议应用、用滑块设置系统音量和目标会话音量，并选择 `RMS dBFS（快速）` 或 `Momentary LUFS（听感）` 作为控制模式。彩色图形同时显示当前控制值、RMS、Momentary LUFS、Short-term LUFS、目标参考线、当前调整和会话音量位置。Short-term LUFS 仅用于观察。点击“检测3秒并设置目标”后，程序会用 3 秒平均 RMS 或有效 Momentary LUFS 自动填入目标控制音量。系统音量、目标会话音量、调整速度、最大调整量和检测间隔默认隐藏，点击“显示高级设置”后再调整。高级设置还提供默认关闭的“Windows 启动时运行并隐藏到托盘”；启用后仅为当前 Windows 用户创建登录启动快捷方式。设置通过程序目录下固定的 `MeetingAudioNormalizer.settings` 文件保存、恢复和编辑；程序启动时会自动读取该文件，不存在时会创建默认文件，同时记住上次有效的窗口位置、大小和最大化状态。主窗口支持标准 Windows 调整大小、最大化、还原和最小化；基础响应式布局会让实时可视化区域优先使用新增空间，底部选择信息和状态提示保持可见；关闭窗口仍然只隐藏到系统托盘。程序还支持系统托盘常驻、单实例运行、“使用说明”和“关于”菜单。
+
+## 界面名词对照
+
+下表记录界面旧名称、新名称和预留的英文名称。英文名称用于以后增加多语言界面；设置文件中的技术键名保持兼容，不随界面改名。
+
+| 旧名称 | 当前界面名称 | English name |
+|---|---|---|
+| 控制指标 | 控制模式 | Control Mode |
+| 目标电平 | 目标控制音量 | Target Control Level |
+| 修正速度 | 调整速度 | Adjustment Speed |
+| 最大修正幅度 | 最大调整量 | Maximum Adjustment |
+| 控制周期 | 检测间隔 | Detection Interval |
+| 系统主音量 | 系统音量 | System Volume |
+| 当前修正 | 当前调整 | Current Adjustment |
+| 目标会话音量 | 目标会话音量 | Target Session Volume |
+
+“目标控制音量”的英文采用 `Target Control Level`，因为它表示 dBFS 或 LUFS 电平，不是 Windows 的百分比音量。
+
+详细的概念解释、参数建议、双 Zoom 进程选择方法、自动均衡生效验证、系统音量与程序会话音量的区别，以及当前版本限制，请阅读[使用说明](使用说明.md)。发布包中也包含同名说明文件。
+
+程序图标使用 `assets/meeting_audio_normalizer_source.png` 设计稿生成的多尺寸 Windows 图标，窗口、任务栏和系统托盘使用同一图标资源。
+
+当前 GUI 一次跟踪一个选定程序及其子进程树，自动均衡调节的是该程序的 Windows 音频会话音量；系统音量由用户手动控制，自动均衡线程不会持续改变它。拖动系统音量或目标会话音量滑块时会立即写入 Windows；目标会话音量设置会应用到选定进程树中的所有可读会话。
+
+## 构建
+
+在 Visual Studio Developer Command Prompt 或已加载 MSVC 环境的 PowerShell 中执行：
+
+```powershell
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+如果没有 Ninja，可以使用 Visual Studio 生成器：
+
+```powershell
+cmake -S . -B build -G "Visual Studio 18 2026" -A x64 -DBUILD_TESTING=ON
+cmake --build build --config Debug
+ctest --test-dir build -C Debug --output-on-failure
+```
+
+生成可运行的 Release GUI 和命令行程序：
+
+```powershell
+cmake -S . -B build-release-manual -G "Visual Studio 18 2026" -A x64 -DBUILD_TESTING=ON
+cmake --build build-release-manual --config Release --parallel
+ctest --test-dir build-release-manual -C Release --output-on-failure
+.\build-release-manual\Release\meeting_normalizer.exe self-test
+```
+
+如果已有本项目的 Visual Studio 构建目录，也可以直接编译 GUI：
+
+```powershell
+& "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\MSBuild\Current\Bin\MSBuild.exe" `
+  .\build-release-o2-current\meeting_normalizer_gui.vcxproj /m `
+  /p:Configuration=Release /p:Platform=x64 /v:minimal
+```
+
+## 运行
+
+Ninja 生成器的可执行文件位于 `build` 目录：
+
+```powershell
+.\build\meeting_normalizer.exe sessions
+.\build\meeting_normalizer.exe monitor 10
+.\build\meeting_normalizer.exe monitor-process 1234 10
+.\build\meeting_normalizer.exe set-session-volume 0 60
+.\build\meeting_normalizer.exe set-process-volume 1234 60
+.\build\meeting_normalizer.exe normalize-process 1234 60 -20
+.\build\meeting_normalizer.exe self-test
+```
+
+GUI 版本：
+
+```powershell
+.\build\meeting_normalizer_gui.exe
+```
+
+GUI 启动后会显示当前有音频会话的应用，Zoom、Teams、Webex 等会议应用会优先显示。列表优先使用 `Zoom`、`Teams`、`Chrome` 等易读名称，PID 和会话信息作为次级信息保留；列表会在启动后自动检查会话变化，也可以点击“刷新”立即更新。主窗口可以拖动边框或四角调整大小，也可以使用标题栏的最大化、还原和最小化按钮；窗口缩小时会保持最小可用尺寸，窗口放大时实时可视化区域会优先扩展，底部状态信息仍保持在窗口内。
+
+同一个会议软件出现两个或多个进程是正常的。选择方法是：先播放会议远端声音或共享视频声音，选中一个 PID，点击“检测3秒并设置目标”；检测成功后状态会显示 3 秒平均值，目标滑块会被自动写入该结果。能持续检测到明显电平的 PID 才是优先目标；另一个进程可能只是界面、更新器或辅助进程，通常检测不到有效声音。确认后点击“开始均衡”。
+
+开始均衡后，程序保存所选进程的完整可执行文件路径、PID 和进程创建时间，并记录启动时已存在的同路径进程实例。它会跟踪所选 PID 的子进程树；原实例退出时暂停控制，等待同一路径的新实例出现，并优先选择有活动音频会话的新实例。均衡开始前就存在的其他同名进程不会被接管；即使 Windows 随后重复使用原 PID，也会通过创建时间识别为新的进程实例。
+
+关闭窗口会隐藏到系统托盘，右键托盘图标可以打开窗口、开始/停止均衡、查看“使用说明”和“关于”信息或退出；托盘提示会显示当前目标应用和均衡状态。简明说明保存在程序目录下的 `使用说明.txt`，可以直接编辑；托盘菜单每次点击“使用说明”都会重新读取该文件。启动后和停止均衡 30 秒后，底部信息框会显示该文件内容；均衡期间继续显示实时状态。目标应用信息下方的“显示诊断”按钮可展开 PID、会话、捕获和分析指标，普通操作不需要展开。停止均衡和退出程序都会尝试恢复启动前的会话音量。
+
+数值参数使用滑块：目标控制音量随控制模式切换，RMS 为 `-96.0` 到 `0.0 dBFS`，LUFS 为 `-60.0` 到 `0.0 LUFS`；系统音量和目标会话音量为 `0%` 到 `100%`；调整速度为 `0.5–20.0 dB/s`，最大调整量为 `±1–36 dB`，检测间隔为 `50–500 ms`。默认设置为 RMS dBFS、系统音量 `100%`、目标会话音量 `50%`、调整速度 `9.0 dB/s`、最大调整量 `±36 dB`、检测间隔 `200 ms`。切换到 LUFS 时检测间隔自动改为 `400 ms`，切回 RMS 时自动改为 `200 ms`。所有滑块在开始均衡后仍可移动；拖动目标控制音量、调整速度、最大调整量或检测间隔会即时更新运行中的均衡器。系统音量、目标会话音量和三个反馈参数默认折叠隐藏，点击“显示高级设置”后显示。版本 `0.3.0` 增加了可编辑的托盘“使用说明”和启动/停止后的操作提示，并保留了 `0.2.0` 的标签布局改进；第二次启动程序时不会创建第二个窗口，而会尝试激活已经运行的窗口。
+
+Visual Studio 生成器的 Debug 可执行文件位于 `build\Debug` 目录：
+
+```powershell
+.\build\Debug\meeting_normalizer.exe sessions
+```
+
+`set-session-volume` 会改变选定音频会话的实际音量。执行前先使用 `sessions` 确认索引。
+
+`normalize-process` 的参数依次为目标 PID、运行秒数和目标 RMS 电平（dBFS，默认值为 `30` 秒和 `-20 dBFS`）。命令行模式保持 RMS 控制；GUI 可选择 RMS dBFS 或 Momentary LUFS。它优先使用进程级 Loopback，控制该 PID 的可控会话，并在正常结束或捕获失败后尝试恢复启动时读取的会话音量。
+
+`self-test` 不访问音频设备，使用合成电平验证控制器的收敛、死区、静音冻结、变化速率和外部音量接管，适合在没有播放设备的机器上做快速验收。`meeting_tone_source.exe` 是真实 WASAPI 测试音源，可配合 `normalize-process` 做设备级闭环验收。
+
+版本 `0.3.1` 增加了可在 `MeetingAudioNormalizer.settings` 中编辑的 `silence_gate_dbfs` 静音门限，默认 `-72 dBFS`。极低电平底噪不再触发持续增益，程序会保留当前会话音量和调整值；声音恢复到门限以上后继续自动均衡。该参数不显示在主界面，修改后点击“恢复设置”或重启程序生效。
+
+有可用默认播放设备时，可运行完整验收脚本：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tools\validate_phase1.ps1
+```
+
+脚本会启动测试音源、设置 40% 初始会话音量、运行自动均衡，并检查结束时各会话是否恢复到 40%。
+
+若脚本报告 `GetDefaultAudioEndpoint failed: HRESULT 0x80070490`，请先连接或启用扬声器/耳机，并在 Windows 声音设置中将其设为默认输出设备。
+
+也可以直接使用 VLC 测试：播放一个持续音频，刷新会话列表，选择 `vlc.exe` 的实际发声 PID，点击“检测3秒并设置目标”，确认目标滑块已更新后再开始均衡。停止后应看到 VLC 会话音量恢复到开始均衡前的值。
+
+程序目录下的 `MeetingAudioNormalizer.settings` 是固定设置文件。启动时如果文件存在，程序会把其中的设置读入界面；如果文件不存在，会自动创建默认文件：控制模式 RMS dBFS、系统音量 `100%`、目标会话音量 `50%`、调整速度 `9.0 dB/s`、最大调整量 `±36 dB`、检测间隔 `200 ms`。点击“保存设置”会覆盖该文件，点击“恢复设置”会重新读取该文件；文件不存在时会提示先保存设置。滑块拖动会立即应用到 Windows 音量或运行中的均衡器；如果要把当前值持久化到设置文件，仍需点击“保存设置”。
+
+关于信息中的版本号和开发者信息位于 `include/meeting_audio/version.h`。修改后重新编译 Release 版本即可。发布新版本时，先执行 Release 构建和 CTest，把新的 EXE、`使用说明.txt` 和说明文件复制到 `dist\MeetingAudioNormalizer-v{版本号}-x64`，再生成带版本号的 ZIP。当前发布版本为 `0.4.2`。

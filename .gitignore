@@ -1,0 +1,14 @@
+# Generated build trees and compiler output.
+/build*/
+/*.log
+/CMakeUserPresets.json
+/.vs/
+
+# Keep only the current, verified release package in the published project.
+/dist/*
+!/dist/MeetingAudioNormalizer-v0.4.2-x64/
+!/dist/MeetingAudioNormalizer-v0.4.2-x64.zip
+
+# User-specific runtime settings stay local; the package contains its own
+# clean default settings file.
+/MeetingAudioNormalizer.settings

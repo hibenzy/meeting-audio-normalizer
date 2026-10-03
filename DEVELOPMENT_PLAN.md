@@ -1,0 +1,2637 @@
+# Meeting Audio Normalizer Development Plan
+
+## 1. 文档信息
+
+| 项目 | 内容 |
+|---|---|
+| 项目名称 | Meeting Audio Normalizer |
+| 中文名称 | 视频会议音量均衡辅助应用 |
+| 当前发布版本 | 0.4.2 |
+| 当前开发阶段 | 0.4.x UI/UX 产品化 |
+| 目标平台 | Windows 10 22H2、Windows 11 x64 |
+| 核心语言 | C++20 |
+| UI 技术 | 原生 Win32 |
+| 构建系统 | CMake |
+
+本文档用于记录 Meeting Audio Normalizer 后续已经确定的开发方向、任务顺序、验收标准和阶段边界。
+
+本文档与 `ARCHITECTURE.md` 的职责不同：
+
+```text
+ARCHITECTURE.md
+=
+已经形成结论的长期架构和产品原则
+
+DEVELOPMENT_PLAN.md
+=
+接下来准备如何实施、按什么顺序实施、如何验收
+```
+
+开发过程中如果某项工作形成新的长期架构结论，应同步更新 `ARCHITECTURE.md`。
+
+---
+
+# 2. 当前开发基线
+
+上一稳定基线：
+
+```text
+Meeting Audio Normalizer 0.3.1
+
+当前发布版本为 `0.4.2`；本轮发布的人工高 DPI/多显示器验收状态见第 73 节。
+```
+
+当前已经具备的主要功能包括：
+
+- Windows 音频会话枚举。
+- 默认播放设备 WASAPI Loopback。
+- 进程级 Loopback Capture。
+- RMS / Peak 分析。
+- BS.1770 风格 K-weighting。
+- Momentary LUFS。
+- Short-term LUFS。
+- RMS dBFS 控制模式。
+- Momentary LUFS 控制模式。
+- 会话音量反馈控制。
+- 用户音量基线。
+- 调整速度限制。
+- 最大调整量。
+- 死区。
+- 静音门限。
+- 静音期间冻结控制。
+- 外部会话音量变化检测。
+- 用户手动调整后重新建立基线。
+- 目标进程退出和重启跟踪。
+- 停止均衡后恢复会话音量。
+- 设置文件保存和恢复。
+- Win32 GUI。
+- 系统托盘。
+- 单实例运行。
+- 使用说明。
+- 自动化测试。
+- `self-test`。
+- Release 发布流程。
+
+因此，当前阶段不再以验证基础 Windows Audio API 可行性为主要目标。
+
+---
+
+# 3. 当前阶段目标
+
+0.4.x 的主要开发目标是：
+
+```text
+把当前已经可以工作的音频均衡原型
+        ↓
+变成更容易理解和使用的 Windows 桌面产品
+```
+
+重点包括：
+
+- 窗口可调整大小。
+- 最大化和恢复。
+- 响应式布局。
+- DPI 适配。
+- 窗口位置和尺寸记忆。
+- 主界面信息层级重新组织。
+- 简化日常操作流程。
+- 降低 PID、Session 等技术概念对普通用户的干扰。
+- 更清楚地显示当前自动均衡状态。
+- 更明确地显示控制边界和错误。
+- 保留高级参数和诊断能力。
+
+---
+
+# 4. 0.4.x 开发原则
+
+0.4.x 采用：
+
+```text
+UI / UX First
+```
+
+原则。
+
+除非发现明确 Bug，否则：
+
+```text
+Audio Engine
+=
+Behavior Frozen
+```
+
+即当前 UI 改造期间原则上不同时修改：
+
+- RMS 算法。
+- LUFS 算法。
+- Feedback Controller 算法。
+- Silence Gate 逻辑。
+- Session Volume 基线逻辑。
+- Process Restart Tracking。
+- Session Restore 行为。
+
+这样可以保证 UI 改造出现问题时能够明确判断问题来自：
+
+```text
+UI
+```
+
+还是：
+
+```text
+Audio Engine
+```
+
+---
+
+# 5. 当前阶段明确不做
+
+以下内容不进入 0.4.0 首轮 UI 改造：
+
+- 多程序同时独立均衡。
+- 虚拟音频设备。
+- APO。
+- Digital Gain。
+- Compressor。
+- Limiter。
+- AI VAD。
+- Speaker Identification。
+- Transcription。
+- 新的 DSP 架构。
+- 首次运行多页 Wizard。
+- 历史响度曲线。
+- 自动进入会议后立即开始均衡。
+- 大规模 Tray UI 重构。
+
+这些项目以后分别评估。
+
+---
+
+# 6. 版本规划
+
+当前计划：
+
+```text
+0.3.1
+当前稳定基线
+    |
+    v
+0.4.0
+窗口和主界面基础重构
+    |
+    v
+0.4.1
+操作流程简化
+    |
+    v
+0.4.2
+后台运行和辅助体验完善
+    |
+    v
+0.4.x
+真实会议 UI/UX 验证
+```
+
+版本号可以根据实际开发情况调整，但开发顺序原则保持不变。
+
+---
+
+# 7. 0.4.0 总目标
+
+0.4.0 建立后续 UI 产品化所需的基础。
+
+核心目标：
+
+1. 主窗口支持自由调整大小。
+2. 支持最大化和恢复。
+3. 定义合理最小窗口尺寸。
+4. 控件随窗口尺寸重新布局。
+5. 支持常见 Windows DPI Scaling。
+6. 保存和恢复窗口位置及尺寸。
+7. 重新整理主界面信息层级。
+8. 保留高级设置。
+9. 增加或整理诊断区域。
+10. 不破坏 0.3.1 已有音频行为。
+
+---
+
+# 8. Task UI-01：主窗口可调整大小（Completed）
+
+## 8.1 目标
+
+将当前固定大小 Win32 主窗口修改为标准可调整大小窗口。
+
+## 8.2 要求
+
+必须支持：
+
+- 拖动左边框调整宽度。
+- 拖动右边框调整宽度。
+- 拖动上边框调整高度。
+- 拖动下边框调整高度。
+- 四角调整大小。
+- 最大化。
+- 恢复。
+- 最小化。
+- 关闭到托盘。
+
+必须显示标准 Windows：
+
+```text
+Minimize
+Maximize / Restore
+Close
+```
+
+按钮。
+
+## 8.3 暂时不做
+
+本 Task 只建立窗口基础能力。
+
+如果现有控件布局暂时仍然按固定位置显示，可以在下一 Task 单独重构。
+
+不要在 UI-01 中同时大规模重排全部控件。
+
+## 8.4 验收
+
+手工验证：
+
+```text
+Resize Left
+Resize Right
+Resize Top
+Resize Bottom
+Resize 4 Corners
+Maximize
+Restore
+Minimize
+Close To Tray
+Restore From Tray
+```
+
+确认窗口不会崩溃。
+
+实现结果：
+
+- `CreateWindowExW` 启用标准可调整边框和最大化按钮。
+- 保留最小化按钮、关闭到托盘和托盘恢复行为。
+- 通过 `WM_GETMINMAXINFO` 保留当前固定控件布局所需的最小窗口尺寸。
+- 未修改 Audio Engine 和运行中的音频控制逻辑。
+
+本机验证：Debug 构建、CTest（6/6）和 `meeting_normalizer.exe self-test` 均通过。GUI 进程可以正常启动并保持响应；原生窗口的逐项拖拽验收仍需在具备可用 Computer Use 原生窗口绑定的桌面会话中补做。
+
+---
+
+# 9. Task UI-02：最小窗口尺寸（Completed）
+
+## 9.1 目标
+
+防止用户把窗口缩小到控件无法正常使用。
+
+## 9.2 实现原则
+
+使用 Win32 的窗口尺寸限制机制，例如：
+
+```text
+WM_GETMINMAXINFO
+```
+
+定义最小 Tracking Size。
+
+最小尺寸必须根据实际布局确定。
+
+不能简单继续缩小直到：
+
+- 控件重叠。
+- 按钮消失。
+- ComboBox 无法使用。
+- 标签严重截断。
+
+## 9.3 验收
+
+把窗口不断缩小。
+
+达到最低尺寸以后：
+
+```text
+Windows Stops Further Shrinking
+```
+
+主操作区域仍然完整可用。
+
+实现结果：UI-01 已通过 `WM_GETMINMAXINFO` 将最小外部窗口尺寸限制为当前默认布局的 `780 x 660`；UI-03 已完成基础响应式重新排布。
+
+---
+
+# 10. Task UI-03：Responsive Layout 基础（Completed）
+
+## 10.1 目标
+
+取消主界面对唯一固定尺寸的依赖。
+
+窗口收到尺寸变化以后：
+
+```text
+WM_SIZE
+    |
+    v
+Get Client Rect
+    |
+    v
+Calculate Layout
+    |
+    v
+Move / Resize Child Controls
+```
+
+## 10.2 建议布局模型
+
+主界面按区域组织：
+
+```text
++--------------------------------------+
+| Status                               |
++--------------------------------------+
+| Target Application                   |
++--------------------------------------+
+|                                      |
+| Normalization Visualization          |
+|                                      |
+|                                      |
++--------------------------------------+
+| Calibration / Primary Action         |
++--------------------------------------+
+| Advanced Settings                    |
++--------------------------------------+
+| Diagnostics                          |
++--------------------------------------+
+| Status / Help                        |
++--------------------------------------+
+```
+
+## 10.3 空间分配原则
+
+固定高度区域：
+
+- 顶部状态。
+- 应用选择。
+- 主操作按钮。
+
+弹性区域：
+
+- 实时均衡效果图。
+- 诊断内容。
+- 可扩展信息区。
+
+窗口增大时，优先扩大：
+
+```text
+Visualization
+```
+
+而不是无意义扩大按钮。
+
+## 10.4 验收
+
+至少测试：
+
+```text
+Minimum Size
+Default Size
+125% Default Size
+150% Default Size
+Maximized
+```
+
+确认：
+
+- 无明显控件重叠。
+- 无不可访问按钮。
+- ComboBox 宽度合理。
+- 图形可以正确重绘。
+- 状态信息仍然可见。
+
+实现结果：新增统一 `LayoutControls()`，在 `WM_SIZE` 中根据客户区宽高重新布局；顶部应用选择和主要操作区保持固定高度，实时可视化区域弹性伸缩，选择信息和状态提示贴近底部；打开高级设置时只在空间不足时扩展窗口，不会压缩已最大化窗口。音频引擎和控制线程未修改。
+
+本机验证：Debug 构建、CTest（6/6）、`meeting_normalizer.exe self-test` 和 GUI 启动响应检查均通过。不同尺寸下的原生窗口视觉矩阵仍需在具备可用 Computer Use 原生窗口绑定的桌面会话中补做。
+
+---
+
+# 11. Task UI-04：Window Placement 保存（Completed）
+
+## 11.1 目标
+
+记住用户上次使用时的窗口大小和位置。
+
+## 11.2 新增配置
+
+在现有设置格式中增加等价字段：
+
+```text
+window_x=
+window_y=
+window_width=
+window_height=
+window_maximized=
+```
+
+最终字段名遵循现有项目命名规范。
+
+## 11.3 退出保存
+
+退出时：
+
+```text
+GetWindowPlacement
+        |
+        v
+Read Normal Position
+        |
+        v
+Store X / Y / Width / Height
+        |
+        v
+Store Maximized State
+```
+
+如果当前窗口已经最小化：
+
+不得把 Minimized 作为下一次正常启动状态。
+
+## 11.4 启动恢复
+
+启动时：
+
+```text
+Load Saved Placement
+        |
+        v
+Validate Against Current Monitors
+        |
+        +---- Valid ----> Restore
+        |
+        +---- Invalid --> Safe Default
+```
+
+## 11.5 多显示器情况
+
+必须考虑：
+
+```text
+上次运行：
+Monitor 2
+
+下次运行：
+Monitor 2 已拔掉
+```
+
+此时窗口不能恢复到屏幕外。
+
+## 11.6 向后兼容
+
+旧版：
+
+```text
+MeetingAudioNormalizer.settings
+```
+
+没有窗口字段时：
+
+```text
+Use Default Window Placement
+```
+
+设置文件仍然必须正常加载。
+
+## 11.7 实现结果
+
+已在现有设置格式中加入 `window_x`、`window_y`、`window_width`、`window_height` 和 `window_maximized`。退出或保存设置时读取 `GetWindowPlacement` 的正常窗口矩形；最小化状态不会覆盖下一次启动所需的正常位置。启动时只恢复与当前显示器工作区有足够可见交集的矩形，否则保留安全默认位置。缺少窗口字段的旧设置会继续正常加载，并在下次保存时补齐窗口信息。
+
+本机验证：Debug 构建、CTest（6/6）和 `meeting_normalizer.exe self-test` 均通过。原生窗口绑定当前不可用，因此多显示器拔插和实际拖动窗口后的视觉矩阵仍需在可用桌面会话中补做。
+
+---
+
+# 12. Task UI-05：DPI Awareness（Completed）
+
+## 12.1 目标
+
+确保可调整窗口在 Windows 显示缩放环境下正常工作。
+
+至少测试：
+
+```text
+100%
+125%
+150%
+```
+
+## 12.2 需要验证
+
+- 字体。
+- Button。
+- ComboBox。
+- Slider。
+- 图形。
+- 状态文本。
+- 高级设置。
+- 最小窗口尺寸。
+
+## 12.3 多显示器 DPI
+
+如果窗口从：
+
+```text
+Monitor A
+100%
+```
+
+移动到：
+
+```text
+Monitor B
+150%
+```
+
+程序应该正确响应 DPI 变化。
+
+不能出现：
+
+- 控件重叠。
+- 字体被截断。
+- 窗口尺寸明显异常。
+- Slider 与标签错位。
+
+## 12.4 实现结果
+
+已在创建窗口前启用 Per-Monitor DPI Awareness V2，并保留旧系统的 `SetProcessDPIAware` 回退。控件创建、布局、最小窗口尺寸、高级设置扩展和实时图形使用统一 DPI 缩放；窗口跨显示器时处理 `WM_DPICHANGED` 建议矩形。Debug 构建、CTest（6/6）、CLI 自测和 GUI 启动响应检查通过。当前桌面会话无法提供原生窗口绑定，因此 100%/125%/150% 的实际视觉矩阵仍需在可操作的多 DPI 桌面会话中补做。
+
+---
+
+# 13. Task UI-06：主界面信息层级重构
+
+## 13.1 目标
+
+让主界面围绕正常用户操作组织，而不是围绕内部实现组织。
+
+## 13.2 Primary UI
+
+默认显示：
+
+```text
+当前状态
+目标应用
+当前控制值
+目标控制音量
+当前调整
+当前会话音量
+实时图形
+校准
+开始 / 停止
+```
+
+## 13.3 Secondary Information
+
+以下信息继续显示，但视觉优先级降低：
+
+```text
+RMS
+Momentary LUFS
+Short-term LUFS
+Peak
+```
+
+当前实际控制使用的指标：
+
+```text
+Current Control Value
+```
+
+应该获得更明显的视觉强调。
+
+## 13.4 不在默认主界面突出
+
+以下信息移向 Diagnostics：
+
+```text
+PID
+Executable Path
+Process Creation Time
+Session Count
+Capture Technical State
+```
+
+---
+
+# 14. Task UI-07：Advanced Settings 重构
+
+## 14.1 目标
+
+继续保留完整控制能力，同时减少默认界面复杂度。
+
+## 14.2 默认状态
+
+```text
+Advanced Settings
+=
+Collapsed
+```
+
+## 14.3 包含项目
+
+继续包含当前设置：
+
+- 控制模式。
+- 目标控制音量。
+- 系统音量。
+- 目标会话音量。
+- 调整速度。
+- 最大调整量。
+- 检测间隔。
+
+静音门限当前仍主要通过设置文件控制。
+
+是否未来放入高级设置，单独决定。
+
+## 14.4 运行中操作
+
+现有以下行为继续保留：
+
+- 运行中改变目标控制音量。
+- 运行中改变调整速度。
+- 运行中改变最大调整量。
+- 运行中改变检测间隔。
+- 运行中改变系统音量。
+- 运行中改变目标会话音量。
+
+不得因为 UI 重构把这些功能意外禁用。
+
+---
+
+# 15. Task UI-08：Diagnostics 区域
+
+## 15.1 目标
+
+将开发和排错信息与普通使用界面分离。
+
+增加或重新组织：
+
+```text
+Diagnostics
+```
+
+折叠区域。
+
+## 15.2 可以显示
+
+在现有 Engine 已提供数据的前提下，可显示：
+
+```text
+Executable Path
+PID
+Process Creation Time
+Session Count
+Active Session Count
+Capture State
+RMS
+Peak
+Momentary LUFS
+Short-term LUFS
+Selected Metric
+Silence State
+Current Correction
+Session Volume
+Last Error
+Last Stop Reason
+```
+
+## 15.3 原则
+
+不要为了 Diagnostics 重构音频引擎。
+
+如果信息当前不存在：
+
+优先延后。
+
+只有非常小、无风险的状态暴露才可增加。
+
+---
+
+# 16. Task UI-09：目标应用显示优化
+
+## 16.1 目标
+
+普通用户不再首先面对：
+
+```text
+zoom.exe PID 12345
+```
+
+这种技术表示方式。
+
+优先显示：
+
+```text
+Zoom
+Teams
+Webex
+Chrome
+Edge
+VLC
+```
+
+## 16.2 活动状态
+
+可以增加：
+
+```text
+Zoom - 有活动声音
+```
+
+或者其他等价状态。
+
+## 16.3 多个同名实例
+
+当存在多个 Zoom：
+
+```text
+Zoom
+Zoom
+```
+
+且确实需要区分时：
+
+允许使用：
+
+```text
+Zoom · PID 1234
+Zoom · PID 5678
+```
+
+PID 作为次级信息存在。
+
+## 16.4 排序原则
+
+优先：
+
+```text
+有活动音频的会议应用
+        ↓
+有活动音频的其他应用
+        ↓
+会议候选
+        ↓
+其他程序
+```
+
+继续沿用当前已有候选优先规则。
+
+---
+
+# 17. Task UI-10：自动更新目标应用列表
+
+## 17.1 目标
+
+降低用户每次必须点击：
+
+```text
+刷新
+```
+
+的频率。
+
+## 17.2 正常行为
+
+应用启动时：
+
+```text
+Auto Scan
+```
+
+以后在能够安全实现的情况下，在以下事件后更新：
+
+- 新音频会话出现。
+- 音频会话消失。
+- 目标程序退出。
+- 目标程序重启。
+
+## 17.3 Refresh 按钮
+
+继续保留：
+
+```text
+Refresh
+```
+
+作为：
+
+- 手动刷新。
+- 故障恢复。
+- 测试。
+- 调试。
+
+但正常流程不再依赖它。
+
+---
+
+# 18. Task UI-11：校准功能产品化
+
+## 18.1 当前能力
+
+现有：
+
+```text
+检测3秒并设置目标
+```
+
+已经能够：
+
+- 捕获目标进程声音。
+- 根据当前控制模式分析。
+- RMS 模式计算平均 RMS。
+- LUFS 模式计算有效 Momentary LUFS。
+- 更新目标控制音量。
+
+该功能继续保留。
+
+## 18.2 产品定位
+
+将其明确视为：
+
+```text
+Calibration
+```
+
+而不是开始均衡的必经步骤。
+
+## 18.3 推荐名称
+
+可以使用：
+
+```text
+校准3秒
+```
+
+或者：
+
+```text
+检测3秒并设置目标
+```
+
+最终根据 UI 空间和用户测试确定。
+
+## 18.4 校准必须保持
+
+校准：
+
+- 不改变系统音量。
+- 不改变目标会话基线。
+- 不自动开始均衡。
+- 失败时不覆盖已有目标。
+
+---
+
+# 19. 不采用“每次开始自动校准”
+
+当前阶段明确不采用：
+
+```text
+点击开始
+    ↓
+自动检测3秒
+    ↓
+自动覆盖目标
+    ↓
+开始均衡
+```
+
+原因：
+
+用户可能已经设置了满意的固定目标：
+
+```text
+RMS -20 dBFS
+```
+
+例如当前开始时播放的是：
+
+```text
+一个特别安静的发言人
+```
+
+如果自动校准：
+
+```text
+Quiet Speaker
+    ↓
+Target becomes very low
+    ↓
+Previous preference overwritten
+```
+
+将导致软件行为不可预测。
+
+因此：
+
+```text
+Calibration
+=
+Explicit User Action
+
+Start
+=
+Use Current Configured Target
+```
+
+---
+
+# 20. Task UI-12：Start / Stop 主操作
+
+## 20.1 目标
+
+用户应立即知道：
+
+```text
+现在应该点击什么
+```
+
+## 20.2 停止状态
+
+显示：
+
+```text
+[ 开始均衡 ]
+```
+
+## 20.3 运行状态
+
+显示：
+
+```text
+[ 停止并恢复 ]
+```
+
+## 20.4 Start Disabled 条件
+
+如果：
+
+```text
+No Valid Target
+```
+
+则：
+
+```text
+Start Disabled
+```
+
+而不是允许点击以后才报错。
+
+## 20.5 Stop
+
+停止必须保持：
+
+```text
+Stop Control
++
+Restore Original Session Volume
+```
+
+现有行为。
+
+---
+
+# 21. Task UI-13：状态信息重构
+
+## 21.1 目标
+
+把内部状态翻译成普通用户容易理解的文字。
+
+## 21.2 推荐状态
+
+例如：
+
+```text
+已停止
+```
+
+```text
+等待目标应用
+```
+
+```text
+等待声音
+```
+
+```text
+正在均衡 Zoom
+```
+
+```text
+正在提高音量
+```
+
+```text
+正在降低音量
+```
+
+```text
+已接近目标，保持音量
+```
+
+```text
+检测到静音，保持当前音量
+```
+
+```text
+检测到手动音量调整
+```
+
+```text
+等待手动操作结束
+```
+
+```text
+Zoom 已退出，等待重新启动
+```
+
+```text
+Zoom 已重新启动，正在重新连接
+```
+
+## 21.3 技术错误
+
+主界面：
+
+```text
+无法初始化音频捕获
+```
+
+Diagnostics：
+
+```text
+HRESULT
+API
+Detailed Error
+```
+
+技术细节不直接污染正常用户信息。
+
+---
+
+# 22. Task UI-14：音量边界提示
+
+## 22.1 目标
+
+明确告诉用户什么时候程序已经达到 Windows 会话音量控制边界。
+
+例如：
+
+```text
+Session Volume = 100%
+```
+
+而：
+
+```text
+Measured Level < Target
+```
+
+显示：
+
+```text
+会话音量已达到100%。
+当前声音仍低于目标，无法继续通过
+Windows会话音量提高。
+```
+
+## 22.2 分类
+
+这种情况属于：
+
+```text
+Control Limit
+```
+
+不是：
+
+```text
+Error
+```
+
+同理，如果已经达到最低可用会话音量：
+
+应明确显示当前无法继续降低。
+
+---
+
+# 23. Task UI-15：实时图形适应窗口大小
+
+## 23.1 目标
+
+保留现有均衡效果图，并使它适应新的可调整窗口。
+
+继续表达：
+
+```text
+Current Control Value
+Target
+Current Correction
+Session Volume
+```
+
+## 23.2 扩展行为
+
+窗口扩大：
+
+```text
+Visualization Area
+    ↓
+Grow
+```
+
+窗口缩小：
+
+```text
+Visualization Area
+    ↓
+Shrink Until Minimum
+```
+
+保持文字和图形可读。
+
+## 23.3 不做
+
+0.4.0 暂不要求：
+
+```text
+30-second History Graph
+```
+
+避免增加新的数据历史和绘图复杂度。
+
+---
+
+# 24. 0.4.0 推荐实施顺序
+
+建议 Codex 按以下顺序开发：
+
+```text
+UI-01
+Resizable Window
+    |
+    v
+UI-02
+Minimum Size
+    |
+    v
+UI-03
+Responsive Layout
+    |
+    v
+UI-04
+Window Placement
+    |
+    v
+UI-05
+DPI
+    |
+    v
+UI-06
+Main UI Hierarchy
+    |
+    v
+UI-07
+Advanced Settings
+    |
+    v
+UI-08
+Diagnostics
+    |
+    v
+UI-09
+Application Presentation
+    |
+    v
+UI-11
+Calibration UX
+    |
+    v
+UI-12
+Start / Stop
+    |
+    v
+UI-13
+Status Text
+    |
+    v
+UI-14
+Limit Feedback
+    |
+    v
+UI-15
+Visualization Adaptation
+```
+
+`UI-10 Auto Refresh` 可以根据当前 SessionManager 的事件能力插入适合的位置。
+
+---
+
+# 25. 为什么先做窗口基础
+
+如果先重新设计所有界面，然后再实现：
+
+```text
+Resizable Window
+```
+
+可能需要再次大规模调整布局。
+
+因此正确顺序是：
+
+```text
+Window Behavior
+    ↓
+Layout Engine
+    ↓
+Content Organization
+```
+
+而不是：
+
+```text
+Content Redesign
+    ↓
+后来再改 Responsive Layout
+```
+
+---
+
+# 26. 0.4.0 完成标准
+
+0.4.0 可以认为完成，当：
+
+- 主窗口可以自由调整大小。
+- 支持最大化。
+- 支持恢复。
+- 支持最小化。
+- Close-to-Tray 正常。
+- 定义最小窗口尺寸。
+- 控件不会因为窗口变化明显重叠。
+- 图形区域可以随窗口变化。
+- 窗口大小和位置可以恢复。
+- 多显示器变化不会把窗口恢复到屏幕外。
+- 常见 DPI Scaling 正常。
+- Primary UI 信息层级清楚。
+- Advanced Settings 正常。
+- Diagnostics 正常。
+- Calibration 正常。
+- Start / Stop 正常。
+- 0.3.1 音频行为没有明显回归。
+- 旧 Settings 文件仍然可用。
+- Release Build 成功。
+- CTest 全部通过。
+- `self-test` 通过。
+
+---
+
+# 27. 0.4.1 开发目标
+
+0.4.0 UI 基础稳定以后：
+
+```text
+0.4.1
+=
+Operation Simplification
+```
+
+重点进一步减少用户操作步骤。
+
+---
+
+# 28. 0.4.1 Task：自动目标发现（Completed）
+
+目标：
+
+```text
+启动程序
+    ↓
+自动扫描
+    ↓
+优先选择最合理目标应用
+```
+
+如果设置文件中保存：
+
+```text
+process_path
+```
+
+继续优先寻找相同程序。
+
+同时结合：
+
+```text
+Active Audio
+```
+
+选择实际发声候选。
+
+---
+
+# 29. 0.4.1 Task：减少 PID 操作（Completed）
+
+普通用户原则上不需要：
+
+```text
+手工理解多个 PID
+```
+
+程序应该首先：
+
+```text
+Application Identity
++
+Active Audio
+```
+
+帮助用户判断。
+
+只有存在歧义时才显示 PID。
+
+---
+
+# 30. 0.4.1 Task：正常使用流程（Completed）
+
+对于已经完成设置的用户：
+
+目标日常操作：
+
+```text
+Launch
+    ↓
+Target Found
+    ↓
+Start
+```
+
+尽量减少为：
+
+**一次主要点击。**
+
+---
+
+# 31. 0.4.1 Task：首次/重新校准流程（Completed）
+
+需要重新校准时：
+
+```text
+Launch
+    ↓
+Select Target
+    ↓
+Play Representative Audio
+    ↓
+Calibrate 3 Seconds
+    ↓
+Start
+```
+
+Refresh 不应成为固定必需步骤。
+
+---
+
+# 32. 0.4.1 Task：上下文帮助（Completed）
+
+底部提示不再长期显示大量静态说明。
+
+根据状态显示短提示：
+
+例如：
+
+```text
+播放会议声音后点击“校准3秒”，可以自动设置目标。
+```
+
+或者：
+
+```text
+当前没有检测到目标应用声音。
+```
+
+或者：
+
+```text
+自动均衡运行中，可以继续调整目标控制音量。
+```
+
+完整说明仍然通过：
+
+```text
+使用说明
+```
+
+## 32.1 实现结果
+
+启动时自动扫描音频会话，并按保存的程序路径、活动音频和会议应用候选顺序选择目标；运行期间定时检查会话变化，刷新按钮仅作为手动恢复入口。目标列表使用友好应用名，只有同名实例存在歧义时才显示 PID。校准仍是显式三秒操作，不会被“开始均衡”隐式触发；目标进程退出后后台线程会等待并尝试重绑定新实例。状态栏根据当前阶段显示短提示，完整说明仍通过“使用说明”访问。
+
+提供。
+
+---
+
+# 33. 0.4.2 开发目标（已实现；首次运行向导暂缓）
+
+0.4.2 重点优化：
+
+```text
+Background Use
+```
+
+因为 Meeting Audio Normalizer 最终应该长期运行于：
+
+```text
+System Tray
+```
+
+而不是需要一直打开主窗口。
+
+---
+
+# 34. 0.4.2 候选功能：Tray 状态增强（Completed）
+
+可以增加：
+
+```text
+Meeting Audio Normalizer
+
+Zoom
+
+正在均衡
+当前调整：-2.3 dB
+```
+
+Tray 菜单继续提供：
+
+- 打开窗口。
+- 开始均衡。
+- 停止并恢复。
+- 使用说明。
+- 关于。
+- 退出。
+
+具体 Tray Layout 根据 Win32 能力决定。
+
+当前实现：托盘提示会随目标应用、运行状态和当前均衡状态更新；托盘菜单继续提供打开、开始、停止、使用说明、关于和退出。
+
+---
+
+# 35. 0.4.2 候选功能：Windows 自动启动（Completed）
+
+可以增加：
+
+```text
+[ ] Windows 启动时运行
+```
+
+正常实现应优先使用当前用户级：
+
+```text
+Startup
+```
+
+机制。
+
+不应因为自动启动要求管理员权限。
+
+实现结果：高级设置提供默认关闭的“Windows 启动时运行并隐藏到托盘”。启用时在当前用户 Startup 文件夹创建快捷方式，启动参数 `--startup` 使登录启动实例直接进入托盘；关闭时只移除该应用命名的快捷方式，不需要管理员权限。
+
+---
+
+# 36. 0.4.2 候选功能：启动后最小化到托盘（Completed）
+
+可以增加：
+
+```text
+[ ] 启动后隐藏到系统托盘
+```
+
+但需要确保：
+
+第一次使用的用户不会启动以后误以为程序没有运行。
+
+首次使用流程以后再决定最终默认值。
+
+实现结果：隐藏启动只跟随用户主动启用的 Windows 自动启动选项；普通手动启动仍显示窗口，避免初次使用时误以为程序未运行。
+
+---
+
+# 37. 0.4.2 候选功能：首次运行引导（Deferred）
+
+主界面稳定以后，再考虑首次运行 Wizard。
+
+可能流程：
+
+```text
+Welcome
+    ↓
+Playback Device
+    ↓
+Target Application
+    ↓
+Play Meeting Audio
+    ↓
+Calibration
+    ↓
+Ready
+```
+
+首次运行引导不应该在主 UI 仍持续改变时开发。
+
+当前暂缓完整多步骤向导：现有启动自动扫描、快速使用提示、目标选择和显式校准已覆盖核心引导；计划中的 Playback Device 步骤也没有对应的设备选择功能。可在有明确用户流程和设备选择需求后再定义向导。
+
+---
+
+# 38. 暂缓：多程序独立均衡
+
+长期有价值的功能：
+
+```text
+Zoom       ON
+Teams      ON
+Chrome     ON
+VLC        OFF
+```
+
+但当前架构一次控制一个目标进程树。
+
+多程序版本需要每个目标独立维护：
+
+```text
+Target Identity
+Capture
+Audio Stats
+Baseline
+Correction
+Session Set
+Restore Snapshot
+Restart State
+Error State
+```
+
+因此：
+
+```text
+Multi-target
+=
+New Architecture Work
+```
+
+不放进当前 UI 改造。
+
+---
+
+# 39. 暂缓：均衡强度预设
+
+未来可以加入：
+
+```text
+温和
+标准
+强力
+```
+
+让普通用户不用理解：
+
+- 调整速度。
+- 最大调整量。
+- 死区。
+- 其他参数。
+
+但是实际参数映射必须经过测试。
+
+当前不提前固定。
+
+---
+
+# 40. 暂缓：历史响度曲线
+
+未来可研究：
+
+```text
+Last 30 Seconds
+```
+
+图形：
+
+```text
+RMS
+LUFS
+Target
+Correction
+```
+
+用途：
+
+- 用户观察效果。
+- 调试控制器。
+- 比较发言人切换。
+
+但这会增加：
+
+- 数据历史存储。
+- 绘图复杂度。
+- UI 性能开销。
+
+因此放到 UI 基础稳定之后。
+
+---
+
+# 41. 暂缓：自动开始均衡
+
+未来可能：
+
+```text
+Detect Zoom Audio
+    ↓
+Automatically Start
+```
+
+但当前不实现。
+
+原因：
+
+程序不一定知道：
+
+- 用户是否真的进入会议。
+- 当前是否播放普通媒体。
+- 多个候选中应该控制哪个。
+- 用户是否想自动改变会话音量。
+
+因此当前采用：
+
+```text
+Automatic Discovery
++
+Explicit Start
+```
+
+模式。
+
+---
+
+# 42. 测试原则
+
+0.4.x UI 开发仍然必须同时进行：
+
+```text
+Functional Regression
++
+GUI Testing
+```
+
+不能只确认窗口“看起来正常”。
+
+---
+
+# 43. GUI 测试矩阵
+
+每个 UI Release Candidate 至少测试：
+
+## Window
+
+```text
+Resize Smaller
+Resize Larger
+Resize Every Edge
+Resize Every Corner
+Maximize
+Restore
+Minimize
+Close To Tray
+Restore From Tray
+Exit
+Restart
+```
+
+## DPI
+
+```text
+100%
+125%
+150%
+```
+
+## Window Persistence
+
+```text
+Normal Position
+Maximized
+Restart
+Different Resolution
+Monitor Removed
+```
+
+---
+
+# 44. 音频功能回归测试
+
+UI 修改后重新验证：
+
+```text
+Session Enumeration
+Process Selection
+3-second Calibration
+RMS Control
+LUFS Control
+Silence Hold
+Volume Increase
+Volume Decrease
+Dead Zone
+External Manual Change
+Stop and Restore
+Process Exit
+Process Restart
+```
+
+---
+
+# 45. 应用兼容性测试
+
+有条件时至少验证：
+
+```text
+Zoom
+Microsoft Teams
+Webex
+Chrome
+Edge
+VLC
+meeting_tone_source.exe
+```
+
+重点验证：
+
+```text
+Application Discovery
+Selection
+Capture
+Control
+Restore
+Restart
+```
+
+---
+
+# 46. 音量边界测试
+
+必须测试：
+
+## 上限
+
+```text
+Session Volume = 100%
+Measured < Target
+```
+
+期望：
+
+- 不崩溃。
+- 不无限尝试超过100%。
+- UI 明确显示达到上限。
+
+## 下限
+
+```text
+Session Volume near minimum
+Measured > Target
+```
+
+期望：
+
+- 不出现异常计算。
+- UI 可以说明当前控制范围不足。
+
+---
+
+# 47. 静音测试
+
+测试：
+
+```text
+Normal Audio
+    ↓
+Silence <= -72 dBFS
+    ↓
+Wait
+    ↓
+Audio Resume
+```
+
+期望：
+
+```text
+Silence:
+Volume HOLD
+Correction HOLD
+
+Resume:
+Control Continues
+```
+
+UI 重构不得破坏该行为。
+
+---
+
+# 48. 用户手动调整测试
+
+测试：
+
+```text
+Start Normalization
+    ↓
+User Moves Session Volume
+    ↓
+External Change Detected
+    ↓
+Temporary Hold
+    ↓
+New Baseline
+    ↓
+Resume
+```
+
+UI 必须清楚显示：
+
+```text
+检测到手动音量调整
+```
+
+或等价状态。
+
+---
+
+# 49. Process Restart 测试
+
+测试：
+
+```text
+Start Zoom
+    ↓
+Start Normalization
+    ↓
+Close Zoom
+    ↓
+Start Zoom Again
+```
+
+检查：
+
+- 原实例退出后停止写入。
+- 等待目标重新出现。
+- 不因 PID 重用控制错误程序。
+- 新实例出现后正确重新绑定。
+- UI 显示等待 / 重连状态。
+
+---
+
+# 50. Settings 兼容测试
+
+至少准备：
+
+```text
+0.3.1 settings
+```
+
+和：
+
+```text
+0.4.x settings
+```
+
+验证：
+
+旧设置：
+
+- 可以正常加载。
+- 新窗口字段使用默认值。
+- 不被无故覆盖。
+
+新设置：
+
+- 窗口状态正确保存。
+- 现有音频参数正确保存。
+- 手动编辑仍可读取。
+
+---
+
+# 51. 自动化测试
+
+每次重要修改后至少运行：
+
+```powershell
+cmake --build <build-directory>
+ctest --test-dir <build-directory> --output-on-failure
+```
+
+Release Candidate 还应运行：
+
+```powershell
+meeting_normalizer.exe self-test
+```
+
+如果使用项目现有完整验证脚本：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tools\validate_phase1.ps1
+```
+
+在具有正常播放设备的测试环境下执行。
+
+---
+
+# 52. Build 原则
+
+开发中可以使用：
+
+```text
+Debug
+```
+
+快速验证。
+
+Release 前必须：
+
+```text
+Release Build
+```
+
+成功。
+
+不能因为：
+
+```text
+Debug works
+```
+
+就认定发布版本完成。
+
+---
+
+# 53. 每个 Codex Task 的基本要求
+
+每个 Codex Task 原则上只解决一个明确目标。
+
+例如：
+
+```text
+Task:
+Make the Win32 main window resizable.
+
+Requirements:
+1. Add normal resize borders.
+2. Enable maximize and restore.
+3. Preserve minimize behavior.
+4. Preserve close-to-tray behavior.
+5. Add minimum window size.
+6. Do not redesign child-control layout yet.
+7. Do not modify audio engine behavior.
+
+Verification:
+1. Build.
+2. Run CTest.
+3. Run relevant self-test.
+4. Report manual GUI verification.
+5. Show git diff.
+6. Do not commit.
+```
+
+---
+
+# 54. 不推荐的 Codex Task
+
+不要一次要求：
+
+```text
+重新设计整个UI，
+加入多程序，
+重写设置，
+优化音频算法，
+加历史曲线，
+加入自动启动，
+顺便修Bug。
+```
+
+这种 Task：
+
+- Review 困难。
+- 测试困难。
+- 回滚困难。
+- Bug 定位困难。
+- Codex 探索范围过大。
+
+---
+
+# 55. 推荐的 Codex 开发循环
+
+每个功能使用：
+
+```text
+Chat
+    ↓
+明确需求
+    ↓
+形成 Task
+    ↓
+Codex
+    ↓
+Inspect Repository
+    ↓
+Implement
+    ↓
+Build
+    ↓
+Test
+    ↓
+Diff
+    ↓
+Chat Review
+    ↓
+Next Task
+```
+
+如果出现复杂 Bug：
+
+```text
+Codex
+    ↓
+Collect Facts
+    ↓
+Chat
+    ↓
+Root Cause
+    ↓
+Fix Plan
+    ↓
+Codex
+```
+
+避免无目标：
+
+```text
+Guess
+Fix
+Build
+Guess
+Fix
+Build
+```
+
+循环。
+
+---
+
+# 56. Codex 结果报告模板
+
+每次 Codex Task 完成后建议报告：
+
+```text
+1. Files Changed
+
+2. Implementation Summary
+
+3. Build Result
+
+4. CTest Result
+
+5. Self-test Result
+
+6. Manual Verification
+
+7. Known Limitations
+
+8. git diff Summary
+```
+
+不要自动 Commit。
+
+---
+
+# 57. Git 原则
+
+重要功能修改完成后：
+
+```text
+git diff
+```
+
+必须 Review。
+
+重点检查：
+
+- 是否误改 Audio Engine。
+- 是否增加重复代码。
+- 是否破坏设置兼容性。
+- 是否修改无关文件。
+- 是否留下 Debug Code。
+- 是否遗漏错误处理。
+
+---
+
+# 58. 文档更新原则
+
+功能确认完成后，根据实际影响更新：
+
+```text
+README.md
+使用说明.md
+最终开发方案.md
+ARCHITECTURE.md
+DEVELOPMENT_PLAN.md
+```
+
+---
+
+# 59. README.md 更新条件
+
+如果发生：
+
+- 用户可见功能变化。
+- 构建方式变化。
+- 运行方式变化。
+- 新设置字段。
+- 新版本发布。
+
+更新：
+
+```text
+README.md
+```
+
+---
+
+# 60. 使用说明.md 更新条件
+
+如果普通用户操作方式变化，例如：
+
+```text
+Refresh 不再是必需步骤
+```
+
+```text
+PID 不再作为主要选择信息
+```
+
+```text
+窗口可以最大化
+```
+
+```text
+新增 Diagnostics
+```
+
+应同步更新：
+
+```text
+使用说明.md
+```
+
+---
+
+# 61. 最终开发方案.md 更新条件
+
+如果发生：
+
+- 开发阶段调整。
+- 产品功能范围变化。
+- 新的长期验收标准。
+- UI 产品策略变化。
+- 多目标架构正式启动。
+- 虚拟音频阶段正式启动。
+
+更新：
+
+```text
+最终开发方案.md
+```
+
+---
+
+# 62. ARCHITECTURE.md 更新条件
+
+只有当：
+
+```text
+Architecture Decision
+```
+
+真正变化时更新。
+
+例如：
+
+- 控制对象变化。
+- Session Control 改为真正 PCM DSP。
+- 单目标改为多目标。
+- UI/Engine 进程模型变化。
+- 配置架构变化。
+- 虚拟音频设备成为正式路线。
+
+普通：
+
+```text
+Button Position
+```
+
+或：
+
+```text
+Bug Fix
+```
+
+不应造成 ARCHITECTURE.md 频繁变化。
+
+---
+
+# 63. DEVELOPMENT_PLAN.md 更新方式
+
+每完成一个主要任务，可以把状态标记为：
+
+```text
+Planned
+In Progress
+Completed
+Deferred
+```
+
+例如：
+
+```markdown
+| Task | Status |
+|---|---|
+| UI-01 Resizable Window | Completed |
+| UI-02 Minimum Size | Completed |
+| UI-03 Responsive Layout | Completed |
+| UI-04 Window Placement | Completed |
+| UI-05 DPI Awareness | Completed |
+| UI-06 Information Hierarchy | Completed |
+| UI-07 Advanced Settings | Completed |
+| UI-08 Diagnostics | Completed |
+| UI-09 Target Display | Completed |
+| UI-10 Auto Refresh | Completed |
+| UI-11 Calibration UX | Completed |
+| UI-12 Start / Stop UX | Completed |
+| UI-13 Status Messaging | Completed |
+| UI-14 Volume Limits | Completed |
+| UI-15 Visualization Adaptation | Completed |
+```
+
+这样 `DEVELOPMENT_PLAN.md` 可以作为当前执行路线。
+
+---
+
+# 64. 推荐任务状态表
+
+当前执行状态：
+
+| Task | 内容 | 当前状态 |
+|---|---|---|
+| UI-01 | 主窗口可调整大小 | Completed |
+| UI-02 | 最小窗口尺寸 | Completed |
+| UI-03 | Responsive Layout | Completed |
+| UI-04 | Window Placement 保存 | Completed |
+| UI-05 | DPI Awareness | Completed |
+| UI-06 | 主界面信息层级 | Completed |
+| UI-07 | Advanced Settings | Completed |
+| UI-08 | Diagnostics | Completed |
+| UI-09 | 目标应用显示优化 | Completed |
+| UI-10 | 自动更新目标列表 | Completed |
+| UI-11 | 校准 UX | Completed |
+| UI-12 | Start / Stop UX | Completed |
+| UI-13 | 状态信息 | Completed |
+| UI-14 | 音量边界提示 | Completed |
+| UI-15 | 图形适配 | Completed |
+
+UI-01 至 UI-15 已完成实现并完成本机 Debug/Release 回归；设备级 WASAPI 验证已通过。剩余的 100%/125%/150% 多 DPI 视觉矩阵和多显示器拖动检查需要可操作的原生桌面会话。
+
+---
+
+# 65. 0.4.x 主观 UX 验收
+
+除了技术测试，还需要实际观察：
+
+普通用户能否在打开程序后快速回答：
+
+```text
+现在控制的是哪个程序？
+```
+
+```text
+均衡有没有启动？
+```
+
+```text
+程序现在是在调大还是调小？
+```
+
+```text
+为什么没有继续调大？
+```
+
+```text
+我要停止应该点哪里？
+```
+
+如果用户必须阅读大量说明才能回答这些问题：
+
+说明 UI 仍然需要优化。
+
+---
+
+# 66. 日常操作验收目标
+
+已经完成设置的用户应该能够：
+
+```text
+Open
+    ↓
+Confirm Target
+    ↓
+Start
+```
+
+完成日常使用。
+
+理想情况下：
+
+```text
+Open
+    ↓
+Start
+```
+
+即可。
+
+---
+
+# 67. 首次配置验收目标
+
+第一次使用时：
+
+```text
+Open
+    ↓
+Select Target
+    ↓
+Play Meeting Audio
+    ↓
+Calibrate 3 Seconds
+    ↓
+Start
+```
+
+用户不应该必须理解：
+
+- WASAPI。
+- COM。
+- Audio Session。
+- Process Tree。
+- LUFS 实现细节。
+
+---
+
+# 68. 当前阶段成功标准
+
+当前 UI/UX 产品化阶段不是以：
+
+```text
+增加最多的新功能
+```
+
+作为成功标准。
+
+而是：
+
+```text
+现有能力更容易被正常用户使用
+```
+
+具体表现为：
+
+- 日常操作步骤减少。
+- 界面可以正常缩放和最大化。
+- 主要状态一眼可见。
+- 高级参数不干扰普通使用。
+- 技术信息仍可供排错。
+- 用户知道程序为什么在改变音量。
+- 用户知道什么时候程序已经达到控制边界。
+- 用户可以随时停止和恢复。
+- 原有音频行为保持稳定。
+
+---
+
+# 69. 进入多应用阶段的条件
+
+只有当前单应用产品体验稳定以后，再正式评估多应用模式。
+
+进入条件包括：
+
+- 单目标自动均衡稳定。
+- 用户能够轻松选择目标。
+- Process Restart Tracking 稳定。
+- Session Restore 稳定。
+- UI/Engine 状态模型清晰。
+- 真实 Zoom / Teams / Webex 测试具有明显用户价值。
+
+然后再设计：
+
+```text
+Multi Target Controller
+```
+
+而不是直接在现有单目标 UI 上堆多个 ComboBox。
+
+---
+
+# 70. 进入虚拟音频阶段的条件
+
+只有当真实使用证明：
+
+```text
+Session Volume Feedback
+```
+
+存在无法接受的根本限制时，再进入真正 PCM DSP 架构研究。
+
+典型触发条件：
+
+- 小声来源经常在 Session Volume 100% 时仍不足。
+- 第一个突然大声瞬态无法接受。
+- 用户明确需要真实 Compressor / Limiter。
+- 需要数字增益。
+- 需要更精确的多源控制。
+- 当前 Session Volume API 无法满足产品目标。
+
+此时才进入：
+
+```text
+Virtual Audio Endpoint / APO Research
+```
+
+---
+
+# 71. 不提前开发虚拟音频驱动
+
+虚拟音频阶段复杂度明显高于当前产品。
+
+涉及：
+
+- Windows Driver。
+- 驱动签名。
+- Secure Boot。
+- 安装。
+- 卸载。
+- 默认播放设备。
+- 音频路由。
+- Crash Recovery。
+- Windows Update。
+- Zoom / Teams / Webex 兼容性。
+
+因此当前不因为“未来可能需要”而提前增加驱动依赖。
+
+---
+
+# 72. 当前长期开发路径
+
+当前建议路线：
+
+```text
+0.3.1
+Audio Prototype Stable
+        |
+        v
+0.4.0
+Resizable / Responsive UI
+        |
+        v
+0.4.1
+Simplified Workflow
+        |
+        v
+0.4.2
+Tray / Background UX
+        |
+        v
+Real Meeting Validation
+        |
+        v
+Multi-target Evaluation
+        |
+        v
+Evaluate Session-volume Limitations
+        |
+        v
+Decide Whether Virtual Audio DSP Is Needed
+```
+
+---
+
+# 73. 当前阶段验收与下一步
+
+0.4.0 的 UI-01 至 UI-15 和 0.4.1 操作简化任务已完成；0.4.2 托盘状态、用户级自动启动和登录后隐藏启动已实现。此次布局复查修正窄窗口下目标滑块标签与轨道重叠、短工作区窗口越界、提示文字与底部操作相交等问题：顶部目标控件和操作按钮在窄布局下分行；窗口位置/尺寸变化后重新约束到显示器工作区；空间不足时高级设置拒绝展开或自动收起。DPI 变化时会重新创建并应用字体。完整首次运行向导 Deferred。真实 150% DPI、多显示器拖动和截图人工视觉验收仍未完成，属于后续验收风险：
+
+```text
+GUI Visual Acceptance
+窗口尺寸、最大化、诊断/高级组合、100% / 125% / 150% DPI
+```
+
+范围严格限制为：
+
+```text
+1. 后续可补做截图人工视觉检查、真实 150% DPI 和多显示器矩阵。本机 GUI 布局脚本已在当前 1920×1080/125% 与临时切换的 1280×720/96% 桌面环境运行；覆盖默认、高级/诊断组合、受限尺寸、最大化/还原、窄宽布局及工作区边界，所有可见子控件均未相交或越出客户区，窗口未越出工作区。真实 150% 显示缩放仍未做视觉验收。
+2. 使用默认播放设备执行 `tools/validate_phase1.ps1`（本轮已通过；此前一次复测因默认端点暂不可用返回 HRESULT `0x80070490`，后续重试成功）。
+3. 完成 Debug/Release 构建、CTest 和 CLI self-test（最近一次均通过）。
+4. 检查文档和仓库状态；当前所有项目文件均为未跟踪文件、没有可比较的 HEAD 基线，因此 Git diff 无法提供有效审阅；不自动 commit。
+```
+
+本机本轮验证结果：Debug 与 Release 构建通过，两套 CTest 均 6/6，Release CLI `self-test` 通过。Release GUI 几何脚本在原生 1920×1080/120 DPI（125%）和临时 1280×720/96 DPI 桌面下均通过；窗口请求尺寸从 500×440 至 1100×900、最大化/还原、默认/高级/诊断组合均无可见子控件相交或越出客户区，窗口均留在工作区。低分辨率场景中空间不足时高级设置不会强行占用屏幕；窄窗口测试覆盖了分行布局和自动收起。`WM_DPICHANGED` 合成测试验证 125%/150% 最小跟踪尺寸换算及工作区不足时的上限；合成 150% 不等于真实 150% 视觉验收。设备级 `tools/validate_phase1.ps1` 此前已通过：WASAPI 会话音量闭环及原音量（40%）恢复成功。Computer Use 会话没有原生窗口截图能力，因此截图人工检查、真实 150% DPI 和多显示器拖动仍未完成。
+
+更新后的 0.4.2 本地发布包已替换为本轮通过验证的 Release 二进制、说明文档和布局验收脚本；压缩包清单与 GUI SHA-256 已核对。WASAPI 闭环此前已通过。真实 150% DPI、多显示器交互和主观截图检查仍为 0.4.x UI/UX 阶段的未完成验收风险：
+
+```text
+GUI Visual Acceptance
+```
+
+避免一次修改过大。
+
+---
+
+# 74. 当前开发核心原则
+
+整个 0.4.x 阶段遵循以下原则：
+
+1. **先把窗口基础做好，再重新设计布局。**
+2. **UI 改造期间尽量冻结音频核心。**
+3. **一次 Codex Task 只解决一个主要问题。**
+4. **普通用户界面优先展示状态和操作。**
+5. **高级参数默认折叠。**
+6. **技术诊断信息与正常操作分离。**
+7. **PID 不再作为普通用户的核心概念。**
+8. **校准是明确操作，不是每次 Start 自动执行。**
+9. **目标应用可以自动发现，但自动均衡仍由用户明确启动。**
+10. **达到音量边界时给出明确说明。**
+11. **保持旧设置文件兼容。**
+12. **窗口位置恢复必须考虑多显示器变化。**
+13. **必须验证常见 DPI Scaling。**
+14. **每个重大修改都 Build/Test。**
+15. **每个重大修改都 Review Git Diff。**
+16. **不因为 UI 改造引入重复 Audio Engine 实现。**
+17. **实际 Repository 状态优先于文档中的示例目录。**
+18. **开发目标是提高真实会议使用价值，而不是单纯增加功能数量。**
+
+---
+
+# 75. Definition of Done
+
+0.4.x UI/UX 产品化阶段最终完成的判断标准是：
+
+一个已经完成基本设置的普通用户能够：
+
+```text
+启动 Meeting Audio Normalizer
+        |
+        v
+看到正确的目标应用
+        |
+        v
+理解当前运行状态
+        |
+        v
+点击一个主要按钮开始均衡
+        |
+        v
+知道程序正在提高、降低还是保持音量
+        |
+        v
+发现音量达到边界时知道原因
+        |
+        v
+需要时展开高级设置
+        |
+        v
+需要排错时展开 Diagnostics
+        |
+        v
+点击停止并安全恢复原会话音量
+```
+
+整个过程中不要求用户理解：
+
+```text
+WASAPI
+COM
+Audio Session Internals
+PID Lifetime
+K-weighting Implementation
+Feedback Controller Internals
+```
+
+这就是当前 Meeting Audio Normalizer 0.4.x 产品化阶段的主要开发目标。

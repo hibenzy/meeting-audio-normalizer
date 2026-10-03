@@ -1,0 +1,3 @@
+#pragma once
+
+#define IDI_MEETING_AUDIO_NORMALIZER 101

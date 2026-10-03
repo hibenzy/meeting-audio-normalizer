@@ -1,0 +1,3 @@
+#include "gui_resources.h"
+
+IDI_MEETING_AUDIO_NORMALIZER ICON "..\\assets\\meeting_audio_normalizer.ico"

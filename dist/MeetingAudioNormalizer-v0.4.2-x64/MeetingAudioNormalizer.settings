@@ -1,0 +1,11 @@
+version=6
+system_volume_percent=100
+session_volume_percent=50
+target_dbfs=-20
+target_lufs=-18
+silence_gate_dbfs=-72
+target_metric=rms_dbfs
+correction_speed_db_per_second=9
+max_correction_magnitude_db=36
+control_interval_ms=200
+process_path=
