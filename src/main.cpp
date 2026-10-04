@@ -4,7 +4,9 @@
 #include "meeting_audio/session_manager.h"
 
 #include <Windows.h>
+#include <endpointvolume.h>
 #include <roapi.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <chrono>
@@ -49,6 +51,8 @@ void PrintUsage() {
         << L"Commands:\n"
         << L"  sessions\n"
         << L"      List render audio sessions on the default device.\n"
+        << L"  sessions-all\n"
+        << L"      Show all active render devices and their session peak meters.\n"
         << L"  monitor [seconds]\n"
         << L"      Print RMS and peak levels from default-device loopback.\n"
         << L"  monitor-process <pid> [seconds]\n"
@@ -177,7 +181,7 @@ bool RunSelfTest() {
     config.maxAttenuationStepDbPerUpdate = 0.5f;
     config.externalHoldDuration = std::chrono::milliseconds(500);
     FeedbackController controller(config);
-    controller.Reset(0.5f);
+    controller.Reset(0.1f);
 
     float lastCorrection = controller.correctionDb();
     for (int index = 0; index < 20; ++index) {
@@ -317,6 +321,88 @@ int ListSessions() {
 
     for (const auto& session : manager.sessions()) {
         PrintSession(session.index, session);
+    }
+    return 0;
+}
+
+int ListAllSessions() {
+    Microsoft::WRL::ComPtr<IMMDeviceEnumerator> enumerator;
+    HRESULT hr = CoCreateInstance(
+        __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+        IID_PPV_ARGS(&enumerator));
+    if (FAILED(hr)) {
+        std::wcerr << std::format(L"Device enumeration failed: 0x{:08X}\n", static_cast<unsigned long>(hr));
+        return 1;
+    }
+
+    Microsoft::WRL::ComPtr<IMMDevice> defaultDevice;
+    enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &defaultDevice);
+    LPWSTR defaultId = nullptr;
+    if (defaultDevice != nullptr) {
+        defaultDevice->GetId(&defaultId);
+    }
+
+    Microsoft::WRL::ComPtr<IMMDeviceCollection> devices;
+    hr = enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &devices);
+    if (FAILED(hr)) {
+        if (defaultId != nullptr) {
+            CoTaskMemFree(defaultId);
+        }
+        std::wcerr << std::format(L"Render device enumeration failed: 0x{:08X}\n", static_cast<unsigned long>(hr));
+        return 1;
+    }
+
+    UINT deviceCount = 0;
+    devices->GetCount(&deviceCount);
+    for (UINT deviceIndex = 0; deviceIndex < deviceCount; ++deviceIndex) {
+        Microsoft::WRL::ComPtr<IMMDevice> device;
+        if (FAILED(devices->Item(deviceIndex, &device))) {
+            continue;
+        }
+        LPWSTR deviceId = nullptr;
+        device->GetId(&deviceId);
+        std::wcout << std::format(
+            L"Device {}: {}{}\n", deviceIndex,
+            deviceId != nullptr ? deviceId : L"<unknown>",
+            deviceId != nullptr && defaultId != nullptr &&
+                wcscmp(deviceId, defaultId) == 0
+                ? L" [default console]" : L"");
+
+        Microsoft::WRL::ComPtr<IAudioSessionManager2> manager;
+        if (SUCCEEDED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL,
+                nullptr, reinterpret_cast<void**>(manager.GetAddressOf())))) {
+            Microsoft::WRL::ComPtr<IAudioSessionEnumerator> sessions;
+            if (SUCCEEDED(manager->GetSessionEnumerator(&sessions))) {
+                int sessionCount = 0;
+                sessions->GetCount(&sessionCount);
+                for (int i = 0; i < sessionCount; ++i) {
+                    Microsoft::WRL::ComPtr<IAudioSessionControl> control;
+                    Microsoft::WRL::ComPtr<IAudioSessionControl2> control2;
+                    if (FAILED(sessions->GetSession(i, &control)) ||
+                        FAILED(control.As(&control2))) {
+                        continue;
+                    }
+                    DWORD processId = 0;
+                    AudioSessionState state = AudioSessionStateInactive;
+                    control2->GetProcessId(&processId);
+                    control2->GetState(&state);
+                    Microsoft::WRL::ComPtr<IAudioMeterInformation> meter;
+                    float peak = -1.0f;
+                    if (SUCCEEDED(control.As(&meter))) {
+                        meter->GetPeakValue(&peak);
+                    }
+                    std::wcout << std::format(
+                        L"  pid={} state={} peak={:.4f}\n",
+                        processId, meeting_audio::ToString(state), peak);
+                }
+            }
+        }
+        if (deviceId != nullptr) {
+            CoTaskMemFree(deviceId);
+        }
+    }
+    if (defaultId != nullptr) {
+        CoTaskMemFree(defaultId);
     }
     return 0;
 }
@@ -675,6 +761,8 @@ int wmain(int argc, wchar_t* argv[]) {
         PrintUsage();
     } else if (_wcsicmp(argv[1], L"sessions") == 0) {
         result = ListSessions();
+    } else if (_wcsicmp(argv[1], L"sessions-all") == 0) {
+        result = ListAllSessions();
     } else if (_wcsicmp(argv[1], L"monitor") == 0) {
         long seconds = 10;
         if (argc == 3 && !TryParseInteger(argv[2], &seconds)) {

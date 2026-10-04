@@ -80,15 +80,29 @@ void TestCorrectionBounds() {
     controller.Reset(1.0f);
     const auto start = Clock::now();
 
-    const auto quiet = controller.Update(MakeStats(-70.0f), start);
-    assert(std::abs(quiet.desiredCorrectionDb - 30.0f) < 0.001f);
-    assert(std::abs(quiet.correctionDb - 30.0f) < 0.001f);
+    for (int index = 0; index < 20; ++index) {
+        const auto quiet = controller.Update(
+            MakeStats(-70.0f), start + std::chrono::milliseconds(index * 100));
+        assert(std::abs(quiet.desiredCorrectionDb) < 0.001f);
+        assert(std::abs(quiet.correctionDb) < 0.001f);
+        assert(!quiet.shouldSetVolume);
+    }
 
     const auto loud = controller.Update(
         MakeStats(-1.0f),
-        start + std::chrono::milliseconds(100));
-    assert(std::abs(loud.desiredCorrectionDb - 7.2f) < 0.001f);
-    assert(std::abs(loud.correctionDb - 7.2f) < 0.001f);
+        start + std::chrono::seconds(2));
+    assert(std::abs(loud.desiredCorrectionDb - (-22.8f)) < 0.001f);
+    assert(std::abs(loud.correctionDb - (-22.8f)) < 0.001f);
+    assert(loud.shouldSetVolume);
+
+    controller.Reset(0.5f);
+    const auto limitedBoost = controller.Update(MakeStats(-70.0f), start);
+    assert(std::abs(limitedBoost.correctionDb - 6.0206f) < 0.01f);
+    assert(std::abs(limitedBoost.sessionScalar - 1.0f) < 0.001f);
+    const auto loudAfterLimitedBoost = controller.Update(
+        MakeStats(-1.0f), start + std::chrono::milliseconds(100));
+    assert(loudAfterLimitedBoost.correctionDb < 0.0f);
+    assert(loudAfterLimitedBoost.sessionScalar < 0.5f);
 }
 
 void TestAsymmetricSuddenChangeResponse() {
@@ -116,14 +130,14 @@ void TestSilenceAndExternalChangeHold() {
     const auto start = Clock::now();
 
     const auto active = controller.Update(MakeStats(-40.0f), start);
-    assert(std::abs(active.correctionDb - 24.0f) < 0.001f);
+    assert(std::abs(active.correctionDb - 6.0206f) < 0.01f);
     controller.AcknowledgeVolumeSet(active.sessionScalar);
 
     const auto silent = controller.Update(
         MakeStats(-96.0f, true),
         start + std::chrono::milliseconds(100));
     assert(silent.held);
-    assert(std::abs(silent.correctionDb - 24.0f) < 0.001f);
+    assert(std::abs(silent.correctionDb - 6.0206f) < 0.01f);
 
     controller.NotifyExternalVolumeChange(
         0.25f,
@@ -140,7 +154,7 @@ void TestSilenceAndExternalChangeHold() {
         start + std::chrono::milliseconds(701));
     assert(!afterHold.held);
     assert(!afterHold.externalHold);
-    assert(std::abs(afterHold.correctionDb - 24.0f) < 0.001f);
+    assert(std::abs(afterHold.correctionDb - 12.0412f) < 0.01f);
 }
 
 void TestLowLevelNoiseFreezesAndResumes() {
@@ -237,13 +251,13 @@ void TestLiveConfigUpdate() {
     const auto start = Clock::now();
 
     const auto initial = controller.Update(MakeStats(-40.0f), start);
-    assert(std::abs(initial.correctionDb - 24.0f) < 0.001f);
+    assert(std::abs(initial.correctionDb - 6.0206f) < 0.01f);
 
     config.targetDbfs = -5.0f;
     controller.SetConfig(config);
     const auto retargeted = controller.Update(
         MakeStats(-10.0f), start + std::chrono::milliseconds(100));
-    assert(std::abs(retargeted.correctionDb - 30.0f) < 0.001f);
+    assert(std::abs(retargeted.correctionDb - 6.0206f) < 0.01f);
 
     config.minCorrectionDb = -3.0f;
     config.maxCorrectionDb = 3.0f;

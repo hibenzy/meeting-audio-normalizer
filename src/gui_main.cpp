@@ -556,7 +556,12 @@ int GuiApp::MaximumUiScalePercent(bool advanced) const {
     for (int percent = 150; percent >= 80; percent -= 10) {
         const int logicalWidth = MulDiv(clientWidth, USER_DEFAULT_SCREEN_DPI * 100,
             static_cast<int>(dpi_) * percent);
-        const int requiredHeight = !advanced ? 360 : logicalWidth < 762 ? 680 : 646;
+        const bool narrowLayout = logicalWidth < 762;
+        const int requiredHeight = !advanced ? 360
+            : (narrowLayout
+                ? (diagnosticsVisible_ ? 610 : 562)
+                : (diagnosticsVisible_ ? 578 : 530)) +
+                (quickGuideVisible_ ? 24 : 0);
         const int logicalHeight = MulDiv(availableClientHeight,
             USER_DEFAULT_SCREEN_DPI * 100, static_cast<int>(dpi_) * percent);
         if (logicalHeight >= requiredHeight) {
@@ -801,6 +806,8 @@ void GuiApp::LayoutControls() {
         return;
     }
 
+    const RECT previousVisualization{
+        visualizationLeft_, visualizationTop_, visualizationRight_, visualizationBottom_};
     RECT client{};
     GetClientRect(window_, &client);
     const int clientWidth = std::max(1, Logical(static_cast<int>(client.right - client.left)));
@@ -950,7 +957,15 @@ void GuiApp::LayoutControls() {
 
     const RECT visualizationRect{
         visualizationLeft_, visualizationTop_, visualizationRight_, visualizationBottom_};
-    InvalidateRect(window_, &visualizationRect, FALSE);
+    // Layout changes can shrink the visualization after a maximize/restore.
+    // Repaint the union so pixels in the old bounds are erased too.
+    const RECT dirtyArea{
+        std::min(previousVisualization.left, visualizationRect.left),
+        std::min(previousVisualization.top, visualizationRect.top),
+        std::max(previousVisualization.right, visualizationRect.right),
+        std::max(previousVisualization.bottom, visualizationRect.bottom)};
+    RedrawWindow(window_, &dirtyArea, nullptr,
+        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
 
 void GuiApp::SetAdvancedVisibility(bool visible) {
@@ -1122,15 +1137,15 @@ void GuiApp::RefreshTargets(bool announce) {
     for (auto& target : targets_) {
         const bool ambiguous = displayNameCounts[target.displayName] > 1;
         target.label = ambiguous
-            ? std::format(L"{} · PID {} · {}声音 · 会话:{} · 音量:{:.1f}%",
+            ? std::format(L"{} · PID {} · {}会话 · 会话数:{} · 音量:{:.1f}%",
                 target.displayName,
                 target.processId,
-                target.activeSessionCount > 0 ? L"有活动" : L"无活动",
+                target.activeSessionCount > 0 ? L"活动" : L"非活动",
                 target.sessionCount,
                 target.volumePercent)
-            : std::format(L"{} · {}声音 · 会话:{} · 音量:{:.1f}%",
+            : std::format(L"{} · {}会话 · 会话数:{} · 音量:{:.1f}%",
                 target.displayName,
-                target.activeSessionCount > 0 ? L"有活动" : L"无活动",
+                target.activeSessionCount > 0 ? L"活动" : L"非活动",
                 target.sessionCount,
                 target.volumePercent);
     }
@@ -1946,7 +1961,8 @@ void GuiApp::DrawVisualization(HDC hdc) {
             ? 34 : std::min(4, areaHeight / 10);
         const int rowHeight = std::max(1, (areaHeight - firstRowTop) / 3);
         const int barHeight = std::clamp(rowHeight - 3, 1, 12);
-        auto drawCompactRow = [&](int row, const std::wstring& labelText, auto drawTrack) {
+        auto drawCompactRow = [&](int row, const std::wstring& labelText,
+                                  const std::wstring& valueText, auto drawTrack) {
             const int rowTop = firstRowTop + row * rowHeight;
             if (rowTop >= areaHeight) {
                 return;
@@ -1955,6 +1971,10 @@ void GuiApp::DrawVisualization(HDC hdc) {
             const int barTop = rowTop + std::max(0, (rowHeight - barHeight) / 2);
             drawText(labelText, RECT{12, rowTop, labelRight, rowBottom},
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            if (barTop - rowTop >= 22) {
+                drawText(valueText, RECT{barLeft, rowTop + 2, barRight, barTop - 3},
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
             RECT track{barLeft, barTop, barRight, std::min(rowBottom, barTop + barHeight)};
             fill(track, RGB(232, 235, 239));
             drawTrack(track);
@@ -1966,6 +1986,11 @@ void GuiApp::DrawVisualization(HDC hdc) {
             return barLeft + static_cast<int>(std::lround(normalized * barWidth));
         };
         drawCompactRow(0, useLufs ? L"1. LUFS / 目标" : L"1. RMS / 目标",
+            hasMeasurement
+                ? std::format(L"当前 {:.1f} / 目标 {:.1f} {}",
+                    measuredLevel, targetLevel, useLufs ? L"LUFS" : L"dBFS")
+                : std::format(L"当前 -- / 目标 {:.1f} {}",
+                    targetLevel, useLufs ? L"LUFS" : L"dBFS"),
             [&](RECT track) {
                 const int lowerBoundary = levelToCompactX(targetLevel - 1.0f);
                 const int upperBoundary = levelToCompactX(targetLevel + 1.0f);
@@ -1982,6 +2007,9 @@ void GuiApp::DrawVisualization(HDC hdc) {
                 }
             });
         drawCompactRow(1, L"2. 当前调整",
+            snapshot.running
+                ? std::format(L"相对开始 {:+.1f} dB", snapshot.correctionDb)
+                : L"相对开始 --",
             [&](RECT track) {
                 const float magnitude = maxCorrectionSlider_ == nullptr ? 18.0f
                     : static_cast<float>(SendMessageW(maxCorrectionSlider_, TBM_GETPOS, 0, 0));
@@ -1997,6 +2025,9 @@ void GuiApp::DrawVisualization(HDC hdc) {
                 }
             });
         drawCompactRow(2, L"3. 会话音量",
+            hasSelectedSessionVolume
+                ? std::format(L"当前 {}%", selectedSessionPercent)
+                : L"当前 --",
             [&](RECT track) {
                 if (hasSelectedSessionVolume) {
                     const int volumeX = barLeft + static_cast<int>(std::lround(

@@ -133,6 +133,13 @@ FeedbackUpdate FeedbackController::Update(
         measuredRmsDbfs <= config_.silenceGateDbfs;
     result.metricUnavailable = useLufs && !result.silent && stats.frames != 0 &&
         !stats.momentaryLufsValid;
+    // Session volume cannot exceed 100%. Do not accumulate a boost that the
+    // mixer cannot apply, or a later loud passage would be attenuated too late.
+    const float maximumAttainableCorrectionDb = std::min(
+        config_.maxCorrectionDb, -ScalarToDb(baselineSessionScalar_));
+    if (initialized_ && config_.minCorrectionDb <= maximumAttainableCorrectionDb) {
+        correctionDb_ = std::min(correctionDb_, maximumAttainableCorrectionDb);
+    }
     result.correctionDb = correctionDb_;
     result.sessionScalar = desiredSessionScalar();
     result.externalHold = now < externalHoldUntil_;
@@ -152,7 +159,7 @@ FeedbackUpdate FeedbackController::Update(
     result.desiredCorrectionDb = std::clamp(
         correctionDb_ + config_.proportionalGain * result.errorDb,
         config_.minCorrectionDb,
-        config_.maxCorrectionDb);
+        std::max(config_.minCorrectionDb, maximumAttainableCorrectionDb));
     const float maximumStep = result.desiredCorrectionDb < correctionDb_
         ? config_.maxAttenuationStepDbPerUpdate
         : config_.maxBoostStepDbPerUpdate;

@@ -113,6 +113,7 @@ Visual Studio 生成器的可执行文件位于对应配置子目录（例如 `b
 
 ```powershell
 .\build-vs\Release\meeting_normalizer.exe sessions
+.\build-vs\Release\meeting_normalizer.exe sessions-all
 .\build-vs\Release\meeting_normalizer.exe monitor 10
 .\build-vs\Release\meeting_normalizer.exe monitor-process 1234 10
 .\build-vs\Release\meeting_normalizer.exe set-session-volume 0 60
@@ -130,6 +131,10 @@ GUI 版本：
 GUI 启动后会显示当前有音频会话的应用，Zoom、Teams、Webex 等会议应用会优先显示。列表优先使用 `Zoom`、`Teams`、`Chrome` 等易读名称，PID 和会话信息作为次级信息保留；列表会在启动后自动检查会话变化，也可以点击“刷新”立即更新。主窗口可以拖动边框或四角调整大小，也可以使用标题栏的最大化、还原和最小化按钮；窗口缩小时会保持最小可用尺寸，窗口放大时实时可视化区域会优先扩展，底部状态信息仍保持在窗口内。
 
 同一个会议软件出现两个或多个进程是正常的。选择方法是：先播放会议远端声音或共享视频声音，选中一个 PID，点击“检测3秒并设置目标”；检测成功后状态会显示 3 秒平均值，目标滑块会被自动写入该结果。能持续检测到明显电平的 PID 才是优先目标；另一个进程可能只是界面、更新器或辅助进程，通常检测不到有效声音。确认后点击“开始均衡”。
+
+下拉列表中的“活动会话”仅表示 Windows 音频流仍打开，不保证此刻有可听声音。若播放时 RMS 仍为 -96 dBFS、调整量一直为 0，可在播放期间运行 `sessions-all` 检查各播放端点的会话 PID 和峰值，再用 `monitor-process <PID> 5` 确认该进程是否有可捕获音频。
+
+窗口较小时三条紧凑轨道分别表示当前电平与目标、相对开始均衡时的音量调整、Windows 会话音量；空间允许时数值显示在对应轨道上方。第二条为负值表示音量仍低于启动时，即使当前状态显示“正在提高音量”（正在回升）也可能成立。若会话音量已达 100%，程序无法继续通过 Windows 会话音量放大。
 
 开始均衡后，程序保存所选进程的完整可执行文件路径、PID 和进程创建时间，并记录启动时已存在的同路径进程实例。它会跟踪所选 PID 的子进程树；原实例退出时暂停控制，等待同一路径的新实例出现，并优先选择有活动音频会话的新实例。均衡开始前就存在的其他同名进程不会被接管；即使 Windows 随后重复使用原 PID，也会通过创建时间识别为新的进程实例。
 

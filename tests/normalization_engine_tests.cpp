@@ -94,7 +94,7 @@ void TestMultiSessionCommandsAndRestore() {
         previousCorrection = step.feedback.correctionDb;
         ApplyCommands(&sessions, step);
     }
-    assert(std::abs(previousCorrection - 10.0f) < 0.001f);
+    assert(std::abs(previousCorrection - 7.9588f) < 0.01f);
 
     const auto& restoreValues = engine.restoreValues();
     assert(restoreValues.size() == 2);

@@ -123,6 +123,14 @@ try {
     if ($normalizeText -notmatch 'Original session volume restored') {
         throw 'normalize-process did not report successful volume restoration.'
     }
+    $activeLines = @($normalize.Output | Where-Object { $_ -match 'state=active' })
+    $adjusted = @($activeLines | Where-Object {
+        $_ -match 'volume=\s*([0-9]+(?:\.[0-9]+)?)%' -and
+        [double]$Matches[1] -gt 42.0
+    })
+    if ($adjusted.Count -eq 0) {
+        throw 'Normalization reported success but never raised the tone session above 42% from its 40% baseline.'
+    }
 
     $after = Invoke-Normalizer -Arguments @('sessions')
     if ($after.ExitCode -ne 0) {
