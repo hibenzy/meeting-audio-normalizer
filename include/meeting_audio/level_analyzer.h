@@ -18,6 +18,10 @@ struct AudioStats {
     float shortTermLufs = -96.0f;
     bool momentaryLufsValid = false;
     bool shortTermLufsValid = false;
+
+    bool HasAudibleMomentaryLufsSample() const noexcept {
+        return frames > 0 && !silent && momentaryLufsValid;
+    }
 };
 
 struct LoudnessStats {

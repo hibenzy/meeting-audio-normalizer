@@ -2337,7 +2337,6 @@ void GuiApp::ProbeMain(DWORD processId, TargetMetric targetMetric) {
     double lufsPowerSum = 0.0;
     std::uint32_t lufsSampleCount = 0;
     float latestRmsDbfs = -96.0f;
-    float latestLufs = -96.0f;
     bool sawAudio = false;
     while (!stopProbeRequested_ && std::chrono::steady_clock::now() < deadline) {
         AudioStats stats;
@@ -2348,10 +2347,9 @@ void GuiApp::ProbeMain(DWORD processId, TargetMetric targetMetric) {
         if (hadPacket) {
             accumulator.Add(stats);
             if (!stats.silent) latestRmsDbfs = stats.rmsDbfs;
-            if (stats.momentaryLufsValid) {
+            if (stats.HasAudibleMomentaryLufsSample()) {
                 lufsPowerSum += std::pow(10.0, stats.momentaryLufs / 10.0);
                 ++lufsSampleCount;
-                latestLufs = stats.momentaryLufs;
             }
             if (stats.shortTermLufsValid) {
                 std::lock_guard lock(snapshotMutex_);
@@ -2375,7 +2373,7 @@ void GuiApp::ProbeMain(DWORD processId, TargetMetric targetMetric) {
             ? static_cast<float>(10.0 * std::log10(lufsPowerSum / lufsSampleCount))
             : -96.0f;
         snapshot_.rmsDbfs = averaged.rmsDbfs > -95.5f ? averaged.rmsDbfs : latestRmsDbfs;
-        snapshot_.momentaryLufs = averagedLufsValid ? averagedLufs : latestLufs;
+        snapshot_.momentaryLufs = averagedLufs;
         snapshot_.momentaryLufsValid = averagedLufsValid;
         snapshot_.volumePercent = 0.0f;
         snapshot_.probeMetric = targetMetric;

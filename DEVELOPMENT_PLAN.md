@@ -2839,3 +2839,20 @@ powershell -ExecutionPolicy Bypass -File .\tools\validate_phase1.ps1 `
 - Release GUI 几何矩阵覆盖默认/高级/诊断、80%–150% UI 缩放请求、窄尺寸、紧凑高度、最大化/还原及模拟 DPI；38 个高级+诊断可见子控件无矩形重叠或客户区越界，窗口未越出工作区。验证运行在本机 1920×1080、125% DPI；没有实际切换到 1280×720 显示模式，因此低分辨率结论目前来自工作区限制逻辑与受限窗口矩阵，并非真实 1280×720 桌面目视验收。
 - 当前编译文件：`build-vs-release-layout/Release/meeting_normalizer_gui.exe`，SHA-256：`F301F6E1989DB70FF469B10F7E7EA45C4C98DE0FA4F0712A82F99A0871F54C69`。可先测试默认→最大化→还原并检查右侧；本轮未更新正式发布包。
 - 几何脚本检查子控件矩形，不采样自绘像素；右侧残影修复通过重绘机制与最大化/还原流程间接验证，仍建议用户在 1280×720、100%/125% 环境目视确认。真实多显示器 DPI 切换仍未覆盖。
+
+---
+
+# 83. 2026-10-05 修复 Momentary LUFS 校准固定为 -60
+
+## 根因与修复
+
+- 3 秒探测把静音数据计算出的有效 `-96 LUFS` 也计入平均；由于目标滑块下限是 `-60 LUFS`，没有有效声音时仍会显示“检测完成”并把目标强制写成 `-60.0`。
+- `AudioStats` 增加明确的“有帧、非静音、Momentary LUFS 有效”样本判定。探测只累计符合条件的 LUFS 数据；没有可用 LUFS 样本时结果保持无效，因此不会触发自动写入，状态提示用户连续播放声音后重试。RMS 探测及手动目标调节路径不变。
+- `level_analyzer_tests` 新增静音有效窗口不能作为 LUFS 校准样本的回归测试。
+
+## 验证与交接
+
+- `build-vs-release-layout` Release、Debug 全量构建成功，CTest 各 6/6 通过。
+- 本机进程环回测试音实测 RMS 约 `-27.4 dBFS`、Momentary LUFS `-25.02`，验证 LUFS 分析能读到有效非静音音频。
+- `tools/validate_phase1.ps1` 通过：RMS 控制仍将测试会话从 40% 提升并在结束后恢复至 40%。
+- Release GUI 测试文件：`build-vs-release-layout/Release/meeting_normalizer_gui.exe`，SHA-256：`4FACAAE886B24A846844DCE450F6E726D537619BE324632656FAE037D42D31D1`。尚未自动化真实 GUI 按钮的 3 秒完整交互；用户可用此版本确认播放期间自动目标设为实际 LUFS，而静音检测不再误设为 -60。正式发布包未更新。

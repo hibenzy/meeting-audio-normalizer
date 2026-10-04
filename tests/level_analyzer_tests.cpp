@@ -59,6 +59,20 @@ void TestSilentBuffer() {
     assert(stats.peakDbfs == -96.0f);
 }
 
+void TestAudibleMomentaryLufsSampleGate() {
+    meeting_audio::AudioStats stats;
+    stats.frames = 480;
+    stats.momentaryLufsValid = true;
+    stats.silent = true;
+    assert(!stats.HasAudibleMomentaryLufsSample());
+
+    stats.silent = false;
+    assert(stats.HasAudibleMomentaryLufsSample());
+
+    stats.frames = 0;
+    assert(!stats.HasAudibleMomentaryLufsSample());
+}
+
 float MeasureChannelLoudness(
     DWORD channelMask,
     std::uint16_t channels,
@@ -233,6 +247,7 @@ void TestKWeightedLoudnessWindows() {
 int main() {
     TestFloatStereoRmsAndPeak();
     TestSilentBuffer();
+    TestAudibleMomentaryLufsSampleGate();
     TestKWeightedLoudnessWindows();
     TestMultichannelLoudnessWeights();
     return 0;
