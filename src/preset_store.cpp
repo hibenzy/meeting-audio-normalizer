@@ -60,7 +60,7 @@ bool SavePreset(const std::wstring& path, const Preset& preset, std::wstring* er
         SetError(errorMessage, L"无法写入设置文件");
         return false;
     }
-    output << "version=8\n"
+    output << "version=9\n"
            << "system_volume_percent=" << preset.systemVolumePercent << "\n"
            << "session_volume_percent=" << preset.sessionVolumePercent << "\n"
            << "target_dbfs=" << preset.targetDbfs << "\n"
@@ -71,6 +71,9 @@ bool SavePreset(const std::wstring& path, const Preset& preset, std::wstring* er
            << "correction_speed_db_per_second=" << preset.correctionSpeedDbPerSecond << "\n"
            << "max_correction_magnitude_db=" << preset.maxCorrectionMagnitudeDb << "\n"
            << "control_interval_ms=" << preset.controlIntervalMs << "\n"
+           << "voice_band_enabled=" << (preset.voiceBand.enabled ? 1 : 0) << "\n"
+           << "voice_band_low_hz=" << preset.voiceBand.lowHz << "\n"
+           << "voice_band_high_hz=" << preset.voiceBand.highHz << "\n"
            << "process_path=" << ToUtf8(preset.processPath) << "\n"
            << "window_x=" << preset.windowX << "\n"
            << "window_y=" << preset.windowY << "\n"
@@ -129,6 +132,27 @@ bool LoadPreset(const std::wstring& path, Preset* preset, std::wstring* errorMes
             if (!ParseFloat(value, &loaded.maxCorrectionMagnitudeDb)) { SetError(errorMessage, L"最大调整量设置值无效"); return false; }
         } else if (key == L"control_interval_ms") {
             if (!ParseInt(value, &loaded.controlIntervalMs)) { SetError(errorMessage, L"检测间隔设置值无效"); return false; }
+        } else if (key == L"voice_band_enabled") {
+            int enabled = 0;
+            if (!ParseInt(value, &enabled) || (enabled != 0 && enabled != 1)) {
+                SetError(errorMessage, L"人声频段检测设置值无效");
+                return false;
+            }
+            loaded.voiceBand.enabled = enabled != 0;
+        } else if (key == L"voice_band_low_hz") {
+            int frequency = 0;
+            if (!ParseInt(value, &frequency) || frequency < 0) {
+                SetError(errorMessage, L"人声频段低频截止设置值无效");
+                return false;
+            }
+            loaded.voiceBand.lowHz = static_cast<std::uint32_t>(frequency);
+        } else if (key == L"voice_band_high_hz") {
+            int frequency = 0;
+            if (!ParseInt(value, &frequency) || frequency < 0) {
+                SetError(errorMessage, L"人声频段高频截止设置值无效");
+                return false;
+            }
+            loaded.voiceBand.highHz = static_cast<std::uint32_t>(frequency);
         } else if (key == L"process_path") {
             loaded.processPath = value;
         } else if (key == L"window_x") {
@@ -177,6 +201,11 @@ bool LoadPreset(const std::wstring& path, Preset* preset, std::wstring* errorMes
     }
     if (loaded.controlIntervalMs < 50 || loaded.controlIntervalMs > 500) {
         SetError(errorMessage, L"设置文件中的检测间隔超出允许范围（50-500 ms）");
+        return false;
+    }
+    if (loaded.voiceBand.lowHz < 50 || loaded.voiceBand.highHz > 20000 ||
+        loaded.voiceBand.lowHz >= loaded.voiceBand.highHz) {
+        SetError(errorMessage, L"设置文件中的人声频段必须满足 50 Hz ≤ 低频截止 < 高频截止 ≤ 20000 Hz");
         return false;
     }
     if (loaded.uiScalePercent < 80 || loaded.uiScalePercent > 150 ||

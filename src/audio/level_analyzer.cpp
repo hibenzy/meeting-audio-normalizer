@@ -50,6 +50,34 @@ Coefficients MakeDeManHighPass(double sampleRate) {
         (1.0 - k / q + k * k) / denominator};
 }
 
+Coefficients MakeButterworthHighPass(
+    double sampleRate, double frequency, double q) {
+    const double omega = 2.0 * 3.14159265358979323846 * frequency / sampleRate;
+    const double cosine = std::cos(omega);
+    const double alpha = std::sin(omega) / (2.0 * q);
+    const double denominator = 1.0 + alpha;
+    return {
+        (1.0 + cosine) * 0.5 / denominator,
+        -(1.0 + cosine) / denominator,
+        (1.0 + cosine) * 0.5 / denominator,
+        -2.0 * cosine / denominator,
+        (1.0 - alpha) / denominator};
+}
+
+Coefficients MakeButterworthLowPass(
+    double sampleRate, double frequency, double q) {
+    const double omega = 2.0 * 3.14159265358979323846 * frequency / sampleRate;
+    const double cosine = std::cos(omega);
+    const double alpha = std::sin(omega) / (2.0 * q);
+    const double denominator = 1.0 + alpha;
+    return {
+        (1.0 - cosine) * 0.5 / denominator,
+        (1.0 - cosine) / denominator,
+        (1.0 - cosine) * 0.5 / denominator,
+        -2.0 * cosine / denominator,
+        (1.0 - alpha) / denominator};
+}
+
 std::vector<double> MakeChannelWeights(const WAVEFORMATEX& format) {
     std::vector<double> weights(format.nChannels, 1.0);
     if (format.wFormatTag != WAVE_FORMAT_EXTENSIBLE ||
@@ -106,22 +134,58 @@ double LoudnessAnalyzer::Filter(Biquad& filter, double sample) {
     return output;
 }
 
-bool LoudnessAnalyzer::Initialize(const WAVEFORMATEX& format) {
+bool LoudnessAnalyzer::Initialize(
+    const WAVEFORMATEX& format,
+    VoiceBandSettings voiceBand) {
     if (format.nSamplesPerSec == 0 || format.nChannels == 0) {
+        return false;
+    }
+    if (voiceBand.enabled &&
+        (voiceBand.lowHz < 50 || voiceBand.highHz > 20000 ||
+            voiceBand.lowHz >= voiceBand.highHz ||
+            voiceBand.highHz >= format.nSamplesPerSec / 2)) {
         return false;
     }
     Reset();
     sampleRate_ = format.nSamplesPerSec;
     channels_ = format.nChannels;
+    voiceBand_ = voiceBand;
     channelWeights_ = MakeChannelWeights(format);
     const auto shelf = MakeDeManHighShelf(sampleRate_);
     const auto highPass = MakeDeManHighPass(sampleRate_);
+    constexpr double kButterworthLowQ = 0.541196100146197;
+    constexpr double kButterworthHighQ = 1.306562964876377;
+    const auto voiceHighPassLowQ = MakeButterworthHighPass(
+        sampleRate_, voiceBand_.lowHz, kButterworthLowQ);
+    const auto voiceHighPassHighQ = MakeButterworthHighPass(
+        sampleRate_, voiceBand_.lowHz, kButterworthHighQ);
+    const auto voiceLowPassLowQ = MakeButterworthLowPass(
+        sampleRate_, voiceBand_.highHz, kButterworthLowQ);
+    const auto voiceLowPassHighQ = MakeButterworthLowPass(
+        sampleRate_, voiceBand_.highHz, kButterworthHighQ);
     preFilters_.resize(channels_);
     highPassFilters_.resize(channels_);
+    voiceHighPassFilters_.resize(channels_ * 2);
+    voiceLowPassFilters_.resize(channels_ * 2);
     for (std::uint16_t channel = 0; channel < channels_; ++channel) {
         preFilters_[channel] = {shelf.b0, shelf.b1, shelf.b2, shelf.a1, shelf.a2};
         highPassFilters_[channel] = {
             highPass.b0, highPass.b1, highPass.b2, highPass.a1, highPass.a2};
+        const std::size_t firstSection = channel * 2;
+        voiceHighPassFilters_[firstSection] = {
+            voiceHighPassLowQ.b0, voiceHighPassLowQ.b1, voiceHighPassLowQ.b2,
+            voiceHighPassLowQ.a1, voiceHighPassLowQ.a2};
+        voiceHighPassFilters_[firstSection + 1] = {
+            voiceHighPassHighQ.b0, voiceHighPassHighQ.b1,
+            voiceHighPassHighQ.b2, voiceHighPassHighQ.a1,
+            voiceHighPassHighQ.a2};
+        voiceLowPassFilters_[firstSection] = {
+            voiceLowPassLowQ.b0, voiceLowPassLowQ.b1, voiceLowPassLowQ.b2,
+            voiceLowPassLowQ.a1, voiceLowPassLowQ.a2};
+        voiceLowPassFilters_[firstSection + 1] = {
+            voiceLowPassHighQ.b0, voiceLowPassHighQ.b1,
+            voiceLowPassHighQ.b2, voiceLowPassHighQ.a1,
+            voiceLowPassHighQ.a2};
     }
     initialized_ = true;
     return true;
@@ -130,8 +194,11 @@ bool LoudnessAnalyzer::Initialize(const WAVEFORMATEX& format) {
 void LoudnessAnalyzer::Reset() {
     sampleRate_ = 0;
     channels_ = 0;
+    voiceBand_ = {};
     preFilters_.clear();
     highPassFilters_.clear();
+    voiceHighPassFilters_.clear();
+    voiceLowPassFilters_.clear();
     channelWeights_.clear();
     energies_.clear();
     energySum_ = 0.0;
@@ -150,6 +217,9 @@ LoudnessStats LoudnessAnalyzer::Analyze(
         return result;
     }
 
+    result.frames = frames;
+    double rmsSumSquares = 0.0;
+    double rmsPeak = 0.0;
     for (std::uint32_t frame = 0; frame < frames; ++frame) {
         const BYTE* frameData = silent
             ? nullptr
@@ -158,13 +228,33 @@ LoudnessStats LoudnessAnalyzer::Analyze(
         for (std::uint16_t channel = 0; channel < channels_; ++channel) {
             const double sample = silent ? 0.0 : LevelAnalyzer::ReadSample(
                 frameData, channel, format);
-            const double filtered = Filter(
-                highPassFilters_[channel], Filter(preFilters_[channel], sample));
+            double measured = sample;
+            if (voiceBand_.enabled) {
+                const std::size_t firstSection = channel * 2;
+                const double highPassed = Filter(
+                    voiceHighPassFilters_[firstSection + 1],
+                    Filter(voiceHighPassFilters_[firstSection], sample));
+                measured = Filter(voiceLowPassFilters_[firstSection + 1],
+                    Filter(voiceLowPassFilters_[firstSection], highPassed));
+            }
+            rmsSumSquares += measured * measured;
+            rmsPeak = std::max(rmsPeak, std::abs(measured));
+            const double filtered = Filter(highPassFilters_[channel],
+                Filter(preFilters_[channel], measured));
             energy += channelWeights_[channel] * filtered * filtered;
         }
         energies_.push_back(energy);
         energySum_ += energy;
     }
+
+    const double sampleCount = static_cast<double>(frames) * channels_;
+    const float rms = sampleCount > 0.0
+        ? static_cast<float>(std::sqrt(rmsSumSquares / sampleCount))
+        : 0.0f;
+    result.rmsDbfs = LevelAnalyzer::LinearToDb(rms);
+    result.peakDbfs = LevelAnalyzer::LinearToDb(static_cast<float>(rmsPeak));
+    result.silent = result.rmsDbfs <= kSilenceDbfs &&
+        result.peakDbfs <= kSilenceDbfs;
 
     const std::size_t shortWindow = static_cast<std::size_t>(sampleRate_) * 3;
     while (energies_.size() > shortWindow) {

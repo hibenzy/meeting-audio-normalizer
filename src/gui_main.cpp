@@ -73,6 +73,7 @@ constexpr UINT ID_ADVANCED = 1020;
 constexpr UINT ID_DIAGNOSTICS = 1021;
 constexpr UINT ID_AUTOSTART = 1022;
 constexpr UINT ID_UI_SCALE = 1023;
+constexpr UINT ID_VOICE_BAND_SETTINGS = 1024;
 constexpr UINT ID_TRAY_OPEN = 2001;
 constexpr UINT ID_TRAY_START = 2002;
 constexpr UINT ID_TRAY_STOP = 2003;
@@ -90,6 +91,7 @@ using meeting_audio::ProcessTracker;
 using meeting_audio::SessionManager;
 using meeting_audio::SessionVolumeObservation;
 using meeting_audio::TargetMetric;
+using meeting_audio::VoiceBandSettings;
 
 struct Target {
     DWORD processId = 0;
@@ -110,6 +112,7 @@ struct RuntimeNormalizationSettings {
     float correctionSpeedDbPerSecond = 9.0f;
     float maxCorrectionMagnitudeDb = 36.0f;
     int controlIntervalMs = 200;
+    VoiceBandSettings voiceBand;
 };
 
 struct UiSnapshot {
@@ -243,11 +246,12 @@ private:
     void StopNormalization();
     void ProbeSelectedTarget();
     void StopProbe();
-    void WorkerMain(DWORD processId, std::wstring imagePath, float targetLevel,
-                    TargetMetric targetMetric, float correctionSpeedDbPerSecond,
-                    float maxCorrectionMagnitudeDb, int controlIntervalMs,
-                    float silenceGateDbfs);
-    void ProbeMain(DWORD processId, TargetMetric targetMetric);
+    void WorkerMain(DWORD processId, std::wstring imagePath,
+                    RuntimeNormalizationSettings settings);
+    void ProbeMain(DWORD processId, RuntimeNormalizationSettings settings);
+    void ShowVoiceBandSettingsDialog();
+    static INT_PTR CALLBACK VoiceBandSettingsDialogProc(
+        HWND dialog, UINT message, WPARAM wParam, LPARAM lParam);
     void ApplySettings();
     void ApplyVolumeSliderChanges(HWND changedSlider);
     void ApplyRuntimeSliderChanges();
@@ -304,6 +308,7 @@ private:
     HWND explanationLabel3_ = nullptr;
     HWND explanationLabel4_ = nullptr;
     HWND advancedButton_ = nullptr;
+    HWND voiceBandSettingsButton_ = nullptr;
     HWND systemVolumeSlider_ = nullptr;
     HWND systemVolumeValueLabel_ = nullptr;
     HWND sessionVolumeSlider_ = nullptr;
@@ -325,6 +330,7 @@ private:
     HFONT compactFont_ = nullptr;
     UINT dpi_ = USER_DEFAULT_SCREEN_DPI;
     int uiScalePercent_ = 100;
+    VoiceBandSettings voiceBandSettings_{};
     TargetMetric activeTargetMetric_ = TargetMetric::RmsDbfs;
     int rmsTargetSliderPosition_ = -200;
     int lufsTargetSliderPosition_ = -180;
@@ -727,6 +733,9 @@ void GuiApp::CreateControls() {
     restoreSettingsButton_ = CreateWindowW(L"BUTTON", L"恢复设置",
         WS_CHILD | WS_VISIBLE, Scale(319), Scale(116), Scale(82), Scale(28),
         window_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_RESTORE_SETTINGS)), instance_, nullptr);
+    voiceBandSettingsButton_ = CreateWindowW(L"BUTTON", L"检测频段...",
+        WS_CHILD | WS_VISIBLE, Scale(282), Scale(116), Scale(108), Scale(28),
+        window_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_VOICE_BAND_SETTINGS)), instance_, nullptr);
     startButton_ = CreateWindowW(L"BUTTON", L"开始均衡",
         WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, Scale(561), Scale(116), Scale(82), Scale(28),
         window_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_START)), instance_, nullptr);
@@ -782,6 +791,7 @@ void GuiApp::ApplyFontsToControls() {
     for (HWND control : {sessionCombo_, targetMetricCombo_, targetSlider_, systemVolumeSlider_, sessionVolumeSlider_,
                          correctionSpeedSlider_, maxCorrectionSlider_, controlIntervalSlider_,
                          startButton_, probeButton_, stopButton_, applySettingsButton_, advancedButton_,
+                         voiceBandSettingsButton_,
                          saveSettingsButton_, restoreSettingsButton_, refreshButton_,
                          diagnosticsButton_,
                          autoStartCheck_, titleLabel_, targetAppNameLabel_,
@@ -892,6 +902,7 @@ void GuiApp::LayoutControls() {
     place(applySettingsButton_, kWindowMargin, primaryY, 82, 28, true);
     place(saveSettingsButton_, kWindowMargin + 87, primaryY, 82, 28, true);
     place(restoreSettingsButton_, kWindowMargin + 174, primaryY, 82, 28, true);
+    place(voiceBandSettingsButton_, kWindowMargin + 261, primaryY, 108, 28, showAdvanced);
 
     const int stopX = right - 110;
     const int startX = stopX - 5 - 82;
@@ -1374,6 +1385,84 @@ void GuiApp::SetControlState(bool running) {
     if (applySettingsButton_ != nullptr) EnableWindow(applySettingsButton_, !busy && !targets_.empty());
     if (saveSettingsButton_ != nullptr) EnableWindow(saveSettingsButton_, !busy);
     if (restoreSettingsButton_ != nullptr) EnableWindow(restoreSettingsButton_, !busy);
+    if (voiceBandSettingsButton_ != nullptr) EnableWindow(voiceBandSettingsButton_, !busy);
+}
+
+void GuiApp::ShowVoiceBandSettingsDialog() {
+    const INT_PTR result = DialogBoxParamW(
+        instance_,
+        MAKEINTRESOURCEW(IDD_VOICE_BAND_SETTINGS),
+        window_,
+        VoiceBandSettingsDialogProc,
+        reinterpret_cast<LPARAM>(this));
+    if (result == -1) {
+        SetStatus(L"无法打开人声频段设置窗口。");
+    }
+}
+
+INT_PTR CALLBACK GuiApp::VoiceBandSettingsDialogProc(
+    HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
+    auto* app = reinterpret_cast<GuiApp*>(
+        GetWindowLongPtrW(dialog, DWLP_USER));
+    if (message == WM_INITDIALOG) {
+        app = reinterpret_cast<GuiApp*>(lParam);
+        SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(app));
+        if (app != nullptr) {
+            CheckDlgButton(dialog, IDC_VOICE_BAND_ENABLED,
+                app->voiceBandSettings_.enabled ? BST_CHECKED : BST_UNCHECKED);
+            SetDlgItemInt(dialog, IDC_VOICE_BAND_LOW_HZ,
+                app->voiceBandSettings_.lowHz, FALSE);
+            SetDlgItemInt(dialog, IDC_VOICE_BAND_HIGH_HZ,
+                app->voiceBandSettings_.highHz, FALSE);
+            const BOOL enabled = app->voiceBandSettings_.enabled ? TRUE : FALSE;
+            EnableWindow(GetDlgItem(dialog, IDC_VOICE_BAND_LOW_HZ), enabled);
+            EnableWindow(GetDlgItem(dialog, IDC_VOICE_BAND_HIGH_HZ), enabled);
+        }
+        return TRUE;
+    }
+    if (message != WM_COMMAND || app == nullptr) {
+        return FALSE;
+    }
+    switch (LOWORD(wParam)) {
+    case IDC_VOICE_BAND_ENABLED: {
+        const BOOL enabled = IsDlgButtonChecked(
+            dialog, IDC_VOICE_BAND_ENABLED) == BST_CHECKED ? TRUE : FALSE;
+        EnableWindow(GetDlgItem(dialog, IDC_VOICE_BAND_LOW_HZ), enabled);
+        EnableWindow(GetDlgItem(dialog, IDC_VOICE_BAND_HIGH_HZ), enabled);
+        return TRUE;
+    }
+    case IDOK: {
+        BOOL lowTranslated = FALSE;
+        BOOL highTranslated = FALSE;
+        const UINT lowHz = GetDlgItemInt(
+            dialog, IDC_VOICE_BAND_LOW_HZ, &lowTranslated, FALSE);
+        const UINT highHz = GetDlgItemInt(
+            dialog, IDC_VOICE_BAND_HIGH_HZ, &highTranslated, FALSE);
+        if (!lowTranslated || !highTranslated || lowHz < 50 ||
+            highHz > 20000 || lowHz >= highHz) {
+            MessageBoxW(dialog,
+                L"请输入有效频段：50 Hz ≤ 低频截止 < 高频截止 ≤ 20000 Hz。",
+                L"频段设置无效", MB_OK | MB_ICONWARNING);
+            return TRUE;
+        }
+        app->voiceBandSettings_ = {
+            IsDlgButtonChecked(dialog, IDC_VOICE_BAND_ENABLED) == BST_CHECKED,
+            lowHz,
+            highHz};
+        app->ApplyRuntimeSliderChanges();
+        app->SetStatus(app->voiceBandSettings_.enabled
+            ? std::format(L"人声频段检测已启用：{}–{} Hz；仅影响 RMS/LUFS 分析，不改变播放音频。",
+                lowHz, highHz)
+            : L"人声频段检测已关闭；恢复全频段 RMS/LUFS 分析。");
+        EndDialog(dialog, IDOK);
+        return TRUE;
+    }
+    case IDCANCEL:
+        EndDialog(dialog, IDCANCEL);
+        return TRUE;
+    default:
+        return FALSE;
+    }
 }
 
 bool GuiApp::ReadPercent(HWND edit, const wchar_t* name, int* percent) {
@@ -1502,6 +1591,7 @@ bool GuiApp::ReadSettingsFromControls(meeting_audio::Preset* settings) {
     settings->maxCorrectionMagnitudeDb = maxCorrection;
     settings->controlIntervalMs = controlInterval;
     settings->targetMetric = ReadTargetMetric();
+    settings->voiceBand = voiceBandSettings_;
     settings->uiScalePercent = uiScalePercent_;
     settings->targetDbfs = rmsTargetSliderPosition_ / 10.0f;
     settings->targetLufs = lufsTargetSliderPosition_ / 10.0f;
@@ -1579,6 +1669,7 @@ void GuiApp::SaveSettingsSnapshot() {
 }
 
 void GuiApp::ApplySettingsToControls(const meeting_audio::Preset& settings) {
+    voiceBandSettings_ = settings.voiceBand;
     const int uiScaleIndex = std::clamp((settings.uiScalePercent - 80) / 10, 0, 7);
     SendMessageW(uiScaleCombo_, CB_SETCURSEL, uiScaleIndex, 0);
     SetUiScale(settings.uiScalePercent);
@@ -1770,6 +1861,7 @@ bool GuiApp::ReadRuntimeNormalizationSettings(
         std::lock_guard lock(runtimeSettingsMutex_);
         settings->silenceGateDbfs = runtimeSettings_.silenceGateDbfs;
     }
+    settings->voiceBand = voiceBandSettings_;
     return true;
 }
 
@@ -2232,12 +2324,7 @@ void GuiApp::StartNormalization() {
          this,
          processId,
          targets_[selected].processPath,
-         settings.targetLevel,
-         settings.targetMetric,
-         settings.correctionSpeedDbPerSecond,
-         settings.maxCorrectionMagnitudeDb,
-         settings.controlIntervalMs,
-         settings.silenceGateDbfs);
+          settings);
     UpdateUi();
 }
 
@@ -2275,7 +2362,15 @@ void GuiApp::ProbeSelectedTarget() {
         SetStatus(L"请先选择一个进程");
         return;
     }
-    const TargetMetric targetMetric = ReadTargetMetric();
+    RuntimeNormalizationSettings settings;
+    if (!ReadRuntimeNormalizationSettings(&settings)) {
+        return;
+    }
+    {
+        std::lock_guard lock(runtimeSettingsMutex_);
+        runtimeSettings_ = settings;
+    }
+    const TargetMetric targetMetric = settings.targetMetric;
     stopProbeRequested_ = false;
     probeRunning_ = true;
     {
@@ -2297,7 +2392,7 @@ void GuiApp::ProbeSelectedTarget() {
         &GuiApp::ProbeMain,
         this,
         targets_[selected].processId,
-        targetMetric);
+        settings);
     UpdateUi();
 }
 
@@ -2309,7 +2404,9 @@ void GuiApp::StopProbe() {
     probeRunning_ = false;
 }
 
-void GuiApp::ProbeMain(DWORD processId, TargetMetric targetMetric) {
+void GuiApp::ProbeMain(
+    DWORD processId,
+    RuntimeNormalizationSettings settings) {
     const HRESULT comResult = RoInitialize(RO_INIT_MULTITHREADED);
     if (FAILED(comResult)) {
         std::lock_guard lock(snapshotMutex_);
@@ -2320,8 +2417,10 @@ void GuiApp::ProbeMain(DWORD processId, TargetMetric targetMetric) {
         return;
     }
 
+    const TargetMetric targetMetric = settings.targetMetric;
     LoopbackCapture capture;
     std::wstring error;
+    capture.SetVoiceBandSettings(settings.voiceBand);
     if (!capture.InitializeForProcess(processId, &error) || !capture.Start(&error)) {
         std::lock_guard lock(snapshotMutex_);
         snapshot_.error = L"检测失败：" + error;
@@ -2345,20 +2444,23 @@ void GuiApp::ProbeMain(DWORD processId, TargetMetric targetMetric) {
             break;
         }
         if (hadPacket) {
-            accumulator.Add(stats);
-            if (!stats.silent) latestRmsDbfs = stats.rmsDbfs;
-            if (stats.HasAudibleMomentaryLufsSample()) {
+            AudioStats probeStats = stats;
+            if (settings.voiceBand.enabled &&
+                probeStats.rmsDbfs <= settings.silenceGateDbfs) {
+                probeStats.silent = true;
+            }
+            accumulator.Add(probeStats);
+            if (!probeStats.silent) latestRmsDbfs = probeStats.rmsDbfs;
+            if (probeStats.HasAudibleMomentaryLufsSample()) {
                 lufsPowerSum += std::pow(10.0, stats.momentaryLufs / 10.0);
                 ++lufsSampleCount;
             }
-            if (stats.shortTermLufsValid) {
+            if (!probeStats.silent && stats.shortTermLufsValid) {
                 std::lock_guard lock(snapshotMutex_);
                 snapshot_.shortTermLufs = stats.shortTermLufs;
                 snapshot_.shortTermLufsValid = true;
             }
-        }
-        if (hadPacket && !stats.silent) {
-            sawAudio = true;
+            sawAudio = sawAudio || !probeStats.silent;
         }
         if (!hadPacket) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -2399,12 +2501,7 @@ void GuiApp::ProbeMain(DWORD processId, TargetMetric targetMetric) {
 void GuiApp::WorkerMain(
     DWORD processId,
     std::wstring imagePath,
-    float targetLevel,
-    TargetMetric targetMetric,
-    float correctionSpeedDbPerSecond,
-    float maxCorrectionMagnitudeDb,
-    int controlIntervalMs,
-    float silenceGateDbfs) {
+    RuntimeNormalizationSettings initialSettings) {
     const HRESULT comResult = RoInitialize(RO_INIT_MULTITHREADED);
     if (FAILED(comResult)) {
         std::lock_guard lock(snapshotMutex_);
@@ -2449,13 +2546,6 @@ void GuiApp::WorkerMain(
         }
         return config;
     };
-    RuntimeNormalizationSettings initialSettings;
-    initialSettings.targetMetric = targetMetric;
-    initialSettings.targetLevel = targetLevel;
-    initialSettings.correctionSpeedDbPerSecond = correctionSpeedDbPerSecond;
-    initialSettings.maxCorrectionMagnitudeDb = maxCorrectionMagnitudeDb;
-    initialSettings.controlIntervalMs = controlIntervalMs;
-    initialSettings.silenceGateDbfs = silenceGateDbfs;
     FeedbackControllerConfig config = BuildFeedbackConfig(initialSettings);
     NormalizationEngine engine(config);
     std::unique_ptr<LoopbackCapture> capture;
@@ -2532,6 +2622,8 @@ void GuiApp::WorkerMain(
         }
 
         auto nextCapture = std::make_unique<LoopbackCapture>();
+        nextCapture->SetVoiceBandSettings(
+            GetRuntimeNormalizationSettings().voiceBand);
         if (!nextCapture->InitializeForProcess(rootId, localError) ||
             !nextCapture->Start(localError)) {
             return false;
@@ -3006,6 +3098,7 @@ LRESULT GuiApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         case ID_SAVE_SETTINGS: SaveSettingsFile(); break;
         case ID_RESTORE_SETTINGS: RestoreSettingsFile(); break;
         case ID_ADVANCED: SetAdvancedVisibility(!advancedVisible_); break;
+        case ID_VOICE_BAND_SETTINGS: ShowVoiceBandSettingsDialog(); break;
         case ID_DIAGNOSTICS:
             diagnosticsVisible_ = !diagnosticsVisible_;
             SetWindowTextW(diagnosticsButton_, diagnosticsVisible_ ? L"隐藏诊断" : L"显示诊断");

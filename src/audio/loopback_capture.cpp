@@ -261,7 +261,7 @@ bool LoopbackCapture::CompleteInitialization(std::wstring* errorMessage) {
         ownsMixFormat_ = true;
     }
 
-    if (!loudnessAnalyzer_.Initialize(*mixFormat_)) {
+    if (!loudnessAnalyzer_.Initialize(*mixFormat_, voiceBandSettings_)) {
         if (errorMessage != nullptr) {
             *errorMessage = L"Unable to initialize LUFS analyzer for the capture format";
         }
@@ -368,9 +368,16 @@ bool LoopbackCapture::ReadNext(
         return false;
     }
 
-    *stats = LevelAnalyzer::Analyze(data, packetFrames, *mixFormat_, bufferFlags);
     const auto loudness = loudnessAnalyzer_.Analyze(
         data, packetFrames, *mixFormat_, bufferFlags);
+    if (voiceBandSettings_.enabled) {
+        stats->frames = loudness.frames;
+        stats->rmsDbfs = loudness.rmsDbfs;
+        stats->peakDbfs = loudness.peakDbfs;
+        stats->silent = loudness.silent;
+    } else {
+        *stats = LevelAnalyzer::Analyze(data, packetFrames, *mixFormat_, bufferFlags);
+    }
     stats->momentaryLufs = loudness.momentaryLufs;
     stats->shortTermLufs = loudness.shortTermLufs;
     stats->momentaryLufsValid = loudness.momentaryValid;

@@ -3,6 +3,7 @@
 #include <string>
 
 #include "meeting_audio/feedback_controller.h"
+#include "meeting_audio/level_analyzer.h"
 
 namespace meeting_audio {
 
@@ -17,6 +18,7 @@ struct Preset {
     float correctionSpeedDbPerSecond = 9.0f;
     float maxCorrectionMagnitudeDb = 36.0f;
     int controlIntervalMs = 200;
+    VoiceBandSettings voiceBand;
     std::wstring processPath;
     int windowX = 0;
     int windowY = 0;

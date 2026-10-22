@@ -20,6 +20,7 @@ public:
 
     bool Initialize(std::wstring* errorMessage);
     bool InitializeForProcess(DWORD processId, std::wstring* errorMessage);
+    void SetVoiceBandSettings(VoiceBandSettings settings) { voiceBandSettings_ = settings; }
     bool Start(std::wstring* errorMessage);
     void Stop();
 
@@ -39,6 +40,7 @@ private:
     bool ownsMixFormat_ = false;
     bool processLoopback_ = false;
     bool running_ = false;
+    VoiceBandSettings voiceBandSettings_{};
     LoudnessAnalyzer loudnessAnalyzer_;
 };
 

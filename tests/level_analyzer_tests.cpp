@@ -118,6 +118,74 @@ float MeasureChannelLoudness(
     return latest.momentaryLufs;
 }
 
+meeting_audio::LoudnessStats MeasureVoiceBandTone(
+    float inBandAmplitude,
+    float lowFrequencyAmplitude) {
+    WAVEFORMATEX format{};
+    format.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+    format.nChannels = 1;
+    format.wBitsPerSample = 32;
+    format.nBlockAlign = sizeof(float);
+    format.nSamplesPerSec = 48000;
+
+    meeting_audio::LoudnessAnalyzer analyzer;
+    const meeting_audio::VoiceBandSettings voiceBand{true, 1000, 4000};
+    assert(analyzer.Initialize(format, voiceBand));
+
+    constexpr std::uint32_t kFramesPerPacket = 480;
+    constexpr int kPacketCount = 100;
+    std::vector<float> samples(kFramesPerPacket);
+    double inBandPhase = 0.0;
+    double lowPhase = 0.0;
+    constexpr double inBandStep = 2.0 * std::numbers::pi * 2000.0 / 48000.0;
+    constexpr double lowStep = 2.0 * std::numbers::pi * 100.0 / 48000.0;
+    meeting_audio::LoudnessStats latest;
+    for (int packet = 0; packet < kPacketCount; ++packet) {
+        for (float& sample : samples) {
+            sample = inBandAmplitude * static_cast<float>(std::sin(inBandPhase)) +
+                lowFrequencyAmplitude * static_cast<float>(std::sin(lowPhase));
+            inBandPhase += inBandStep;
+            lowPhase += lowStep;
+            if (inBandPhase >= 2.0 * std::numbers::pi) {
+                inBandPhase -= 2.0 * std::numbers::pi;
+            }
+            if (lowPhase >= 2.0 * std::numbers::pi) {
+                lowPhase -= 2.0 * std::numbers::pi;
+            }
+        }
+        latest = analyzer.Analyze(
+            reinterpret_cast<const BYTE*>(samples.data()),
+            kFramesPerPacket,
+            format,
+            0);
+    }
+    return latest;
+}
+
+void TestVoiceBandAnalysisRejectsLowFrequencyNoise() {
+    const auto inBandOnly = MeasureVoiceBandTone(0.1f, 0.0f);
+    const auto withLowFrequencyNoise = MeasureVoiceBandTone(0.1f, 0.8f);
+    const auto lowFrequencyOnly = MeasureVoiceBandTone(0.0f, 0.8f);
+
+    assert(!inBandOnly.silent);
+    assert(!withLowFrequencyNoise.silent);
+    assert(std::abs(inBandOnly.rmsDbfs - withLowFrequencyNoise.rmsDbfs) < 0.1f);
+    assert(std::abs(inBandOnly.momentaryLufs -
+        withLowFrequencyNoise.momentaryLufs) < 0.1f);
+    assert(lowFrequencyOnly.rmsDbfs < -75.0f);
+    assert(lowFrequencyOnly.momentaryValid);
+    assert(lowFrequencyOnly.momentaryLufs < -70.0f);
+
+    WAVEFORMATEX format{};
+    format.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+    format.nChannels = 1;
+    format.wBitsPerSample = 32;
+    format.nBlockAlign = sizeof(float);
+    format.nSamplesPerSec = 48000;
+    meeting_audio::LoudnessAnalyzer analyzer;
+    assert(!analyzer.Initialize(format, {true, 1000, 24000}));
+}
+
 void TestMultichannelLoudnessWeights() {
     constexpr std::uint16_t kFivePointOneChannels = 6;
     const float front51 = MeasureChannelLoudness(
@@ -248,6 +316,7 @@ int main() {
     TestFloatStereoRmsAndPeak();
     TestSilentBuffer();
     TestAudibleMomentaryLufsSampleGate();
+    TestVoiceBandAnalysisRejectsLowFrequencyNoise();
     TestKWeightedLoudnessWindows();
     TestMultichannelLoudnessWeights();
     return 0;

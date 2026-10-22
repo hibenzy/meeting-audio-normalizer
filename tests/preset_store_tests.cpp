@@ -34,6 +34,7 @@ int main() {
     expected.correctionSpeedDbPerSecond = 3.5f;
     expected.maxCorrectionMagnitudeDb = 24.0f;
     expected.controlIntervalMs = 175;
+    expected.voiceBand = {true, 800, 5000};
     expected.processPath = L"C:\\Program Files\\Meeting App\\meeting.exe";
     expected.windowX = 120;
     expected.windowY = 80;
@@ -56,6 +57,9 @@ int main() {
     assert(std::abs(actual.correctionSpeedDbPerSecond - expected.correctionSpeedDbPerSecond) < 0.001f);
     assert(std::abs(actual.maxCorrectionMagnitudeDb - expected.maxCorrectionMagnitudeDb) < 0.001f);
     assert(actual.controlIntervalMs == expected.controlIntervalMs);
+    assert(actual.voiceBand.enabled == expected.voiceBand.enabled);
+    assert(actual.voiceBand.lowHz == expected.voiceBand.lowHz);
+    assert(actual.voiceBand.highHz == expected.voiceBand.highHz);
     assert(actual.processPath == expected.processPath);
     assert(actual.windowX == expected.windowX);
     assert(actual.windowY == expected.windowY);
@@ -80,6 +84,9 @@ int main() {
     assert(legacyPreset.controlIntervalMs == 200);
     assert(std::abs(legacyPreset.silenceGateDbfs - (-72.0f)) < 0.001f);
     assert(legacyPreset.uiScalePercent == 100);
+    assert(!legacyPreset.voiceBand.enabled);
+    assert(legacyPreset.voiceBand.lowHz == 1000);
+    assert(legacyPreset.voiceBand.highHz == 4000);
     assert(!legacyPreset.hasWindowPlacement);
 
     {
@@ -87,6 +94,14 @@ int main() {
         invalid << "silence_gate_dbfs=-20\n";
     }
     meeting_audio::Preset invalidPreset;
+    assert(!meeting_audio::LoadPreset(path.c_str(), &invalidPreset, &error));
+
+    {
+        std::ofstream invalidBand(path, std::ios::trunc);
+        invalidBand << "voice_band_enabled=1\n"
+                    << "voice_band_low_hz=4000\n"
+                    << "voice_band_high_hz=1000\n";
+    }
     assert(!meeting_audio::LoadPreset(path.c_str(), &invalidPreset, &error));
 
     {
