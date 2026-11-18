@@ -506,8 +506,9 @@ bool GuiApp::Create() {
     if (systemDpi != 0) {
         dpi_ = systemDpi;
     }
+    const auto windowTitle = std::format(L"Meeting Audio Normalizer v{}", meeting_audio::kVersionWide);
     window_ = CreateWindowExW(
-        0, windowClass.lpszClassName, L"Meeting Audio Normalizer",
+        0, windowClass.lpszClassName, windowTitle.c_str(),
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN |
             WS_MAXIMIZEBOX | WS_THICKFRAME,
         CW_USEDEFAULT, CW_USEDEFAULT, Scale(kWindowWidth), Scale(kWindowHeight),
