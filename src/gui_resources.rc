@@ -1,0 +1,24 @@
+#include <windows.h>
+#include "gui_resources.h"
+
+#pragma code_page(65001)
+
+IDI_MEETING_AUDIO_NORMALIZER ICON "..\\assets\\meeting_audio_normalizer.ico"
+
+IDD_VOICE_BAND_SETTINGS DIALOGEX 0, 0, 300, 145
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "人声频段检测"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT           "只影响音量分析，不会改变播放音频。", -1, 12, 12, 276, 14
+    CONTROL         "启用人声频段检测（RMS / LUFS）", IDC_VOICE_BAND_ENABLED,
+                    "Button", BS_AUTOCHECKBOX | WS_TABSTOP, 12, 34, 276, 16
+    LTEXT           "低频截止（Hz）", -1, 12, 61, 88, 16
+    EDITTEXT        IDC_VOICE_BAND_LOW_HZ, 106, 58, 64, 20,
+                    ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP
+    LTEXT           "高频截止（Hz）", -1, 12, 87, 88, 16
+    EDITTEXT        IDC_VOICE_BAND_HIGH_HZ, 106, 84, 64, 20,
+                    ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP
+    DEFPUSHBUTTON   "确定", IDOK, 174, 114, 54, 20
+    PUSHBUTTON      "取消", IDCANCEL, 234, 114, 54, 20
+END
