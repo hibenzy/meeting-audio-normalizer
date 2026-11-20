@@ -11,6 +11,8 @@ Windows 视频会议音量均衡 GUI/命令行应用。
 - 本版不包含 APO 增益控制器或 APO 驱动包。
 - 本版以 Windows x64 便携 ZIP 分发；Release 构建和 CTest 完成后生成发布包与 SHA-256 清单。
 
+下一阶段的可选功能见[会话音量到顶后的 APO 增益与播放设备选择方案](docs/APO_GAIN_DEVELOPMENT_PLAN.md)。
+
 ## 0.4.4 里程碑说明
 
 - 修复窄布局下目标控制音量标签与操作按钮占用同一行的问题，目标行和操作行明确分离。
