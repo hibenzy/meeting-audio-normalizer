@@ -300,6 +300,7 @@ bool CaptureApoEndpointComponentSnapshot(std::wstring_view endpointId,
         return true;
     }
     snapshot->endpointPresent = true;
+    snapshot->endpointInstanceId = endpointMatches.front()->instanceId;
 
     std::vector<std::wstring> endpointAncestry;
     PnpDevice* current = endpointMatches.front();
@@ -325,6 +326,9 @@ bool CaptureApoEndpointComponentSnapshot(std::wstring_view endpointId,
         }
         if (ContainsAudioFamilyId(hardwareIds, compatibleIds)) {
             snapshot->supportedAudioParentFound = true;
+            if (snapshot->audioParentInstanceId.empty()) {
+                snapshot->audioParentInstanceId = current->instanceId;
+            }
         }
         std::wstring parentId;
         if (!GetDevicePropertyString(set.get(),

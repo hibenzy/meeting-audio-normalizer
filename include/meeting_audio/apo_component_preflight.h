@@ -29,6 +29,8 @@ struct ApoComponentDeviceSnapshot {
 struct ApoEndpointComponentSnapshot {
     std::wstring endpointId;
     std::wstring endpointGuid;
+    std::wstring endpointInstanceId;
+    std::wstring audioParentInstanceId;
     DWORD osBuild = 0;
     bool endpointPresent = false;
     bool supportedAudioParentFound = false;

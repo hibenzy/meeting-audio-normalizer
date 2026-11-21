@@ -1,0 +1,1192 @@
+#include "meeting_audio/apo_install_journal.h"
+
+#include <Windows.h>
+
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <utility>
+
+namespace meeting_audio {
+namespace {
+
+constexpr std::array<std::uint8_t, 8> kFileMagic = {
+    'M', 'A', 'N', 'A', 'P', 'O', 'J', '1'};
+constexpr std::uint32_t kFileVersion = 1;
+constexpr std::size_t kFileHeaderSize = 20;
+constexpr std::size_t kMaxJournalSize = 16 * 1024 * 1024;
+constexpr std::size_t kMaxStringLength = 32767;
+constexpr std::size_t kMaxRegistryValueSize = 1024 * 1024;
+constexpr std::size_t kMaxRegistryValues = 4096;
+constexpr std::size_t kMaxOperations = 512;
+
+void SetError(std::wstring* errorMessage, const std::wstring& message) {
+    if (errorMessage != nullptr) *errorMessage = message;
+}
+
+bool SameName(std::wstring_view left, std::wstring_view right) {
+    if (left.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)()) ||
+        right.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+        return false;
+    }
+    return CompareStringOrdinal(left.data(), static_cast<int>(left.size()),
+        right.data(), static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
+}
+
+bool ValidString(std::wstring_view value, bool mayBeEmpty = true) {
+    return (mayBeEmpty || !value.empty()) && value.size() <= kMaxStringLength &&
+        value.find(L'\0') == std::wstring_view::npos;
+}
+
+bool ValidValue(const ApoFxRegistryValue& value) {
+    return ValidString(value.name, false) &&
+        value.data.size() <= kMaxRegistryValueSize;
+}
+
+bool SameFxValue(const std::optional<ApoFxRegistryValue>& left,
+    const std::optional<ApoFxRegistryValue>& right) {
+    if (left.has_value() != right.has_value()) return false;
+    if (!left.has_value()) return true;
+    return SameName(left->name, right->name) && left->type == right->type &&
+        left->data == right->data;
+}
+
+const ApoFxRegistryValue* FindValue(const ApoEndpointFxSnapshot& snapshot,
+    std::wstring_view name) {
+    const auto found = std::find_if(snapshot.values.begin(), snapshot.values.end(),
+        [name](const ApoFxRegistryValue& value) {
+            return SameName(value.name, name);
+        });
+    return found == snapshot.values.end() ? nullptr : &*found;
+}
+
+std::optional<ApoFxRegistryValue> FindOptionalValue(
+    const ApoEndpointFxSnapshot& snapshot, std::wstring_view name) {
+    const auto* found = FindValue(snapshot, name);
+    if (found == nullptr) return std::nullopt;
+    return *found;
+}
+
+bool ValidSnapshot(const ApoEndpointFxSnapshot& snapshot) {
+    if (!ValidString(snapshot.endpointId, false) ||
+        !ValidString(snapshot.endpointGuid, false) ||
+        snapshot.values.size() > kMaxRegistryValues ||
+        (!snapshot.keyExists && !snapshot.values.empty())) {
+        return false;
+    }
+    for (std::size_t index = 0; index < snapshot.values.size(); ++index) {
+        const auto& value = snapshot.values[index];
+        if (!ValidValue(value)) return false;
+        for (std::size_t prior = 0; prior < index; ++prior) {
+            if (SameName(snapshot.values[prior].name, value.name)) return false;
+        }
+    }
+    return true;
+}
+
+bool MatchesDeviceIdentity(const ApoInstallJournal& journal,
+    const ApoInstallJournalDeviceSnapshot& current) {
+    return ValidSnapshot(current.endpointFx) &&
+        ValidString(current.endpointInstanceId, false) &&
+        ValidString(current.parentInstanceId, false) &&
+        ValidString(current.componentInstanceId) &&
+        ValidString(current.componentHardwareId) &&
+        ValidString(current.publishedInfPath) &&
+        ValidString(current.driverVersion) &&
+        current.osBuild == journal.osBuild &&
+        SameName(journal.endpointId, current.endpointFx.endpointId) &&
+        SameName(journal.endpointGuid, current.endpointFx.endpointGuid) &&
+        SameName(journal.endpointInstanceId, current.endpointInstanceId) &&
+        SameName(journal.parentInstanceId, current.parentInstanceId) &&
+        SameName(journal.componentInstanceId, current.componentInstanceId) &&
+        SameName(journal.componentHardwareId, current.componentHardwareId) &&
+        SameName(journal.publishedInfPath, current.publishedInfPath) &&
+        SameName(journal.driverVersion, current.driverVersion);
+}
+
+bool IsSha256(std::wstring_view value) {
+    if (value.empty()) return true;
+    if (value.size() != 64) return false;
+    return std::all_of(value.begin(), value.end(), [](wchar_t character) {
+        return (character >= L'0' && character <= L'9') ||
+            (character >= L'a' && character <= L'f') ||
+            (character >= L'A' && character <= L'F');
+    });
+}
+
+class ByteWriter {
+public:
+    void PutU8(std::uint8_t value) { bytes_.push_back(value); }
+
+    void PutU16(std::uint16_t value) {
+        bytes_.push_back(static_cast<std::uint8_t>(value & 0xff));
+        bytes_.push_back(static_cast<std::uint8_t>((value >> 8) & 0xff));
+    }
+
+    void PutU32(std::uint32_t value) {
+        for (unsigned int shift = 0; shift != 32; shift += 8) {
+            bytes_.push_back(static_cast<std::uint8_t>((value >> shift) & 0xff));
+        }
+    }
+
+    void PutU64(std::uint64_t value) {
+        for (unsigned int shift = 0; shift != 64; shift += 8) {
+            bytes_.push_back(static_cast<std::uint8_t>((value >> shift) & 0xff));
+        }
+    }
+
+    bool PutString(std::wstring_view value) {
+        static_assert(sizeof(wchar_t) == sizeof(std::uint16_t));
+        if (!ValidString(value) || value.size() > (std::numeric_limits<std::uint32_t>::max)()) {
+            return false;
+        }
+        PutU32(static_cast<std::uint32_t>(value.size()));
+        for (const wchar_t character : value) {
+            PutU16(static_cast<std::uint16_t>(character));
+        }
+        return bytes_.size() <= kMaxJournalSize;
+    }
+
+    bool PutValue(const ApoFxRegistryValue& value) {
+        if (!PutString(value.name) ||
+            value.data.size() > kMaxRegistryValueSize ||
+            value.data.size() > (std::numeric_limits<std::uint32_t>::max)()) {
+            return false;
+        }
+        PutU32(value.type);
+        PutU32(static_cast<std::uint32_t>(value.data.size()));
+        bytes_.insert(bytes_.end(), value.data.begin(), value.data.end());
+        return bytes_.size() <= kMaxJournalSize;
+    }
+
+    bool PutOptionalValue(const std::optional<ApoFxRegistryValue>& value) {
+        PutU8(value.has_value() ? 1 : 0);
+        return !value.has_value() || PutValue(*value);
+    }
+
+    bool PutSnapshot(const ApoEndpointFxSnapshot& snapshot) {
+        if (!PutString(snapshot.endpointId) || !PutString(snapshot.endpointGuid)) {
+            return false;
+        }
+        PutU8(snapshot.keyExists ? 1 : 0);
+        PutU32(static_cast<std::uint32_t>(snapshot.values.size()));
+        for (const auto& value : snapshot.values) {
+            if (!PutValue(value)) return false;
+        }
+        return bytes_.size() <= kMaxJournalSize;
+    }
+
+    const std::vector<std::uint8_t>& Bytes() const noexcept { return bytes_; }
+    std::vector<std::uint8_t> TakeBytes() noexcept { return std::move(bytes_); }
+
+private:
+    std::vector<std::uint8_t> bytes_;
+};
+
+class ByteReader {
+public:
+    ByteReader(const std::uint8_t* data, std::size_t size) : data_(data), size_(size) {}
+
+    bool GetU8(std::uint8_t* value) {
+        if (value == nullptr || remaining() < 1) return false;
+        *value = data_[offset_++];
+        return true;
+    }
+
+    bool GetU16(std::uint16_t* value) {
+        if (value == nullptr || remaining() < 2) return false;
+        *value = static_cast<std::uint16_t>(data_[offset_]) |
+            static_cast<std::uint16_t>(data_[offset_ + 1] << 8);
+        offset_ += 2;
+        return true;
+    }
+
+    bool GetU32(std::uint32_t* value) {
+        if (value == nullptr || remaining() < 4) return false;
+        *value = 0;
+        for (unsigned int index = 0; index < 4; ++index) {
+            *value |= static_cast<std::uint32_t>(data_[offset_ + index]) << (index * 8);
+        }
+        offset_ += 4;
+        return true;
+    }
+
+    bool GetU64(std::uint64_t* value) {
+        if (value == nullptr || remaining() < 8) return false;
+        *value = 0;
+        for (unsigned int index = 0; index < 8; ++index) {
+            *value |= static_cast<std::uint64_t>(data_[offset_ + index]) << (index * 8);
+        }
+        offset_ += 8;
+        return true;
+    }
+
+    bool GetString(std::wstring* value) {
+        if (value == nullptr) return false;
+        std::uint32_t length = 0;
+        if (!GetU32(&length) || length > kMaxStringLength ||
+            static_cast<std::size_t>(length) > remaining() / 2) {
+            return false;
+        }
+        std::wstring result;
+        result.reserve(length);
+        for (std::uint32_t index = 0; index < length; ++index) {
+            std::uint16_t character = 0;
+            if (!GetU16(&character) || character == 0) return false;
+            result.push_back(static_cast<wchar_t>(character));
+        }
+        *value = std::move(result);
+        return true;
+    }
+
+    bool GetValue(ApoFxRegistryValue* value) {
+        if (value == nullptr) return false;
+        ApoFxRegistryValue result;
+        std::uint32_t type = 0;
+        std::uint32_t dataSize = 0;
+        if (!GetString(&result.name) || result.name.empty() ||
+            !GetU32(&type) || !GetU32(&dataSize) ||
+            dataSize > kMaxRegistryValueSize || remaining() < dataSize) {
+            return false;
+        }
+        result.type = static_cast<DWORD>(type);
+        result.data.assign(data_ + offset_, data_ + offset_ + dataSize);
+        offset_ += dataSize;
+        *value = std::move(result);
+        return true;
+    }
+
+    bool GetOptionalValue(std::optional<ApoFxRegistryValue>* value) {
+        if (value == nullptr) return false;
+        std::uint8_t present = 0;
+        if (!GetU8(&present) || present > 1) return false;
+        if (present == 0) {
+            value->reset();
+            return true;
+        }
+        ApoFxRegistryValue decoded;
+        if (!GetValue(&decoded)) return false;
+        *value = std::move(decoded);
+        return true;
+    }
+
+    bool GetSnapshot(ApoEndpointFxSnapshot* snapshot) {
+        if (snapshot == nullptr) return false;
+        ApoEndpointFxSnapshot result;
+        std::uint8_t keyExists = 0;
+        std::uint32_t valueCount = 0;
+        if (!GetString(&result.endpointId) || !GetString(&result.endpointGuid) ||
+            !GetU8(&keyExists) || keyExists > 1 || !GetU32(&valueCount) ||
+            valueCount > kMaxRegistryValues) {
+            return false;
+        }
+        result.keyExists = keyExists != 0;
+        result.values.reserve(valueCount);
+        for (std::uint32_t index = 0; index < valueCount; ++index) {
+            ApoFxRegistryValue value;
+            if (!GetValue(&value)) return false;
+            result.values.push_back(std::move(value));
+        }
+        *snapshot = std::move(result);
+        return true;
+    }
+
+    bool AtEnd() const noexcept { return offset_ == size_; }
+    std::size_t remaining() const noexcept { return size_ - offset_; }
+
+private:
+    const std::uint8_t* data_ = nullptr;
+    std::size_t size_ = 0;
+    std::size_t offset_ = 0;
+};
+
+std::uint32_t Crc32(const std::uint8_t* data, std::size_t size) {
+    std::uint32_t crc = 0xffffffff;
+    for (std::size_t index = 0; index < size; ++index) {
+        crc ^= data[index];
+        for (unsigned int bit = 0; bit < 8; ++bit) {
+            const std::uint32_t mask = 0u - (crc & 1u);
+            crc = (crc >> 1) ^ (0xedb88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+bool SerializePayload(const ApoInstallJournal& journal,
+    std::vector<std::uint8_t>* payload) {
+    if (payload == nullptr) return false;
+    ByteWriter writer;
+    writer.PutU32(journal.schemaVersion);
+    writer.PutU64(journal.revision);
+    writer.PutString(journal.transactionId);
+    writer.PutString(journal.relatedTransactionId);
+    writer.PutU32(static_cast<std::uint32_t>(journal.phase));
+    writer.PutString(journal.endpointId);
+    writer.PutString(journal.endpointGuid);
+    writer.PutString(journal.endpointInstanceId);
+    writer.PutString(journal.parentInstanceId);
+    writer.PutU32(journal.osBuild);
+    writer.PutString(journal.componentInstanceId);
+    writer.PutString(journal.componentHardwareId);
+    writer.PutString(journal.publishedInfPath);
+    writer.PutString(journal.driverVersion);
+    writer.PutString(journal.packageInfName);
+    writer.PutString(journal.packageSha256);
+    writer.PutString(journal.catalogSha256);
+    if (!writer.PutSnapshot(journal.originalFx) ||
+        journal.operations.size() > kMaxOperations) {
+        return false;
+    }
+    writer.PutU32(static_cast<std::uint32_t>(journal.operations.size()));
+    for (const auto& operation : journal.operations) {
+        writer.PutU32(static_cast<std::uint32_t>(operation.kind));
+        writer.PutU32(static_cast<std::uint32_t>(operation.state));
+        if (!writer.PutString(operation.valueName)) return false;
+        writer.PutU8(operation.expectedKeyExists ? 1 : 0);
+        if (!writer.PutOptionalValue(operation.expectedCurrent)) return false;
+        writer.PutU8(operation.desiredKeyExists ? 1 : 0);
+        if (!writer.PutOptionalValue(operation.desiredValue)) return false;
+    }
+    if (!writer.PutString(journal.lastError) ||
+        writer.Bytes().size() > kMaxJournalSize) {
+        return false;
+    }
+    *payload = writer.TakeBytes();
+    return true;
+}
+
+bool DeserializePayload(const std::uint8_t* data, std::size_t size,
+    ApoInstallJournal* journal) {
+    if (journal == nullptr) return false;
+    ByteReader reader(data, size);
+    ApoInstallJournal decoded;
+    std::uint32_t phase = 0;
+    std::uint32_t operationCount = 0;
+    if (!reader.GetU32(&decoded.schemaVersion) ||
+        !reader.GetU64(&decoded.revision) ||
+        !reader.GetString(&decoded.transactionId) ||
+        !reader.GetString(&decoded.relatedTransactionId) ||
+        !reader.GetU32(&phase) ||
+        !reader.GetString(&decoded.endpointId) ||
+        !reader.GetString(&decoded.endpointGuid) ||
+        !reader.GetString(&decoded.endpointInstanceId) ||
+        !reader.GetString(&decoded.parentInstanceId) ||
+        !reader.GetU32(&decoded.osBuild) ||
+        !reader.GetString(&decoded.componentInstanceId) ||
+        !reader.GetString(&decoded.componentHardwareId) ||
+        !reader.GetString(&decoded.publishedInfPath) ||
+        !reader.GetString(&decoded.driverVersion) ||
+        !reader.GetString(&decoded.packageInfName) ||
+        !reader.GetString(&decoded.packageSha256) ||
+        !reader.GetString(&decoded.catalogSha256) ||
+        !reader.GetSnapshot(&decoded.originalFx) ||
+        !reader.GetU32(&operationCount) || operationCount > kMaxOperations) {
+        return false;
+    }
+    decoded.phase = static_cast<ApoInstallJournalPhase>(phase);
+    decoded.operations.reserve(operationCount);
+    for (std::uint32_t index = 0; index < operationCount; ++index) {
+        ApoInstallJournalOperation operation;
+        std::uint32_t kind = 0;
+        std::uint32_t state = 0;
+        std::uint8_t expectedKeyExists = 0;
+        std::uint8_t desiredKeyExists = 0;
+        if (!reader.GetU32(&kind) || !reader.GetU32(&state) ||
+            !reader.GetString(&operation.valueName) ||
+            !reader.GetU8(&expectedKeyExists) || expectedKeyExists > 1 ||
+            !reader.GetOptionalValue(&operation.expectedCurrent) ||
+            !reader.GetU8(&desiredKeyExists) || desiredKeyExists > 1 ||
+            !reader.GetOptionalValue(&operation.desiredValue)) {
+            return false;
+        }
+        operation.kind = static_cast<ApoInstallJournalOperationKind>(kind);
+        operation.state = static_cast<ApoInstallJournalOperationState>(state);
+        operation.expectedKeyExists = expectedKeyExists != 0;
+        operation.desiredKeyExists = desiredKeyExists != 0;
+        decoded.operations.push_back(std::move(operation));
+    }
+    if (!reader.GetString(&decoded.lastError) || !reader.AtEnd()) return false;
+    *journal = std::move(decoded);
+    return true;
+}
+
+bool IsOptionalValueEqual(const ApoEndpointFxSnapshot& snapshot,
+    std::wstring_view name, const std::optional<ApoFxRegistryValue>& expected) {
+    return SameFxValue(FindOptionalValue(snapshot, name), expected);
+}
+
+bool MatchesExpected(const ApoInstallJournalOperation& operation,
+    const ApoEndpointFxSnapshot& current) {
+    if (current.keyExists != operation.expectedKeyExists) return false;
+    switch (operation.kind) {
+    case ApoInstallJournalOperationKind::EnsureFxPropertiesKey:
+        return !current.keyExists && current.values.empty();
+    case ApoInstallJournalOperationKind::SetFxValue:
+    case ApoInstallJournalOperationKind::DeleteFxValue:
+        return current.keyExists && IsOptionalValueEqual(current,
+            operation.valueName, operation.expectedCurrent);
+    case ApoInstallJournalOperationKind::RemoveFxPropertiesKeyIfEmpty:
+        return current.keyExists && current.values.empty();
+    }
+    return false;
+}
+
+bool MatchesDesired(const ApoInstallJournalOperation& operation,
+    const ApoEndpointFxSnapshot& current) {
+    if (current.keyExists != operation.desiredKeyExists) return false;
+    switch (operation.kind) {
+    case ApoInstallJournalOperationKind::EnsureFxPropertiesKey:
+        return current.keyExists;
+    case ApoInstallJournalOperationKind::SetFxValue:
+        return current.keyExists && IsOptionalValueEqual(current,
+            operation.valueName, operation.desiredValue);
+    case ApoInstallJournalOperationKind::DeleteFxValue:
+        return current.keyExists && FindValue(current, operation.valueName) == nullptr;
+    case ApoInstallJournalOperationKind::RemoveFxPropertiesKeyIfEmpty:
+        return !current.keyExists && current.values.empty();
+    }
+    return false;
+}
+
+std::size_t FirstIncompleteOperation(const ApoInstallJournal& journal) {
+    const auto found = std::find_if(journal.operations.begin(), journal.operations.end(),
+        [](const ApoInstallJournalOperation& operation) {
+            return operation.state != ApoInstallJournalOperationState::Applied;
+        });
+    return static_cast<std::size_t>(found - journal.operations.begin());
+}
+
+bool IncrementRevision(ApoInstallJournal* journal, std::wstring* errorMessage) {
+    if (journal->revision == (std::numeric_limits<std::uint64_t>::max)()) {
+        SetError(errorMessage, L"事务日志版本号已耗尽");
+        return false;
+    }
+    ++journal->revision;
+    return true;
+}
+
+bool AdvanceOperation(ApoInstallJournal* journal, std::size_t operationIndex,
+    const ApoInstallJournalDeviceSnapshot& current, bool recovered,
+    std::wstring* errorMessage) {
+    if (journal == nullptr) {
+        SetError(errorMessage, L"事务日志为空");
+        return false;
+    }
+    if (!ValidateApoInstallJournal(*journal, errorMessage)) return false;
+    if (!MatchesDeviceIdentity(*journal, current)) {
+        SetError(errorMessage, L"完成操作时的端点快照无效或身份不匹配");
+        return false;
+    }
+    if (operationIndex >= journal->operations.size() ||
+        operationIndex != FirstIncompleteOperation(*journal)) {
+        SetError(errorMessage, L"只能按顺序推进下一条未完成操作");
+        return false;
+    }
+    auto updated = *journal;
+    auto& operation = updated.operations[operationIndex];
+    if (operation.state != ApoInstallJournalOperationState::IntentDurable ||
+        (updated.phase != ApoInstallJournalPhase::Applying &&
+            updated.phase != ApoInstallJournalPhase::Restoring)) {
+        SetError(errorMessage, recovered
+            ? L"只有已持久化意图的操作才能从重启状态标记完成"
+            : L"只有已持久化意图的操作才能标记完成");
+        return false;
+    }
+    if (!MatchesDesired(operation, current.endpointFx)) {
+        SetError(errorMessage, L"当前端点值尚未达到日志记录的目标状态");
+        return false;
+    }
+    operation.state = ApoInstallJournalOperationState::Applied;
+    if (!IncrementRevision(&updated, errorMessage)) return false;
+    if (FirstIncompleteOperation(updated) == updated.operations.size()) {
+        updated.phase = updated.phase == ApoInstallJournalPhase::Restoring
+            ? ApoInstallJournalPhase::Restored
+            : ApoInstallJournalPhase::AppliedPendingValidation;
+    }
+    if (!ValidateApoInstallJournal(updated, errorMessage)) return false;
+    *journal = std::move(updated);
+    return true;
+}
+
+std::wstring Win32ErrorText(DWORD error) {
+    return L"Win32 error " + std::to_wstring(error);
+}
+
+class ScopedHandle {
+public:
+    explicit ScopedHandle(HANDLE handle = INVALID_HANDLE_VALUE) : handle_(handle) {}
+    ~ScopedHandle() {
+        if (handle_ != INVALID_HANDLE_VALUE && handle_ != nullptr) CloseHandle(handle_);
+    }
+    ScopedHandle(const ScopedHandle&) = delete;
+    ScopedHandle& operator=(const ScopedHandle&) = delete;
+    HANDLE Get() const noexcept { return handle_; }
+    HANDLE Release() noexcept {
+        const HANDLE result = handle_;
+        handle_ = INVALID_HANDLE_VALUE;
+        return result;
+    }
+
+private:
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+};
+
+bool ReadExact(HANDLE file, std::uint8_t* data, std::size_t size) {
+    std::size_t offset = 0;
+    while (offset < size) {
+        const DWORD requested = static_cast<DWORD>((std::min)(
+            size - offset, static_cast<std::size_t>((std::numeric_limits<DWORD>::max)())));
+        DWORD read = 0;
+        if (!ReadFile(file, data + offset, requested, &read, nullptr) || read == 0) {
+            return false;
+        }
+        offset += read;
+    }
+    return true;
+}
+
+bool WriteExact(HANDLE file, const std::uint8_t* data, std::size_t size) {
+    std::size_t offset = 0;
+    while (offset < size) {
+        const DWORD requested = static_cast<DWORD>((std::min)(
+            size - offset, static_cast<std::size_t>((std::numeric_limits<DWORD>::max)())));
+        DWORD written = 0;
+        if (!WriteFile(file, data + offset, requested, &written, nullptr) || written == 0) {
+            return false;
+        }
+        offset += written;
+    }
+    return true;
+}
+
+}  // namespace
+
+bool ValidateApoInstallJournal(const ApoInstallJournal& journal,
+    std::wstring* errorMessage) {
+    const auto fail = [errorMessage](const wchar_t* message) {
+        SetError(errorMessage, message);
+        return false;
+    };
+    if (journal.schemaVersion != 1 || journal.revision == 0 ||
+        !ValidString(journal.transactionId, false) ||
+        !ValidString(journal.relatedTransactionId) ||
+        !ValidString(journal.endpointId, false) ||
+        !ValidString(journal.endpointGuid, false) ||
+        !ValidString(journal.endpointInstanceId, false) ||
+        !ValidString(journal.parentInstanceId, false) ||
+        !ValidString(journal.componentInstanceId) ||
+        !ValidString(journal.componentHardwareId) ||
+        !ValidString(journal.publishedInfPath) ||
+        !ValidString(journal.driverVersion) ||
+        !ValidString(journal.packageInfName) ||
+        !ValidString(journal.packageSha256) ||
+        !ValidString(journal.catalogSha256) ||
+        !ValidString(journal.lastError) ||
+        !IsSha256(journal.packageSha256) || !IsSha256(journal.catalogSha256) ||
+        !ValidSnapshot(journal.originalFx) || journal.osBuild < 19041 ||
+        journal.operations.size() > kMaxOperations) {
+        return fail(L"事务日志身份、版本、摘要或快照字段无效");
+    }
+    if (!SameName(journal.endpointId, journal.originalFx.endpointId) ||
+        !SameName(journal.endpointGuid, journal.originalFx.endpointGuid)) {
+        return fail(L"原始 FxProperties 快照与事务端点身份不一致");
+    }
+
+    bool keyExists = journal.originalFx.keyExists;
+    std::vector<ApoFxRegistryValue> simulatedValues = journal.originalFx.values;
+    std::size_t intentCount = 0;
+    bool sawUnapplied = false;
+    bool sawConflict = false;
+    for (std::size_t index = 0; index < journal.operations.size(); ++index) {
+        const auto& operation = journal.operations[index];
+        if (operation.expectedKeyExists != keyExists) {
+            return fail(L"操作序列中的 FxProperties 键状态不连续");
+        }
+        if (operation.state == ApoInstallJournalOperationState::IntentDurable) {
+            ++intentCount;
+        }
+        if (operation.state != ApoInstallJournalOperationState::Applied) {
+            sawUnapplied = true;
+        } else if (sawUnapplied) {
+            return fail(L"事务日志包含越过未完成步骤的已完成操作");
+        }
+        if (operation.state == ApoInstallJournalOperationState::Conflict) {
+            sawConflict = true;
+        } else if (sawConflict && operation.state != ApoInstallJournalOperationState::Planned) {
+            return fail(L"冲突步骤之后存在非待执行操作");
+        }
+
+        switch (operation.kind) {
+        case ApoInstallJournalOperationKind::EnsureFxPropertiesKey:
+            if (operation.expectedKeyExists || operation.desiredKeyExists != true ||
+                !operation.valueName.empty() || operation.expectedCurrent.has_value() ||
+                operation.desiredValue.has_value() || keyExists ||
+                !simulatedValues.empty()) {
+                return fail(L"创建 FxProperties 键的操作字段无效");
+            }
+            keyExists = true;
+            break;
+        case ApoInstallJournalOperationKind::SetFxValue: {
+            if (!keyExists || !operation.desiredKeyExists ||
+                !ValidString(operation.valueName, false) ||
+                !operation.desiredValue.has_value() ||
+                !ValidValue(*operation.desiredValue) ||
+                (operation.expectedCurrent.has_value() &&
+                    !ValidValue(*operation.expectedCurrent)) ||
+                !SameName(operation.desiredValue->name, operation.valueName) ||
+                (operation.expectedCurrent.has_value() &&
+                    !SameName(operation.expectedCurrent->name, operation.valueName)) ||
+                SameFxValue(operation.expectedCurrent, operation.desiredValue)) {
+                return fail(L"设置 FxProperties 值的操作字段无效");
+            }
+            const auto current = std::find_if(simulatedValues.begin(), simulatedValues.end(),
+                [&operation](const ApoFxRegistryValue& value) {
+                    return SameName(value.name, operation.valueName);
+                });
+            std::optional<ApoFxRegistryValue> currentValue;
+            if (current != simulatedValues.end()) currentValue = *current;
+            if (!SameFxValue(currentValue, operation.expectedCurrent)) {
+                return fail(L"设置 FxProperties 值的前置值与原始快照不一致");
+            }
+            if (current == simulatedValues.end()) {
+                simulatedValues.push_back(*operation.desiredValue);
+            } else {
+                *current = *operation.desiredValue;
+            }
+            break;
+        }
+        case ApoInstallJournalOperationKind::DeleteFxValue: {
+            if (!keyExists || !operation.desiredKeyExists ||
+                !ValidString(operation.valueName, false) ||
+                !operation.expectedCurrent.has_value() ||
+                !ValidValue(*operation.expectedCurrent) ||
+                !SameName(operation.expectedCurrent->name, operation.valueName) ||
+                operation.desiredValue.has_value()) {
+                return fail(L"删除 FxProperties 值的操作字段无效");
+            }
+            const auto current = std::find_if(simulatedValues.begin(), simulatedValues.end(),
+                [&operation](const ApoFxRegistryValue& value) {
+                    return SameName(value.name, operation.valueName);
+                });
+            if (current == simulatedValues.end() ||
+                !SameFxValue(std::optional<ApoFxRegistryValue>(*current),
+                    operation.expectedCurrent)) {
+                return fail(L"删除 FxProperties 值的前置值与原始快照不一致");
+            }
+            simulatedValues.erase(current);
+            break;
+        }
+        case ApoInstallJournalOperationKind::RemoveFxPropertiesKeyIfEmpty:
+            if (!keyExists || operation.desiredKeyExists ||
+                !operation.valueName.empty() || operation.expectedCurrent.has_value() ||
+                operation.desiredValue.has_value() || !simulatedValues.empty() ||
+                index + 1 != journal.operations.size()) {
+                return fail(L"删除空 FxProperties 键的操作字段或位置无效");
+            }
+            keyExists = false;
+            break;
+        default:
+            return fail(L"事务日志包含未知的操作类型");
+        }
+        if (operation.state > ApoInstallJournalOperationState::Conflict) {
+            return fail(L"事务日志包含未知的操作状态");
+        }
+    }
+    if (intentCount > 1) return fail(L"事务日志同时包含多个未决写入意图");
+    if (journal.phase > ApoInstallJournalPhase::Conflict) {
+        return fail(L"事务日志包含未知阶段");
+    }
+    const bool allApplied = FirstIncompleteOperation(journal) == journal.operations.size();
+    const bool allPlanned = std::all_of(journal.operations.begin(), journal.operations.end(),
+        [](const ApoInstallJournalOperation& operation) {
+            return operation.state == ApoInstallJournalOperationState::Planned;
+        });
+    if ((journal.phase == ApoInstallJournalPhase::Prepared && !allPlanned) ||
+        (journal.phase == ApoInstallJournalPhase::RestorePending &&
+            (!allPlanned || journal.relatedTransactionId.empty())) ||
+        ((journal.phase == ApoInstallJournalPhase::Restoring ||
+            journal.phase == ApoInstallJournalPhase::Restored) &&
+            journal.relatedTransactionId.empty()) ||
+        (journal.phase == ApoInstallJournalPhase::AppliedPendingValidation && !allApplied) ||
+        (journal.phase == ApoInstallJournalPhase::Restored && !allApplied) ||
+        (journal.phase == ApoInstallJournalPhase::Conflict && journal.lastError.empty())) {
+        return fail(L"事务日志阶段与逐步执行状态不一致");
+    }
+    if (sawConflict && journal.phase != ApoInstallJournalPhase::Conflict) {
+        return fail(L"包含冲突操作的日志必须处于 Conflict 阶段");
+    }
+    return true;
+}
+
+ApoInstallJournalRecoveryPlan PlanApoInstallJournalRecovery(
+    const ApoInstallJournal& journal, std::size_t operationIndex,
+    const ApoInstallJournalDeviceSnapshot& current) {
+    ApoInstallJournalRecoveryPlan plan;
+    if (!ValidateApoInstallJournal(journal, &plan.reason)) {
+        plan.action = ApoInstallJournalRecoveryAction::InvalidJournal;
+        return plan;
+    }
+    if (!ValidSnapshot(current.endpointFx) ||
+        !ValidString(current.endpointInstanceId, false) ||
+        !ValidString(current.parentInstanceId, false) ||
+        !ValidString(current.componentInstanceId) ||
+        !ValidString(current.componentHardwareId) ||
+        !ValidString(current.publishedInfPath) ||
+        !ValidString(current.driverVersion) || current.osBuild < 19041) {
+        plan.action = ApoInstallJournalRecoveryAction::InvalidSnapshot;
+        plan.reason = L"当前设备身份或端点快照无效";
+        return plan;
+    }
+    if (!MatchesDeviceIdentity(journal, current)) {
+        plan.action = ApoInstallJournalRecoveryAction::EndpointMismatch;
+        plan.reason = L"端点、PnP 父链、组件实例或系统版本与持久事务记录不一致";
+        return plan;
+    }
+    if (journal.phase == ApoInstallJournalPhase::Conflict) {
+        plan.action = ApoInstallJournalRecoveryAction::Conflict;
+        plan.reason = L"该事务已标记为冲突，禁止自动续作";
+        return plan;
+    }
+    if (operationIndex >= journal.operations.size()) {
+        plan.action = ApoInstallJournalRecoveryAction::OutOfOrder;
+        plan.reason = L"事务操作索引超出记录范围";
+        return plan;
+    }
+    const std::size_t next = FirstIncompleteOperation(journal);
+    if (operationIndex < next) {
+        plan.action = ApoInstallJournalRecoveryAction::AlreadyApplied;
+        plan.reason = L"此前步骤已在日志中确认完成";
+        return plan;
+    }
+    if (operationIndex != next) {
+        plan.action = ApoInstallJournalRecoveryAction::OutOfOrder;
+        plan.reason = L"必须先处理前面的未完成操作";
+        return plan;
+    }
+
+    const auto& operation = journal.operations[operationIndex];
+    if (operation.state == ApoInstallJournalOperationState::Conflict) {
+        plan.action = ApoInstallJournalRecoveryAction::Conflict;
+        plan.reason = L"该事务操作已被标记为冲突，需要人工核对";
+        return plan;
+    }
+    const bool matchesExpected = MatchesExpected(operation, current.endpointFx);
+    const bool matchesDesired = MatchesDesired(operation, current.endpointFx);
+    if (operation.state == ApoInstallJournalOperationState::Planned && matchesExpected) {
+        plan.action = ApoInstallJournalRecoveryAction::Execute;
+        plan.reason = L"当前值仍匹配操作前状态；执行前必须先持久化写入意图";
+    } else if (operation.state == ApoInstallJournalOperationState::IntentDurable &&
+        matchesDesired) {
+        plan.action = ApoInstallJournalRecoveryAction::RecordAppliedAfterCrash;
+        plan.reason = L"当前值匹配持久化意图的目标状态，可记录完成而无需重写";
+    } else if (operation.state == ApoInstallJournalOperationState::IntentDurable &&
+        matchesExpected) {
+        plan.action = ApoInstallJournalRecoveryAction::RetryAfterCrash;
+        plan.reason = L"当前值仍匹配操作前状态，可在重新确认预检后重试";
+    } else if (operation.state == ApoInstallJournalOperationState::Applied && matchesDesired) {
+        plan.action = ApoInstallJournalRecoveryAction::AlreadyApplied;
+        plan.reason = L"当前值匹配已完成操作的目标状态";
+    } else {
+        plan.action = ApoInstallJournalRecoveryAction::Conflict;
+        plan.reason = L"当前值与操作前状态和目标状态均不匹配，禁止自动覆盖";
+    }
+    return plan;
+}
+
+bool BuildApoInstallRestoreJournal(const ApoInstallJournal& installation,
+    const ApoInstallJournalDeviceSnapshot& current, std::wstring restoreTransactionId,
+    ApoInstallJournal* restoreJournal, std::wstring* errorMessage) {
+    if (errorMessage != nullptr) errorMessage->clear();
+    if (restoreJournal == nullptr || !ValidString(restoreTransactionId, false) ||
+        restoreTransactionId == installation.transactionId ||
+        !ValidateApoInstallJournal(installation, errorMessage) ||
+        !ValidSnapshot(current.endpointFx)) {
+        if (errorMessage != nullptr && errorMessage->empty()) {
+            *errorMessage = L"恢复事务参数或当前端点快照无效";
+        }
+        return false;
+    }
+    if (installation.phase != ApoInstallJournalPhase::AppliedPendingValidation ||
+        !MatchesDeviceIdentity(installation, current)) {
+        SetError(errorMessage, L"只有端点身份匹配且已完成写入的安装事务才能生成恢复计划");
+        return false;
+    }
+
+    ApoEndpointFxSnapshot installed = installation.originalFx;
+    for (const auto& operation : installation.operations) {
+        switch (operation.kind) {
+        case ApoInstallJournalOperationKind::EnsureFxPropertiesKey:
+            installed.keyExists = true;
+            break;
+        case ApoInstallJournalOperationKind::SetFxValue: {
+            const auto found = std::find_if(installed.values.begin(), installed.values.end(),
+                [&operation](const ApoFxRegistryValue& value) {
+                    return SameName(value.name, operation.valueName);
+                });
+            if (found == installed.values.end()) {
+                installed.values.push_back(*operation.desiredValue);
+            } else {
+                *found = *operation.desiredValue;
+            }
+            break;
+        }
+        case ApoInstallJournalOperationKind::DeleteFxValue: {
+            const auto found = std::find_if(installed.values.begin(), installed.values.end(),
+                [&operation](const ApoFxRegistryValue& value) {
+                    return SameName(value.name, operation.valueName);
+                });
+            if (found != installed.values.end()) installed.values.erase(found);
+            break;
+        }
+        case ApoInstallJournalOperationKind::RemoveFxPropertiesKeyIfEmpty:
+            if (!installed.values.empty()) {
+                SetError(errorMessage, L"安装日志中的空键删除操作无法按记录重放");
+                return false;
+            }
+            installed.keyExists = false;
+            break;
+        }
+    }
+
+    const auto restorePlan = PlanApoEndpointFxRestore(
+        installation.originalFx, installed, current.endpointFx);
+    if (restorePlan.status != ApoEndpointFxRestorePlanStatus::Ready &&
+        restorePlan.status != ApoEndpointFxRestorePlanStatus::NoChanges) {
+        SetError(errorMessage, restorePlan.reason);
+        return false;
+    }
+
+    ApoInstallJournal restore;
+    restore.transactionId = std::move(restoreTransactionId);
+    restore.relatedTransactionId = installation.transactionId;
+    restore.phase = restorePlan.status == ApoEndpointFxRestorePlanStatus::NoChanges
+        ? ApoInstallJournalPhase::Restored
+        : ApoInstallJournalPhase::RestorePending;
+    restore.endpointId = installation.endpointId;
+    restore.endpointGuid = installation.endpointGuid;
+    restore.endpointInstanceId = installation.endpointInstanceId;
+    restore.parentInstanceId = installation.parentInstanceId;
+    restore.osBuild = installation.osBuild;
+    restore.componentInstanceId = installation.componentInstanceId;
+    restore.componentHardwareId = installation.componentHardwareId;
+    restore.publishedInfPath = installation.publishedInfPath;
+    restore.driverVersion = installation.driverVersion;
+    restore.packageInfName = installation.packageInfName;
+    restore.packageSha256 = installation.packageSha256;
+    restore.catalogSha256 = installation.catalogSha256;
+    restore.originalFx = current.endpointFx;
+
+    for (const auto& valueRestore : restorePlan.values) {
+        ApoInstallJournalOperation operation;
+        operation.valueName = valueRestore.name;
+        operation.expectedKeyExists = true;
+        operation.expectedCurrent = valueRestore.expectedCurrent;
+        operation.desiredKeyExists = true;
+        if (valueRestore.restoreTo.has_value()) {
+            operation.kind = ApoInstallJournalOperationKind::SetFxValue;
+            operation.desiredValue = valueRestore.restoreTo;
+        } else {
+            operation.kind = ApoInstallJournalOperationKind::DeleteFxValue;
+        }
+        restore.operations.push_back(std::move(operation));
+    }
+
+    if (restorePlan.removeKeyIfEmpty) {
+        auto finalValues = current.endpointFx.values;
+        for (const auto& valueRestore : restorePlan.values) {
+            const auto found = std::find_if(finalValues.begin(), finalValues.end(),
+                [&valueRestore](const ApoFxRegistryValue& value) {
+                    return SameName(value.name, valueRestore.name);
+                });
+            if (valueRestore.restoreTo.has_value()) {
+                if (found == finalValues.end()) {
+                    finalValues.push_back(*valueRestore.restoreTo);
+                } else {
+                    *found = *valueRestore.restoreTo;
+                }
+            } else if (found != finalValues.end()) {
+                finalValues.erase(found);
+            }
+        }
+        if (finalValues.empty()) {
+            ApoInstallJournalOperation operation;
+            operation.kind = ApoInstallJournalOperationKind::RemoveFxPropertiesKeyIfEmpty;
+            operation.expectedKeyExists = true;
+            operation.desiredKeyExists = false;
+            restore.operations.push_back(std::move(operation));
+        }
+    }
+    if (!ValidateApoInstallJournal(restore, errorMessage)) return false;
+    *restoreJournal = std::move(restore);
+    return true;
+}
+
+bool BeginApoInstallJournalOperation(ApoInstallJournal* journal,
+    std::size_t operationIndex, const ApoInstallJournalDeviceSnapshot& current,
+    std::wstring* errorMessage) {
+    if (journal == nullptr) {
+        SetError(errorMessage, L"事务日志为空");
+        return false;
+    }
+    if (!ValidateApoInstallJournal(*journal, errorMessage)) return false;
+    const auto recoveryPlan = PlanApoInstallJournalRecovery(
+        *journal, operationIndex, current);
+    if (recoveryPlan.action != ApoInstallJournalRecoveryAction::Execute) {
+        SetError(errorMessage, recoveryPlan.reason);
+        return false;
+    }
+    if (journal->phase == ApoInstallJournalPhase::Prepared &&
+        (journal->packageInfName.empty() || journal->packageSha256.empty() ||
+            journal->catalogSha256.empty())) {
+        SetError(errorMessage, L"首次系统写入前必须记录 INF 与目录文件的 SHA-256");
+        return false;
+    }
+    if (operationIndex >= journal->operations.size() ||
+        operationIndex != FirstIncompleteOperation(*journal) ||
+        journal->operations[operationIndex].state != ApoInstallJournalOperationState::Planned) {
+        SetError(errorMessage, L"只能为下一条待执行操作创建写入意图");
+        return false;
+    }
+    auto updated = *journal;
+    if (updated.phase == ApoInstallJournalPhase::Prepared) {
+        updated.phase = ApoInstallJournalPhase::Applying;
+    } else if (updated.phase == ApoInstallJournalPhase::RestorePending) {
+        updated.phase = ApoInstallJournalPhase::Restoring;
+    }
+    if (updated.phase != ApoInstallJournalPhase::Applying &&
+        updated.phase != ApoInstallJournalPhase::Restoring) {
+        SetError(errorMessage, L"当前事务阶段不允许启动写入");
+        return false;
+    }
+    updated.operations[operationIndex].state =
+        ApoInstallJournalOperationState::IntentDurable;
+    if (!IncrementRevision(&updated, errorMessage) ||
+        !ValidateApoInstallJournal(updated, errorMessage)) {
+        return false;
+    }
+    *journal = std::move(updated);
+    return true;
+}
+
+bool CompleteApoInstallJournalOperation(ApoInstallJournal* journal,
+    std::size_t operationIndex, const ApoInstallJournalDeviceSnapshot& current,
+    std::wstring* errorMessage) {
+    return AdvanceOperation(journal, operationIndex, current, false, errorMessage);
+}
+
+bool RecordApoInstallJournalOperationRecovered(ApoInstallJournal* journal,
+    std::size_t operationIndex, const ApoInstallJournalDeviceSnapshot& current,
+    std::wstring* errorMessage) {
+    return AdvanceOperation(journal, operationIndex, current, true, errorMessage);
+}
+
+bool MarkApoInstallJournalConflict(ApoInstallJournal* journal,
+    std::optional<std::size_t> operationIndex, std::wstring reason,
+    std::wstring* errorMessage) {
+    if (journal == nullptr) {
+        SetError(errorMessage, L"事务日志为空");
+        return false;
+    }
+    if (!ValidateApoInstallJournal(*journal, errorMessage) ||
+        !ValidString(reason, false)) {
+        if (!ValidString(reason, false)) SetError(errorMessage, L"冲突原因不能为空或过长");
+        return false;
+    }
+    if (journal->phase == ApoInstallJournalPhase::Conflict) {
+        SetError(errorMessage, L"事务已经处于 Conflict 阶段");
+        return false;
+    }
+    if (operationIndex.has_value() &&
+        (*operationIndex >= journal->operations.size() ||
+            *operationIndex != FirstIncompleteOperation(*journal) ||
+            journal->operations[*operationIndex].state ==
+                ApoInstallJournalOperationState::Applied)) {
+        SetError(errorMessage, L"冲突索引必须指向第一条未完成操作");
+        return false;
+    }
+    auto updated = *journal;
+    if (operationIndex.has_value()) {
+        updated.operations[*operationIndex].state =
+            ApoInstallJournalOperationState::Conflict;
+    }
+    updated.phase = ApoInstallJournalPhase::Conflict;
+    updated.lastError = std::move(reason);
+    if (!IncrementRevision(&updated, errorMessage) ||
+        !ValidateApoInstallJournal(updated, errorMessage)) {
+        return false;
+    }
+    *journal = std::move(updated);
+    return true;
+}
+
+bool SaveApoInstallJournal(const std::wstring& path,
+    const ApoInstallJournal& journal, std::wstring* errorMessage) {
+    if (errorMessage != nullptr) errorMessage->clear();
+    if (!ValidString(path, false) || !ValidateApoInstallJournal(journal, errorMessage)) {
+        if (!ValidString(path, false)) SetError(errorMessage, L"事务日志路径无效");
+        return false;
+    }
+    const std::wstring lockPath = path + L".lock";
+    if (!ValidString(lockPath, false)) {
+        SetError(errorMessage, L"事务日志锁文件路径过长");
+        return false;
+    }
+    ScopedHandle lock(CreateFileW(lockPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+        0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (lock.Get() == INVALID_HANDLE_VALUE) {
+        SetError(errorMessage, L"无法独占事务日志锁: " +
+            Win32ErrorText(GetLastError()));
+        return false;
+    }
+
+    const DWORD destinationAttributes = GetFileAttributesW(path.c_str());
+    if (destinationAttributes != INVALID_FILE_ATTRIBUTES) {
+        if ((destinationAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            SetError(errorMessage, L"事务日志路径指向目录");
+            return false;
+        }
+        ApoInstallJournal previous;
+        std::wstring loadError;
+        if (!LoadApoInstallJournal(path, &previous, &loadError)) {
+            SetError(errorMessage, L"现有事务日志无法解析，拒绝覆盖: " + loadError);
+            return false;
+        }
+        if (previous.transactionId != journal.transactionId ||
+            journal.revision <= previous.revision) {
+            SetError(errorMessage, L"事务标识不匹配或日志版本未递增，拒绝覆盖");
+            return false;
+        }
+    } else {
+        const DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+            SetError(errorMessage, L"无法检查现有事务日志: " + Win32ErrorText(error));
+            return false;
+        }
+    }
+
+    std::vector<std::uint8_t> payload;
+    if (!SerializePayload(journal, &payload) || payload.size() > kMaxJournalSize ||
+        payload.size() > (std::numeric_limits<std::uint32_t>::max)()) {
+        SetError(errorMessage, L"事务日志内容超出格式限制");
+        return false;
+    }
+    ByteWriter fileWriter;
+    for (const auto byte : kFileMagic) fileWriter.PutU8(byte);
+    fileWriter.PutU32(kFileVersion);
+    fileWriter.PutU32(static_cast<std::uint32_t>(payload.size()));
+    fileWriter.PutU32(Crc32(payload.data(), payload.size()));
+    for (const auto byte : payload) fileWriter.PutU8(byte);
+    auto fileBytes = fileWriter.TakeBytes();
+
+    std::wstring temporaryPath;
+    HANDLE temporaryHandle = INVALID_HANDLE_VALUE;
+    DWORD createError = ERROR_SUCCESS;
+    for (unsigned int attempt = 0; attempt < 16; ++attempt) {
+        temporaryPath = path + L".tmp." + std::to_wstring(journal.revision) + L"." +
+            std::to_wstring(GetCurrentProcessId()) + L"." +
+            std::to_wstring(GetTickCount64()) + L"." + std::to_wstring(attempt);
+        if (!ValidString(temporaryPath, false)) {
+            SetError(errorMessage, L"事务日志临时文件路径过长");
+            return false;
+        }
+        temporaryHandle = CreateFileW(temporaryPath.c_str(), GENERIC_WRITE, 0,
+            nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH,
+            nullptr);
+        if (temporaryHandle != INVALID_HANDLE_VALUE) break;
+        createError = GetLastError();
+        if (createError != ERROR_FILE_EXISTS && createError != ERROR_ALREADY_EXISTS) {
+            break;
+        }
+    }
+    if (temporaryHandle == INVALID_HANDLE_VALUE) {
+        SetError(errorMessage, L"无法创建事务日志临时文件: " +
+            Win32ErrorText(createError));
+        return false;
+    }
+    ScopedHandle file(temporaryHandle);
+    if (!WriteExact(file.Get(), fileBytes.data(), fileBytes.size()) ||
+        !FlushFileBuffers(file.Get())) {
+        const DWORD error = GetLastError();
+        SetError(errorMessage, L"事务日志写入或刷新失败: " + Win32ErrorText(error));
+        return false;
+    }
+    const HANDLE rawFile = file.Release();
+    if (!CloseHandle(rawFile)) {
+        SetError(errorMessage, L"关闭事务日志临时文件失败: " +
+            Win32ErrorText(GetLastError()));
+        return false;
+    }
+    if (!MoveFileExW(temporaryPath.c_str(), path.c_str(),
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        SetError(errorMessage, L"原子替换事务日志失败: " +
+            Win32ErrorText(GetLastError()));
+        return false;
+    }
+    return true;
+}
+
+bool LoadApoInstallJournal(const std::wstring& path,
+    ApoInstallJournal* journal, std::wstring* errorMessage) {
+    if (errorMessage != nullptr) errorMessage->clear();
+    if (journal == nullptr) {
+        SetError(errorMessage, L"事务日志输出为空");
+        return false;
+    }
+    if (!ValidString(path, false)) {
+        SetError(errorMessage, L"事务日志路径无效");
+        return false;
+    }
+    ScopedHandle file(CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+        nullptr));
+    if (file.Get() == INVALID_HANDLE_VALUE) {
+        SetError(errorMessage, L"无法打开事务日志: " + Win32ErrorText(GetLastError()));
+        return false;
+    }
+    LARGE_INTEGER fileSize{};
+    if (!GetFileSizeEx(file.Get(), &fileSize) || fileSize.QuadPart <
+        static_cast<LONGLONG>(kFileHeaderSize) ||
+        fileSize.QuadPart > static_cast<LONGLONG>(kFileHeaderSize + kMaxJournalSize)) {
+        SetError(errorMessage, L"事务日志文件长度无效或超出上限");
+        return false;
+    }
+    std::vector<std::uint8_t> fileBytes(static_cast<std::size_t>(fileSize.QuadPart));
+    if (!ReadExact(file.Get(), fileBytes.data(), fileBytes.size())) {
+        SetError(errorMessage, L"读取事务日志失败: " + Win32ErrorText(GetLastError()));
+        return false;
+    }
+    if (!std::equal(kFileMagic.begin(), kFileMagic.end(), fileBytes.begin())) {
+        SetError(errorMessage, L"事务日志文件标识无效");
+        return false;
+    }
+    ByteReader header(fileBytes.data() + kFileMagic.size(),
+        fileBytes.size() - kFileMagic.size());
+    std::uint32_t version = 0;
+    std::uint32_t payloadSize = 0;
+    std::uint32_t expectedCrc = 0;
+    if (!header.GetU32(&version) || !header.GetU32(&payloadSize) ||
+        !header.GetU32(&expectedCrc) || version != kFileVersion ||
+        payloadSize != header.remaining()) {
+        SetError(errorMessage, L"事务日志版本或长度字段无效");
+        return false;
+    }
+    const std::size_t payloadOffset = kFileHeaderSize;
+    const auto* payload = fileBytes.data() + payloadOffset;
+    if (Crc32(payload, payloadSize) != expectedCrc) {
+        SetError(errorMessage, L"事务日志校验和不匹配");
+        return false;
+    }
+    ApoInstallJournal decoded;
+    if (!DeserializePayload(payload, payloadSize, &decoded) ||
+        !ValidateApoInstallJournal(decoded, errorMessage)) {
+        if (errorMessage != nullptr && errorMessage->empty()) {
+            *errorMessage = L"事务日志字段编码无效";
+        }
+        return false;
+    }
+    *journal = std::move(decoded);
+    return true;
+}
+
+}  // namespace meeting_audio
