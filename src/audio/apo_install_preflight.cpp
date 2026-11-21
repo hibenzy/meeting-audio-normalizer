@@ -10,6 +10,7 @@
 #include <format>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace meeting_audio {
@@ -175,6 +176,53 @@ bool ParseMultiStringValue(const ApoFxRegistryValue& value,
 bool SameRegistryName(std::wstring_view left, std::wstring_view right) {
     return CompareStringOrdinal(left.data(), static_cast<int>(left.size()),
         right.data(), static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
+}
+
+const ApoFxRegistryValue* FindFxValue(
+    const ApoEndpointFxSnapshot& snapshot, std::wstring_view name) {
+    const auto found = std::find_if(snapshot.values.begin(), snapshot.values.end(),
+        [name](const ApoFxRegistryValue& value) {
+            return SameRegistryName(value.name, name);
+        });
+    return found == snapshot.values.end() ? nullptr : &*found;
+}
+
+bool HasUniqueFxValueNames(const ApoEndpointFxSnapshot& snapshot) {
+    for (std::size_t left = 0; left < snapshot.values.size(); ++left) {
+        if (snapshot.values[left].name.empty()) return false;
+        for (std::size_t right = left + 1; right < snapshot.values.size(); ++right) {
+            if (SameRegistryName(snapshot.values[left].name,
+                    snapshot.values[right].name)) {
+                return false;
+            }
+        }
+    }
+    return snapshot.keyExists || snapshot.values.empty();
+}
+
+bool SameFxValue(const ApoFxRegistryValue* left,
+    const ApoFxRegistryValue* right) {
+    if (left == nullptr || right == nullptr) return left == right;
+    return SameRegistryName(left->name, right->name) && left->type == right->type &&
+        left->data == right->data;
+}
+
+void AddFxValueNames(const ApoEndpointFxSnapshot& snapshot,
+    std::vector<std::wstring>* names) {
+    for (const auto& value : snapshot.values) {
+        if (std::none_of(names->begin(), names->end(), [&value](const std::wstring& name) {
+                return SameRegistryName(name, value.name);
+            })) {
+            names->push_back(value.name);
+        }
+    }
+}
+
+bool HasValidEndpointIdentity(const ApoEndpointFxSnapshot& snapshot) {
+    if (snapshot.endpointId.empty() || snapshot.endpointGuid.empty()) return false;
+    std::wstring parsedGuid;
+    return ParseEndpointGuid(snapshot.endpointId, &parsedGuid) &&
+        SameRegistryName(parsedGuid, snapshot.endpointGuid);
 }
 
 bool IsRelevantValueName(std::wstring_view name) {
@@ -461,6 +509,85 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
     result.status = ApoInstallPreflightStatus::ReadyForPackage;
     result.reason = L"No existing playback APO reference was found; package and device-family checks are still required.";
     return result;
+}
+
+ApoEndpointFxRestorePlan PlanApoEndpointFxRestore(
+    const ApoEndpointFxSnapshot& original,
+    const ApoEndpointFxSnapshot& installed,
+    const ApoEndpointFxSnapshot& current) {
+    ApoEndpointFxRestorePlan plan;
+    const ApoEndpointFxSnapshot* snapshots[] = {&original, &installed, &current};
+    for (const auto* snapshot : snapshots) {
+        if (!HasValidEndpointIdentity(*snapshot) ||
+            !HasUniqueFxValueNames(*snapshot)) {
+            plan.reason = L"An endpoint snapshot has invalid identity, key state, or duplicate value names.";
+            return plan;
+        }
+    }
+    if (!SameRegistryName(original.endpointId, installed.endpointId) ||
+        !SameRegistryName(original.endpointId, current.endpointId) ||
+        !SameRegistryName(original.endpointGuid, installed.endpointGuid) ||
+        !SameRegistryName(original.endpointGuid, current.endpointGuid)) {
+        plan.status = ApoEndpointFxRestorePlanStatus::EndpointMismatch;
+        plan.reason = L"The snapshots do not identify the same playback endpoint.";
+        return plan;
+    }
+
+    plan.endpointId = current.endpointId;
+    plan.endpointGuid = current.endpointGuid;
+    plan.expectedKeyExists = current.keyExists;
+    plan.restoreKeyExists = original.keyExists;
+    if (original.keyExists == installed.keyExists &&
+        current.keyExists != installed.keyExists) {
+        plan.status = ApoEndpointFxRestorePlanStatus::Conflict;
+        plan.reason = L"The FxProperties key existence changed outside the recorded transaction.";
+        return plan;
+    }
+
+    std::vector<std::wstring> valueNames;
+    valueNames.reserve(original.values.size() + installed.values.size() +
+        current.values.size());
+    AddFxValueNames(original, &valueNames);
+    AddFxValueNames(installed, &valueNames);
+    AddFxValueNames(current, &valueNames);
+
+    for (const auto& name : valueNames) {
+        const auto* originalValue = FindFxValue(original, name);
+        const auto* installedValue = FindFxValue(installed, name);
+        const auto* currentValue = FindFxValue(current, name);
+        if (SameFxValue(originalValue, installedValue) ||
+            SameFxValue(currentValue, originalValue)) {
+            continue;
+        }
+        if (!SameFxValue(currentValue, installedValue)) {
+            plan.conflictingValues.push_back(name);
+            continue;
+        }
+        ApoEndpointFxValueRestore restore;
+        restore.name = name;
+        if (currentValue != nullptr) restore.expectedCurrent = *currentValue;
+        if (originalValue != nullptr) restore.restoreTo = *originalValue;
+        plan.values.push_back(std::move(restore));
+    }
+
+    if (!plan.conflictingValues.empty()) {
+        plan.status = ApoEndpointFxRestorePlanStatus::Conflict;
+        plan.reason = L"A value changed after this product's write; no restore values may be applied.";
+        plan.values.clear();
+        return plan;
+    }
+
+    plan.removeKeyIfEmpty = !original.keyExists && installed.keyExists &&
+        current.keyExists;
+    if (plan.values.empty() && current.keyExists == original.keyExists) {
+        plan.status = ApoEndpointFxRestorePlanStatus::NoChanges;
+        plan.reason = L"No product-owned restore changes are required; unrelated values are preserved.";
+        return plan;
+    }
+
+    plan.status = ApoEndpointFxRestorePlanStatus::Ready;
+    plan.reason = L"A value-level restore plan is ready for a separately journaled apply step.";
+    return plan;
 }
 
 bool CaptureApoGlobalRegistrationSnapshot(

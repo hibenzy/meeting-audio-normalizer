@@ -3,6 +3,7 @@
 #include <Windows.h>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -45,6 +46,34 @@ struct ApoEndpointFxSnapshot {
     std::vector<ApoFxRegistryValue> values;
 };
 
+enum class ApoEndpointFxRestorePlanStatus {
+    Ready,
+    NoChanges,
+    Conflict,
+    InvalidSnapshot,
+    EndpointMismatch,
+};
+
+struct ApoEndpointFxValueRestore {
+    std::wstring name;
+    std::optional<ApoFxRegistryValue> expectedCurrent;
+    std::optional<ApoFxRegistryValue> restoreTo;
+};
+
+struct ApoEndpointFxRestorePlan {
+    ApoEndpointFxRestorePlanStatus status =
+        ApoEndpointFxRestorePlanStatus::InvalidSnapshot;
+    std::wstring reason;
+    std::wstring endpointId;
+    std::wstring endpointGuid;
+    bool expectedKeyExists = false;
+    bool restoreKeyExists = false;
+    // Apply only after restored values have been written and the key is verified empty.
+    bool removeKeyIfEmpty = false;
+    std::vector<ApoEndpointFxValueRestore> values;
+    std::vector<std::wstring> conflictingValues;
+};
+
 struct ApoInstallPreflightResult {
     ApoInstallPreflightStatus status = ApoInstallPreflightStatus::InvalidFxProperties;
     std::wstring reason;
@@ -71,6 +100,15 @@ bool CaptureApoEndpointFxSnapshot(std::wstring_view endpointId,
 // Existing third-party/device chains are held for an explicitly validated profile.
 ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
     const ApoEndpointFxSnapshot& snapshot);
+
+// Plans value-level recovery only when current values still match this product's
+// recorded writes. An apply step must recheck expectedKeyExists and each
+// expectedCurrent value immediately before writing. This function does not
+// modify the registry.
+ApoEndpointFxRestorePlan PlanApoEndpointFxRestore(
+    const ApoEndpointFxSnapshot& original,
+    const ApoEndpointFxSnapshot& installed,
+    const ApoEndpointFxSnapshot& current);
 
 // Reads this product APO's machine-wide COM/audio-engine registration and the
 // existing protected-audio policy without changing either one.

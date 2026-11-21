@@ -50,9 +50,11 @@ int main() {
     using meeting_audio::ApoGlobalRegistrationSnapshot;
     using meeting_audio::ApoGlobalRegistrationStatus;
     using meeting_audio::ApoInstallPreflightStatus;
+    using meeting_audio::ApoEndpointFxRestorePlanStatus;
     using meeting_audio::ClassifyApoGlobalRegistrationSnapshot;
     using meeting_audio::ClassifyApoEndpointFxSnapshot;
     using meeting_audio::IsApoEndpointSelectionChangeAllowed;
+    using meeting_audio::PlanApoEndpointFxRestore;
     constexpr wchar_t kLegacySfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},5";
     constexpr wchar_t kCompositeMfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},14";
     constexpr wchar_t kLegacyEfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7";
@@ -65,6 +67,82 @@ int main() {
         "a previously selected blocked endpoint can still be cleared");
     failures += !Expect(IsApoEndpointSelectionChangeAllowed(true, false, true),
         "a selectable endpoint can be selected");
+
+    auto originalFx = EmptySnapshot();
+    originalFx.values.push_back(MakeStringValue(kLegacyEfx, REG_SZ,
+        {L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"}));
+    auto installedFx = originalFx;
+    installedFx.values[0] = MakeStringValue(kLegacyEfx, REG_SZ,
+        {L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}"});
+    auto currentFx = installedFx;
+    auto restorePlan = PlanApoEndpointFxRestore(originalFx, installedFx, currentFx);
+    failures += !Expect(restorePlan.status == ApoEndpointFxRestorePlanStatus::Ready &&
+        restorePlan.values.size() == 1 &&
+        restorePlan.values[0].expectedCurrent.has_value() &&
+        restorePlan.values[0].restoreTo.has_value() &&
+        restorePlan.values[0].restoreTo->data == originalFx.values[0].data,
+        "a value still matching the product write can be planned back to its original value");
+
+    currentFx = originalFx;
+    currentFx.values.push_back(MakeStringValue(L"ThirdPartyValue", REG_SZ,
+        {L"preserve"}));
+    restorePlan = PlanApoEndpointFxRestore(originalFx, installedFx, currentFx);
+    failures += !Expect(restorePlan.status == ApoEndpointFxRestorePlanStatus::NoChanges &&
+        restorePlan.values.empty(),
+        "a value already restored to baseline is left alone and unrelated values are preserved");
+    currentFx = installedFx;
+    currentFx.values.push_back(MakeStringValue(L"ThirdPartyValue", REG_SZ,
+        {L"preserve"}));
+    restorePlan = PlanApoEndpointFxRestore(originalFx, installedFx, currentFx);
+    failures += !Expect(restorePlan.status == ApoEndpointFxRestorePlanStatus::Ready &&
+        restorePlan.values.size() == 1 &&
+        restorePlan.values[0].name == kLegacyEfx,
+        "a product-owned value can be restored without overwriting an unrelated value");
+
+    originalFx = EmptySnapshot();
+    installedFx = originalFx;
+    installedFx.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,
+        {L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}"}));
+    currentFx = installedFx;
+    restorePlan = PlanApoEndpointFxRestore(originalFx, installedFx, currentFx);
+    failures += !Expect(restorePlan.status == ApoEndpointFxRestorePlanStatus::Ready &&
+        restorePlan.values.size() == 1 && !restorePlan.values[0].restoreTo.has_value(),
+        "a product-added value is planned for removal when it still matches the recorded write");
+
+    currentFx.values[0] = MakeStringValue(kCompositeEfx, REG_MULTI_SZ,
+        {L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"});
+    restorePlan = PlanApoEndpointFxRestore(originalFx, installedFx, currentFx);
+    failures += !Expect(restorePlan.status == ApoEndpointFxRestorePlanStatus::Conflict &&
+        restorePlan.values.empty() && restorePlan.conflictingValues.size() == 1,
+        "a product-owned value changed externally and blocks the entire restore plan");
+
+    currentFx = installedFx;
+    currentFx.endpointGuid = L"{11111111-2222-3333-4444-555555555555}";
+    currentFx.endpointId =
+        L"{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}";
+    restorePlan = PlanApoEndpointFxRestore(originalFx, installedFx, currentFx);
+    failures += !Expect(restorePlan.status == ApoEndpointFxRestorePlanStatus::EndpointMismatch &&
+        restorePlan.values.empty(),
+        "a changed endpoint identity cannot reuse another endpoint's restore plan");
+
+    originalFx = EmptySnapshot();
+    originalFx.keyExists = false;
+    installedFx = originalFx;
+    installedFx.keyExists = true;
+    installedFx.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,
+        {L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}"}));
+    currentFx = installedFx;
+    restorePlan = PlanApoEndpointFxRestore(originalFx, installedFx, currentFx);
+    failures += !Expect(restorePlan.status == ApoEndpointFxRestorePlanStatus::Ready &&
+        restorePlan.removeKeyIfEmpty && restorePlan.restoreKeyExists == false,
+        "a transaction-created FxProperties key is marked for removal only if empty after value restoration");
+
+    auto invalidFx = installedFx;
+    invalidFx.values.push_back(invalidFx.values[0]);
+    restorePlan = PlanApoEndpointFxRestore(originalFx, installedFx, invalidFx);
+    failures += !Expect(restorePlan.status == ApoEndpointFxRestorePlanStatus::InvalidSnapshot &&
+        restorePlan.values.empty(),
+        "duplicate registry value names invalidate the snapshot and produce no restore writes");
 
     ApoGlobalRegistrationSnapshot globalRegistration;
     failures += !Expect(ClassifyApoGlobalRegistrationSnapshot(globalRegistration) ==
