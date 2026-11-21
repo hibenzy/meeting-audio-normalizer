@@ -37,6 +37,8 @@ void FeedbackController::SetConfig(FeedbackControllerConfig config) {
     config_.deadZoneDb = std::max(0.0f, ClampFinite(config_.deadZoneDb, 0.75f));
     config_.minCorrectionDb = ClampFinite(config_.minCorrectionDb, -36.0f);
     config_.maxCorrectionDb = ClampFinite(config_.maxCorrectionDb, 30.0f);
+    config_.maxApoCompensationDb = std::clamp(
+        ClampFinite(config_.maxApoCompensationDb, 6.0f), 0.0f, 12.0f);
     if (config_.minCorrectionDb > config_.maxCorrectionDb) {
         std::swap(config_.minCorrectionDb, config_.maxCorrectionDb);
     }
@@ -135,8 +137,11 @@ FeedbackUpdate FeedbackController::Update(
         !stats.momentaryLufsValid;
     // Session volume cannot exceed 100%. Do not accumulate a boost that the
     // mixer cannot apply, or a later loud passage would be attenuated too late.
-    const float maximumAttainableCorrectionDb = std::min(
-        config_.maxCorrectionDb, -ScalarToDb(baselineSessionScalar_));
+    const float sessionHeadroomDb = -ScalarToDb(baselineSessionScalar_);
+    const float maximumAttainableCorrectionDb = config_.apoCompensationEnabled
+        ? std::min(config_.maxCorrectionDb,
+            sessionHeadroomDb + config_.maxApoCompensationDb)
+        : std::min(config_.maxCorrectionDb, sessionHeadroomDb);
     if (initialized_ && config_.minCorrectionDb <= maximumAttainableCorrectionDb) {
         correctionDb_ = std::min(correctionDb_, maximumAttainableCorrectionDb);
     }

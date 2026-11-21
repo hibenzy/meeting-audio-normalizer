@@ -217,6 +217,168 @@ void TestInvalidSessionInput() {
     }, &error));
 }
 
+void TestApoCompensationWaitsForSessionVolumeReadback() {
+    FeedbackControllerConfig config;
+    config.apoCompensationEnabled = true;
+    config.maxApoCompensationDb = 6.0f;
+    config.maxBoostStepDbPerUpdate = 100.0f;
+    config.maxAttenuationStepDbPerUpdate = 100.0f;
+    NormalizationEngine engine(config);
+    std::wstring error;
+    auto sessions = std::vector<SessionVolumeObservation>{
+        {L"meeting", 0.5f, true},
+    };
+    assert(engine.Start(sessions, &error));
+
+    const auto start = Clock::now();
+    NormalizationStep step;
+    assert(engine.Process(MakeStats(-40.0f), sessions, start, &step, &error));
+    assert(step.commands.size() == 1);
+    assert(std::abs(step.commands.front().scalar - 1.0f) < 0.001f);
+    assert(step.apoTargetGainDb == 0.0f);
+    assert(!step.apoGainAuthorized);
+    ApplyCommands(&sessions, step);
+
+    assert(engine.Process(MakeStats(-40.0f), sessions,
+        start + std::chrono::milliseconds(200), &step, &error));
+    assert(step.apoTargetGainDb == 0.0f);
+    assert(engine.Process(MakeStats(-40.0f), sessions,
+        start + std::chrono::milliseconds(400), &step, &error));
+    assert(step.apoTargetGainDb == 0.0f);
+    assert(engine.Process(MakeStats(-40.0f), sessions,
+        start + std::chrono::milliseconds(999), &step, &error));
+    assert(step.apoTargetGainDb == 0.0f);
+    assert(engine.Process(MakeStats(-40.0f), sessions,
+        start + std::chrono::seconds(1), &step, &error));
+    assert(step.apoGainAuthorized);
+    assert(std::abs(step.apoTargetGainDb - 6.0f) < 0.01f);
+    assert(step.commands.empty());
+}
+
+void TestApoCompensationWaitsWhenSessionWriteDoesNotTakeEffect() {
+    FeedbackControllerConfig config;
+    config.apoCompensationEnabled = true;
+    config.maxApoCompensationDb = 12.0f;
+    config.maxBoostStepDbPerUpdate = 100.0f;
+    config.maxAttenuationStepDbPerUpdate = 100.0f;
+    config.externalHoldDuration = std::chrono::milliseconds(500);
+    NormalizationEngine engine(config);
+    std::wstring error;
+    auto sessions = std::vector<SessionVolumeObservation>{
+        {L"meeting", 0.5f, true},
+    };
+    assert(engine.Start(sessions, &error));
+
+    const auto start = Clock::now();
+    NormalizationStep step;
+    assert(engine.Process(MakeStats(-40.0f), sessions, start, &step, &error));
+    sessions.front().scalar = 0.8f;
+    assert(engine.Process(MakeStats(-40.0f), sessions,
+        start + std::chrono::milliseconds(200), &step, &error));
+    assert(step.externalChangeDetected);
+    assert(step.apoTargetGainDb == 0.0f);
+
+    assert(engine.Process(MakeStats(-40.0f), sessions,
+        start + std::chrono::milliseconds(800), &step, &error));
+    assert(step.apoTargetGainDb == 0.0f);
+    assert(!step.apoGainAuthorized);
+}
+
+void TestMutedSessionsDoNotAuthorizeApoGain() {
+    FeedbackControllerConfig config;
+    config.apoCompensationEnabled = true;
+    config.maxBoostStepDbPerUpdate = 100.0f;
+    config.maxAttenuationStepDbPerUpdate = 100.0f;
+    NormalizationEngine engine(config);
+    std::wstring error;
+    const std::vector<SessionVolumeObservation> sessions{
+        {L"meeting", 1.0f, true, true},
+    };
+    assert(engine.Start(sessions, &error));
+
+    const auto start = Clock::now();
+    NormalizationStep step;
+    for (int index = 0; index <= 8; ++index) {
+        assert(engine.Process(MakeStats(-40.0f), sessions,
+            start + std::chrono::milliseconds(index * 200), &step, &error));
+        assert(step.apoTargetGainDb == 0.0f);
+        assert(!step.apoGainAuthorized);
+    }
+}
+
+void TestDisablingApoCommandsUnityTarget() {
+    FeedbackControllerConfig config;
+    config.apoCompensationEnabled = true;
+    config.maxApoCompensationDb = 12.0f;
+    config.maxBoostStepDbPerUpdate = 100.0f;
+    config.maxAttenuationStepDbPerUpdate = 100.0f;
+    NormalizationEngine engine(config);
+    std::wstring error;
+    auto sessions = std::vector<SessionVolumeObservation>{
+        {L"meeting", 1.0f, true},
+    };
+    assert(engine.Start(sessions, &error));
+
+    const auto start = Clock::now();
+    NormalizationStep step;
+    for (int index = 0; index <= 4; ++index) {
+        assert(engine.Process(MakeStats(-40.0f), sessions,
+            start + std::chrono::milliseconds(index * 200), &step, &error));
+    }
+    assert(step.apoTargetGainDb > 0.0f);
+
+    config.apoCompensationEnabled = false;
+    engine.UpdateConfig(config);
+    assert(engine.Process(MakeStats(-40.0f), sessions,
+        start + std::chrono::seconds(2), &step, &error));
+    assert(step.apoTargetGainDb == 0.0f);
+    assert(step.shouldSetApoGain);
+}
+
+void TestApoGainHoldsBriefSilenceAndRequalifiesAfterLongSilence() {
+    FeedbackControllerConfig config;
+    config.apoCompensationEnabled = true;
+    config.maxApoCompensationDb = 6.0f;
+    config.maxBoostStepDbPerUpdate = 100.0f;
+    config.maxAttenuationStepDbPerUpdate = 100.0f;
+    NormalizationEngine engine(config);
+    std::wstring error;
+    const std::vector<SessionVolumeObservation> sessions{
+        {L"meeting", 1.0f, true},
+    };
+    assert(engine.Start(sessions, &error));
+
+    const auto start = Clock::now();
+    NormalizationStep step;
+    for (int index = 0; index <= 4; ++index) {
+        assert(engine.Process(MakeStats(-40.0f), sessions,
+            start + std::chrono::milliseconds(index * 200), &step, &error));
+    }
+    assert(std::abs(step.apoTargetGainDb - 6.0f) < 0.01f);
+
+    const auto silentStats = MakeStats(-96.0f, true);
+    assert(engine.Process(silentStats, sessions,
+        start + std::chrono::milliseconds(900), &step, &error));
+    assert(std::abs(step.apoTargetGainDb - 6.0f) < 0.01f);
+    assert(engine.Process(silentStats, sessions,
+        start + std::chrono::milliseconds(1800), &step, &error));
+    assert(std::abs(step.apoTargetGainDb - 6.0f) < 0.01f);
+    assert(engine.Process(silentStats, sessions,
+        start + std::chrono::milliseconds(1900), &step, &error));
+    assert(step.apoTargetGainDb == 0.0f);
+    assert(step.shouldSetApoGain);
+
+    assert(engine.Process(MakeStats(-40.0f), sessions,
+        start + std::chrono::milliseconds(2100), &step, &error));
+    assert(step.apoTargetGainDb == 0.0f);
+    assert(engine.Process(MakeStats(-40.0f), sessions,
+        start + std::chrono::milliseconds(2300), &step, &error));
+    assert(step.apoTargetGainDb == 0.0f);
+    assert(engine.Process(MakeStats(-40.0f), sessions,
+        start + std::chrono::milliseconds(2900), &step, &error));
+    assert(std::abs(step.apoTargetGainDb - 6.0f) < 0.01f);
+}
+
 }  // namespace
 
 int main() {
@@ -224,5 +386,10 @@ int main() {
     TestSilenceExternalChangeAndNewSession();
     TestLowLevelNoiseKeepsSessionVolumeUntilAudioReturns();
     TestInvalidSessionInput();
+    TestApoCompensationWaitsForSessionVolumeReadback();
+    TestApoCompensationWaitsWhenSessionWriteDoesNotTakeEffect();
+    TestMutedSessionsDoNotAuthorizeApoGain();
+    TestDisablingApoCommandsUnityTarget();
+    TestApoGainHoldsBriefSilenceAndRequalifiesAfterLongSilence();
     return 0;
 }

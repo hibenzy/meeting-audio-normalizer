@@ -7,6 +7,10 @@ namespace meeting_audio {
 namespace {
 
 constexpr float kMinimumCommandChangeDb = 0.05f;
+constexpr float kApoEngagementErrorDb = 2.0f;
+constexpr float kMaximumSessionScalar = 0.999f;
+constexpr std::uint32_t kRequiredApoAtLimitObservations = 2;
+constexpr auto kRequiredApoAtLimitDuration = std::chrono::milliseconds(800);
 
 bool IsValidInstanceId(const std::wstring& instanceId) {
     return !instanceId.empty();
@@ -27,6 +31,10 @@ bool NormalizationEngine::Start(
     states_.clear();
     restoreValues_.clear();
     started_ = false;
+    lastCommandedApoGainDb_ = 0.0f;
+    apoAtLimitSince_ = {};
+    apoAtLimitObservationCount_ = 0;
+    apoSilenceSince_ = {};
 
     if (sessions.empty()) {
         if (errorMessage != nullptr) {
@@ -160,6 +168,94 @@ bool NormalizationEngine::Process(
     }
 
     step->feedback = controller_.Update(stats, now);
+    const float referenceSessionHeadroomDb = -FeedbackController::ScalarToDb(
+        controller_.baselineSessionScalar());
+    const float sessionCorrectionDb = std::min(
+        step->feedback.correctionDb, referenceSessionHeadroomDb);
+    step->feedback.sessionScalar = FeedbackController::DbToScalar(
+        FeedbackController::ScalarToDb(controller_.baselineSessionScalar()) +
+        sessionCorrectionDb);
+
+    bool allActiveSessionsAtLimit = false;
+    if (controller_.apoCompensationEnabled()) {
+        std::size_t activeSessionCount = 0;
+        allActiveSessionsAtLimit = true;
+        for (const auto& session : sessions) {
+            if (!session.active || session.muted) {
+                continue;
+            }
+            ++activeSessionCount;
+            if (ClampScalar(session.scalar) < kMaximumSessionScalar) {
+                allActiveSessionsAtLimit = false;
+                break;
+            }
+        }
+        allActiveSessionsAtLimit =
+            allActiveSessionsAtLimit && activeSessionCount > 0;
+    }
+
+    const bool apoEngagementCandidate =
+        controller_.enabled() &&
+        controller_.apoCompensationEnabled() &&
+        allActiveSessionsAtLimit &&
+        !step->feedback.silent &&
+        !step->feedback.metricUnavailable &&
+        !step->feedback.externalHold &&
+        step->feedback.errorDb > kApoEngagementErrorDb;
+    if (apoEngagementCandidate) {
+        apoSilenceSince_ = {};
+        if (apoAtLimitObservationCount_ == 0 ||
+            now < apoAtLimitSince_) {
+            apoAtLimitSince_ = now;
+            apoAtLimitObservationCount_ = 1;
+        } else if (apoAtLimitObservationCount_ <
+            kRequiredApoAtLimitObservations) {
+            ++apoAtLimitObservationCount_;
+        }
+    } else if (controller_.enabled() &&
+        controller_.apoCompensationEnabled() &&
+        allActiveSessionsAtLimit &&
+        !step->feedback.externalHold &&
+        step->feedback.silent && lastCommandedApoGainDb_ > 0.0f) {
+        if (apoSilenceSince_ == std::chrono::steady_clock::time_point{}) {
+            apoSilenceSince_ = now;
+        }
+        if (now - apoSilenceSince_ >= std::chrono::seconds(1)) {
+            apoAtLimitSince_ = {};
+            apoAtLimitObservationCount_ = 0;
+        }
+    } else {
+        apoAtLimitSince_ = {};
+        apoAtLimitObservationCount_ = 0;
+        apoSilenceSince_ = {};
+    }
+
+    const bool apoAtLimitConfirmed =
+        apoEngagementCandidate &&
+        apoAtLimitObservationCount_ >= kRequiredApoAtLimitObservations &&
+        now - apoAtLimitSince_ >= kRequiredApoAtLimitDuration;
+    const float residualCorrectionDb = std::clamp(
+        step->feedback.correctionDb - referenceSessionHeadroomDb,
+        0.0f, controller_.maxApoCompensationDb());
+    if (apoAtLimitConfirmed && residualCorrectionDb > 0.0f) {
+        step->apoTargetGainDb = residualCorrectionDb;
+        step->apoGainAuthorized = true;
+        apoSilenceSince_ = {};
+    } else if (step->feedback.silent &&
+        apoSilenceSince_ != std::chrono::steady_clock::time_point{} &&
+        now >= apoSilenceSince_ &&
+        now - apoSilenceSince_ < std::chrono::seconds(1) &&
+        lastCommandedApoGainDb_ > 0.0f) {
+        step->apoTargetGainDb = lastCommandedApoGainDb_;
+        step->apoGainAuthorized = true;
+    }
+    step->shouldSetApoGain = std::abs(
+        step->apoTargetGainDb - lastCommandedApoGainDb_) >
+        kMinimumCommandChangeDb;
+    if (step->shouldSetApoGain) {
+        lastCommandedApoGainDb_ = step->apoTargetGainDb;
+    }
+
     if (step->feedback.shouldSetVolume) {
         step->commands.reserve(sessions.size());
         for (const auto& session : sessions) {
@@ -168,9 +264,13 @@ bool NormalizationEngine::Process(
                 continue;
             }
 
+            const float stateHeadroomDb = -FeedbackController::ScalarToDb(
+                state->baselineScalar);
+            const float stateSessionCorrectionDb = std::min(
+                step->feedback.correctionDb, stateHeadroomDb);
             const float desiredScalar = FeedbackController::DbToScalar(
                 FeedbackController::ScalarToDb(state->baselineScalar) +
-                step->feedback.correctionDb);
+                stateSessionCorrectionDb);
             const float changeDb = std::abs(
                 FeedbackController::ScalarToDb(desiredScalar) -
                 FeedbackController::ScalarToDb(state->lastCommandedScalar));

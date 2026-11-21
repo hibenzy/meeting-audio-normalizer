@@ -25,6 +25,8 @@ struct FeedbackControllerConfig {
     float deadZoneDb = 0.75f;
     float minCorrectionDb = -36.0f;
     float maxCorrectionDb = 30.0f;
+    bool apoCompensationEnabled = false;
+    float maxApoCompensationDb = 6.0f;
     float proportionalGain = 1.2f;
     float maxBoostStepDbPerUpdate = 1.5f;
     float maxAttenuationStepDbPerUpdate = 5.0f;
@@ -59,6 +61,12 @@ public:
     void SetEnabled(bool enabled);
 
     bool enabled() const { return enabled_; }
+    bool apoCompensationEnabled() const {
+        return config_.apoCompensationEnabled;
+    }
+    float maxApoCompensationDb() const {
+        return config_.maxApoCompensationDb;
+    }
     float baselineSessionScalar() const { return baselineSessionScalar_; }
     float correctionDb() const { return correctionDb_; }
     float desiredSessionScalar() const;

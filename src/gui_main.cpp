@@ -2900,7 +2900,7 @@ void GuiApp::WorkerMain(
             observations.reserve(current.size());
             for (const auto& session : current) {
                 observations.push_back({session.sessionInstanceId, session.volumeScalar,
-                    session.state == AudioSessionStateActive});
+                    session.state == AudioSessionStateActive, session.muted});
             }
             meeting_audio::NormalizationStep step;
             if (!engine.Process(measurement, observations, now, &step, &error)) {

@@ -3,6 +3,7 @@
 #include "meeting_audio/feedback_controller.h"
 
 #include <chrono>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -18,6 +19,7 @@ struct SessionVolumeObservation {
     std::wstring instanceId;
     float scalar = 0.0f;
     bool active = false;
+    bool muted = false;
 };
 
 struct SessionVolumeCommand {
@@ -28,6 +30,9 @@ struct SessionVolumeCommand {
 struct NormalizationStep {
     FeedbackUpdate feedback;
     std::vector<SessionVolumeCommand> commands;
+    float apoTargetGainDb = 0.0f;
+    bool shouldSetApoGain = false;
+    bool apoGainAuthorized = false;
     bool externalChangeDetected = false;
 };
 
@@ -73,6 +78,10 @@ private:
     std::vector<SessionState> states_;
     std::vector<SessionRestoreValue> restoreValues_;
     bool started_ = false;
+    float lastCommandedApoGainDb_ = 0.0f;
+    std::chrono::steady_clock::time_point apoAtLimitSince_{};
+    std::uint32_t apoAtLimitObservationCount_ = 0;
+    std::chrono::steady_clock::time_point apoSilenceSince_{};
 };
 
 }  // namespace meeting_audio

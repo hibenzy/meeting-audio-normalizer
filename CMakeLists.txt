@@ -65,6 +65,47 @@ target_link_libraries(meeting_tone_source PRIVATE
     avrt
 )
 
+add_library(meeting_audio_system_gain STATIC
+    src/audio/system_gain_control.cpp
+    src/audio/system_gain_meter.cpp
+    src/audio/system_gain_stage.cpp
+)
+
+target_include_directories(meeting_audio_system_gain PUBLIC include)
+target_link_libraries(meeting_audio_system_gain PUBLIC advapi32)
+
+if(MSVC)
+    target_compile_options(meeting_audio_system_gain PRIVATE /W4 /permissive- /EHsc)
+endif()
+
+add_library(meeting_audio_system_apo SHARED
+    src/apo/system_gain_apo.cpp
+    src/apo/system_gain_apo.def
+)
+
+target_include_directories(meeting_audio_system_apo PRIVATE include)
+
+target_compile_definitions(meeting_audio_system_apo PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+)
+
+if(MSVC)
+    target_compile_options(meeting_audio_system_apo PRIVATE /W4 /permissive- /EHsc)
+endif()
+
+target_link_libraries(meeting_audio_system_apo PRIVATE
+    meeting_audio_system_gain
+    ole32
+    uuid
+)
+
+set_target_properties(meeting_audio_system_apo PROPERTIES
+    OUTPUT_NAME "MeetingAudioNormalizerSystemGainAPO"
+)
+
 add_executable(meeting_normalizer_gui WIN32
     src/gui_main.cpp
     src/gui_resources.rc
@@ -179,6 +220,72 @@ if(BUILD_TESTING)
     )
 
     add_test(NAME normalization_engine_tests COMMAND normalization_engine_tests)
+
+    add_executable(system_gain_stage_tests
+        tests/system_gain_stage_tests.cpp
+    )
+
+    target_link_libraries(system_gain_stage_tests PRIVATE meeting_audio_system_gain)
+
+    if(MSVC)
+        target_compile_options(system_gain_stage_tests PRIVATE /W4 /permissive- /EHsc)
+    endif()
+
+    add_test(NAME system_gain_stage_tests COMMAND system_gain_stage_tests)
+
+    add_executable(system_gain_control_tests
+        tests/system_gain_control_tests.cpp
+    )
+
+    target_link_libraries(system_gain_control_tests PRIVATE meeting_audio_system_gain)
+
+    if(MSVC)
+        target_compile_options(system_gain_control_tests PRIVATE /W4 /permissive- /EHsc)
+    endif()
+
+    add_test(NAME system_gain_control_tests COMMAND system_gain_control_tests)
+
+    add_executable(system_gain_apo_tests
+        tests/system_gain_apo_tests.cpp
+    )
+
+    add_library(meeting_audio_system_apo_test SHARED
+        src/apo/system_gain_apo.cpp
+        src/apo/system_gain_apo_test.def
+    )
+
+    target_include_directories(meeting_audio_system_apo_test PRIVATE include)
+    target_compile_definitions(meeting_audio_system_apo_test PRIVATE
+        UNICODE
+        _UNICODE
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+        MEETING_AUDIO_SYSTEM_GAIN_APO_TEST_LOCAL_MAPPING
+    )
+    target_link_libraries(meeting_audio_system_apo_test PRIVATE
+        meeting_audio_system_gain
+        ole32
+        uuid
+    )
+    set_target_properties(meeting_audio_system_apo_test PROPERTIES
+        OUTPUT_NAME "MeetingAudioNormalizerSystemGainAPOTest"
+    )
+
+    target_include_directories(system_gain_apo_tests PRIVATE include)
+    target_link_libraries(system_gain_apo_tests PRIVATE
+        meeting_audio_system_gain
+        ole32
+        uuid
+    )
+    add_dependencies(system_gain_apo_tests meeting_audio_system_apo_test)
+
+    if(MSVC)
+        target_compile_options(system_gain_apo_tests PRIVATE /W4 /permissive- /EHsc)
+        target_compile_options(meeting_audio_system_apo_test PRIVATE /W4 /permissive- /EHsc)
+    endif()
+
+    add_test(NAME system_gain_apo_tests
+        COMMAND system_gain_apo_tests $<TARGET_FILE:meeting_audio_system_apo_test>)
 
     add_test(
         NAME phase1_self_test

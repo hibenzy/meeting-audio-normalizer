@@ -1,0 +1,4 @@
+LIBRARY "MeetingAudioNormalizerSystemGainAPO"
+EXPORTS
+    DllCanUnloadNow PRIVATE
+    DllGetClassObject PRIVATE
