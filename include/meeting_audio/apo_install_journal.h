@@ -109,6 +109,17 @@ struct ApoInstallJournalRecoveryPlan {
 bool ValidateApoInstallJournal(const ApoInstallJournal& journal,
     std::wstring* errorMessage = nullptr);
 
+// Creates a prepared per-endpoint Composite EFX write-ahead journal from a
+// read-only snapshot. The component package must already be present and match
+// this build; the caller must durably save the result before executing it.
+bool BuildApoInstallJournalForEndpoint(
+    const ApoInstallJournalDeviceSnapshot& current,
+    std::wstring transactionId,
+    std::wstring packageSha256,
+    std::wstring catalogSha256,
+    ApoInstallJournal* journal,
+    std::wstring* errorMessage = nullptr);
+
 // Classifies one write-ahead operation against a fresh read-only endpoint
 // snapshot. It never modifies the journal or registry.
 ApoInstallJournalRecoveryPlan PlanApoInstallJournalRecovery(

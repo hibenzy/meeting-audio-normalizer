@@ -12,6 +12,8 @@ namespace meeting_audio {
 
 inline constexpr wchar_t kLegacyR6SystemGainApoClsid[] =
     L"{743DBBC0-7F11-4AC0-9D8E-77841AC10A01}";
+inline constexpr wchar_t kCompositeEfxEndpointEffectValueName[] =
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},15";
 
 enum class ApoInstallPreflightStatus {
     ReadyForPackage,

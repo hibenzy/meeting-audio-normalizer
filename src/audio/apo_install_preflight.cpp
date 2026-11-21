@@ -20,8 +20,6 @@ constexpr wchar_t kRenderEndpointRegistryPath[] =
     L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render\\";
 constexpr wchar_t kLegacyEfxValueName[] =
     L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7";
-constexpr wchar_t kCompositeEfxValueName[] =
-    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},15";
 constexpr std::array<std::wstring_view, 12> kPlaybackEffectValueNames = {
     L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},1",
     L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},2",
@@ -241,7 +239,7 @@ bool IsCompositeEffectValueName(std::wstring_view name) {
 
 bool IsEndpointEffectValueName(std::wstring_view name) {
     return SameRegistryName(name, kLegacyEfxValueName) ||
-        SameRegistryName(name, kCompositeEfxValueName);
+        SameRegistryName(name, kCompositeEfxEndpointEffectValueName);
 }
 
 bool ParseRelevantValue(const ApoFxRegistryValue& value,

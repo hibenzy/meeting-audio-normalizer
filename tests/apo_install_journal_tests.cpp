@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -36,6 +37,19 @@ meeting_audio::ApoFxRegistryValue MakeValue(
     value.name = std::move(name);
     value.type = REG_BINARY;
     value.data = std::move(data);
+    return value;
+}
+
+meeting_audio::ApoFxRegistryValue MakeMultiStringValue(
+    std::wstring name, const std::wstring& item) {
+    meeting_audio::ApoFxRegistryValue value;
+    value.name = std::move(name);
+    value.type = REG_MULTI_SZ;
+    std::wstring data = item;
+    data.push_back(L'\0');
+    data.push_back(L'\0');
+    value.data.resize(data.size() * sizeof(wchar_t));
+    std::memcpy(value.data.data(), data.data(), value.data.size());
     return value;
 }
 
@@ -286,6 +300,7 @@ int RunTests() {
     using meeting_audio::ApoInstallJournalPhase;
     using meeting_audio::ApoInstallJournalRecoveryAction;
     using meeting_audio::BeginApoInstallJournalOperation;
+    using meeting_audio::BuildApoInstallJournalForEndpoint;
     using meeting_audio::BuildApoInstallRestoreJournal;
     using meeting_audio::CompleteApoInstallJournalOperation;
     using meeting_audio::LoadApoInstallJournal;
@@ -300,6 +315,68 @@ int RunTests() {
     auto journal = MakeJournal();
     auto current = MakeDeviceSnapshot(journal.originalFx);
     std::wstring error;
+
+    auto installFx = journal.originalFx;
+    installFx.values.clear();
+    const auto installDevice = MakeDeviceSnapshot(installFx);
+    ApoInstallJournal preparedInstall;
+    const auto installBuilt = BuildApoInstallJournalForEndpoint(installDevice,
+        L"{CCCCCCCC-1111-2222-3333-444444444444}", std::wstring(64, L'A'),
+        std::wstring(64, L'B'), &preparedInstall, &error);
+    const auto expectedCompositeValue = MakeMultiStringValue(
+        meeting_audio::kCompositeEfxEndpointEffectValueName,
+        L"{5942E524-E2ED-4EAB-A5B7-9B2587240838}");
+    failures += !Expect(installBuilt &&
+        preparedInstall.phase == ApoInstallJournalPhase::Prepared &&
+        preparedInstall.operations.size() == 1 &&
+        preparedInstall.operations[0].kind ==
+            meeting_audio::ApoInstallJournalOperationKind::SetFxValue &&
+        preparedInstall.operations[0].expectedKeyExists &&
+        !preparedInstall.operations[0].expectedCurrent.has_value() &&
+        preparedInstall.operations[0].desiredValue.has_value() &&
+        SameValue(preparedInstall.operations[0].desiredValue,
+            expectedCompositeValue) &&
+        ValidateApoInstallJournal(preparedInstall, &error),
+        "an eligible endpoint produces one prepared componentized Composite EFX write");
+
+    auto emptyCompositeFx = installFx;
+    const auto emptyComposite = MakeMultiStringValue(
+        meeting_audio::kCompositeEfxEndpointEffectValueName, L"");
+    emptyCompositeFx.values.push_back(emptyComposite);
+    ApoInstallJournal replaceEmptyComposite;
+    const auto emptyCompositeBuilt = BuildApoInstallJournalForEndpoint(
+        MakeDeviceSnapshot(emptyCompositeFx),
+        L"{EEEEEEEE-1111-2222-3333-444444444444}", std::wstring(64, L'C'),
+        std::wstring(64, L'D'), &replaceEmptyComposite, &error);
+    failures += !Expect(emptyCompositeBuilt &&
+        replaceEmptyComposite.operations.size() == 1 &&
+        SameValue(replaceEmptyComposite.operations[0].expectedCurrent,
+            emptyComposite),
+        "the install journal records the exact empty Composite EFX value as its compare-before-write precondition");
+
+    auto unsafeFx = installFx;
+    unsafeFx.values.push_back(MakeMultiStringValue(
+        meeting_audio::kCompositeEfxEndpointEffectValueName,
+        meeting_audio::kLegacyR6SystemGainApoClsid));
+    ApoInstallJournal rejectedInstall;
+    rejectedInstall.transactionId = L"leave-output-unchanged";
+    const auto unsafeBuilt = BuildApoInstallJournalForEndpoint(
+        MakeDeviceSnapshot(unsafeFx),
+        L"{DDDDDDDD-1111-2222-3333-444444444444}", std::wstring(64, L'E'),
+        std::wstring(64, L'F'), &rejectedInstall, &error);
+    failures += !Expect(!unsafeBuilt &&
+        rejectedInstall.transactionId == L"leave-output-unchanged",
+        "an unresolved legacy R6 endpoint is rejected without replacing the output journal");
+
+    auto missingFx = installFx;
+    missingFx.keyExists = false;
+    ApoInstallJournal missingFxJournal;
+    const auto missingFxBuilt = BuildApoInstallJournalForEndpoint(
+        MakeDeviceSnapshot(missingFx),
+        L"{FFFFFFFF-1111-2222-3333-444444444444}", std::wstring(64, L'1'),
+        std::wstring(64, L'2'), &missingFxJournal, &error);
+    failures += !Expect(!missingFxBuilt,
+        "an endpoint without FxProperties is rejected instead of creating an unverified effect slot");
 
     meeting_audio::Win32ApoInstallJournalDeviceStore wrongEndpointStore(
         L"{0.0.0.00000000}.{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}");

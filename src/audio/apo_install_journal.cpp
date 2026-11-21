@@ -1,9 +1,13 @@
 #include "meeting_audio/apo_install_journal.h"
 
+#include "meeting_audio/apo_component_preflight.h"
+#include "meeting_audio/system_gain_apo.h"
+
 #include <Windows.h>
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <limits>
 #include <utility>
 
@@ -65,6 +69,42 @@ std::optional<ApoFxRegistryValue> FindOptionalValue(
     const auto* found = FindValue(snapshot, name);
     if (found == nullptr) return std::nullopt;
     return *found;
+}
+
+bool HasValidEndpointGuidIdentity(const ApoEndpointFxSnapshot& snapshot) {
+    if (!ValidString(snapshot.endpointId, false) ||
+        !ValidString(snapshot.endpointGuid, false) ||
+        snapshot.endpointId.back() != L'}') {
+        return false;
+    }
+    const std::size_t guidStart = snapshot.endpointId.rfind(L".{");
+    if (guidStart == std::wstring::npos) return false;
+    const std::wstring endpointGuid = snapshot.endpointId.substr(guidStart + 1);
+    GUID parsedGuid{};
+    if (FAILED(CLSIDFromString(endpointGuid.c_str(), &parsedGuid))) return false;
+    std::array<wchar_t, 40> canonicalGuid{};
+    if (StringFromGUID2(parsedGuid, canonicalGuid.data(),
+            static_cast<int>(canonicalGuid.size())) == 0) {
+        return false;
+    }
+    return SameName(canonicalGuid.data(), snapshot.endpointGuid);
+}
+
+ApoFxRegistryValue MakeComponentizedEfxValue() {
+    std::array<wchar_t, 40> clsidBuffer{};
+    ApoFxRegistryValue value;
+    value.name = kCompositeEfxEndpointEffectValueName;
+    value.type = REG_MULTI_SZ;
+    if (StringFromGUID2(CLSID_SystemGainApoComponentized, clsidBuffer.data(),
+            static_cast<int>(clsidBuffer.size())) == 0) {
+        return {};
+    }
+    std::wstring multiString(clsidBuffer.data());
+    multiString.push_back(L'\0');
+    multiString.push_back(L'\0');
+    value.data.resize(multiString.size() * sizeof(wchar_t));
+    std::memcpy(value.data.data(), multiString.data(), value.data.size());
+    return value;
 }
 
 bool ValidSnapshot(const ApoEndpointFxSnapshot& snapshot) {
@@ -715,6 +755,75 @@ bool ValidateApoInstallJournal(const ApoInstallJournal& journal,
     if (sawConflict && journal.phase != ApoInstallJournalPhase::Conflict) {
         return fail(L"包含冲突操作的日志必须处于 Conflict 阶段");
     }
+    return true;
+}
+
+bool BuildApoInstallJournalForEndpoint(
+    const ApoInstallJournalDeviceSnapshot& current,
+    std::wstring transactionId,
+    std::wstring packageSha256,
+    std::wstring catalogSha256,
+    ApoInstallJournal* journal,
+    std::wstring* errorMessage) {
+    if (errorMessage != nullptr) errorMessage->clear();
+    if (journal == nullptr || !ValidString(transactionId, false) ||
+        !ValidString(packageSha256, false) || !IsSha256(packageSha256) ||
+        !ValidString(catalogSha256, false) || !IsSha256(catalogSha256) ||
+        !ValidSnapshot(current.endpointFx) ||
+        !HasValidEndpointGuidIdentity(current.endpointFx) ||
+        !ValidString(current.endpointInstanceId, false) ||
+        !ValidString(current.parentInstanceId, false) ||
+        !ValidString(current.componentInstanceId, false) ||
+        !SameName(current.componentHardwareId,
+            kSystemGainApoComponentHardwareId) ||
+        !ValidString(current.publishedInfPath, false) ||
+        current.driverVersion != kSystemGainApoComponentDriverVersion ||
+        current.osBuild < 19041) {
+        SetError(errorMessage, L"安装事务的端点、组件或包身份无效");
+        return false;
+    }
+
+    const auto endpointStatus =
+        ClassifyApoEndpointFxSnapshot(current.endpointFx).status;
+    if (endpointStatus != ApoInstallPreflightStatus::ReadyForPackage) {
+        SetError(errorMessage,
+            L"端点效果链不是空闲且已验证的 FxProperties 状态，拒绝生成安装日志");
+        return false;
+    }
+
+    ApoInstallJournal prepared;
+    prepared.transactionId = std::move(transactionId);
+    prepared.endpointId = current.endpointFx.endpointId;
+    prepared.endpointGuid = current.endpointFx.endpointGuid;
+    prepared.endpointInstanceId = current.endpointInstanceId;
+    prepared.parentInstanceId = current.parentInstanceId;
+    prepared.osBuild = current.osBuild;
+    prepared.componentInstanceId = current.componentInstanceId;
+    prepared.componentHardwareId = current.componentHardwareId;
+    prepared.publishedInfPath = current.publishedInfPath;
+    prepared.driverVersion = current.driverVersion;
+    prepared.packageInfName = kSystemGainApoComponentInfName;
+    prepared.packageSha256 = std::move(packageSha256);
+    prepared.catalogSha256 = std::move(catalogSha256);
+    prepared.originalFx = current.endpointFx;
+
+    ApoInstallJournalOperation operation;
+    operation.kind = ApoInstallJournalOperationKind::SetFxValue;
+    operation.valueName = kCompositeEfxEndpointEffectValueName;
+    operation.expectedKeyExists = current.endpointFx.keyExists;
+    operation.expectedCurrent = FindOptionalValue(current.endpointFx,
+        operation.valueName);
+    operation.desiredKeyExists = true;
+    operation.desiredValue = MakeComponentizedEfxValue();
+    if (!operation.desiredValue.has_value() ||
+        !ValidValue(*operation.desiredValue) ||
+        operation.desiredValue->data.empty()) {
+        SetError(errorMessage, L"无法构造组件化 APO 的 Composite EFX 值");
+        return false;
+    }
+    prepared.operations.push_back(std::move(operation));
+    if (!ValidateApoInstallJournal(prepared, errorMessage)) return false;
+    *journal = std::move(prepared);
     return true;
 }
 
