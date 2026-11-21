@@ -1,0 +1,317 @@
+#include "meeting_audio/apo_install_preflight.h"
+
+#include "meeting_audio/system_gain_apo.h"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstring>
+#include <cwctype>
+#include <format>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace meeting_audio {
+namespace {
+
+constexpr wchar_t kRenderEndpointRegistryPath[] =
+    L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render\\";
+constexpr wchar_t kLegacyEfxValueName[] =
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7";
+constexpr wchar_t kCompositeEfxValueName[] =
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},15";
+
+class RegistryKey final {
+public:
+    explicit RegistryKey(HKEY key = nullptr) noexcept : key_(key) {}
+    ~RegistryKey() { if (key_ != nullptr) RegCloseKey(key_); }
+    RegistryKey(const RegistryKey&) = delete;
+    RegistryKey& operator=(const RegistryKey&) = delete;
+    HKEY* put() noexcept { return &key_; }
+    HKEY get() const noexcept { return key_; }
+
+private:
+    HKEY key_ = nullptr;
+};
+
+std::wstring FormatWin32Error(LSTATUS status) {
+    wchar_t* rawMessage = nullptr;
+    const DWORD length = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER |
+            FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        nullptr, static_cast<DWORD>(status), 0,
+        reinterpret_cast<LPWSTR>(&rawMessage), 0, nullptr);
+    std::wstring message = length != 0 && rawMessage != nullptr
+        ? std::wstring(rawMessage, length)
+        : std::format(L"Win32 error {}", static_cast<unsigned long>(status));
+    if (rawMessage != nullptr) LocalFree(rawMessage);
+    while (!message.empty() && (message.back() == L'\r' || message.back() == L'\n')) {
+        message.pop_back();
+    }
+    return message;
+}
+
+bool ParseEndpointGuid(std::wstring_view endpointId, std::wstring* endpointGuid) {
+    if (endpointGuid == nullptr) return false;
+    const std::size_t brace = endpointId.rfind(L'{');
+    if (brace == std::wstring_view::npos || endpointId.size() - brace != 38) {
+        return false;
+    }
+    const std::wstring candidate(endpointId.substr(brace));
+    GUID parsed{};
+    if (FAILED(CLSIDFromString(candidate.c_str(), &parsed))) return false;
+    std::array<wchar_t, 40> canonical{};
+    if (StringFromGUID2(parsed, canonical.data(), static_cast<int>(canonical.size())) == 0) {
+        return false;
+    }
+    *endpointGuid = canonical.data();
+    return true;
+}
+
+std::wstring UpperInvariant(std::wstring_view value) {
+    std::wstring result(value);
+    std::transform(result.begin(), result.end(), result.begin(),
+        [](wchar_t character) { return static_cast<wchar_t>(std::towupper(character)); });
+    return result;
+}
+
+std::wstring ClsidString(const CLSID& clsid) {
+    std::array<wchar_t, 40> buffer{};
+    if (StringFromGUID2(clsid, buffer.data(), static_cast<int>(buffer.size())) == 0) {
+        return {};
+    }
+    return buffer.data();
+}
+
+bool IsNullClsid(std::wstring_view clsid) {
+    return UpperInvariant(clsid) == L"{00000000-0000-0000-0000-000000000000}";
+}
+
+bool AppendClsid(std::wstring_view text, std::vector<std::wstring>* clsids) {
+    if (clsids == nullptr) return false;
+    GUID parsed{};
+    const std::wstring candidate(text);
+    if (FAILED(CLSIDFromString(candidate.c_str(), &parsed))) return false;
+    if (IsNullClsid(candidate)) return true;
+    const std::wstring canonical = ClsidString(parsed);
+    if (canonical.empty()) return false;
+    clsids->push_back(canonical);
+    return true;
+}
+
+bool ParseStringValue(const ApoFxRegistryValue& value,
+    std::vector<std::wstring>* clsids) {
+    if (clsids == nullptr || value.data.size() < sizeof(wchar_t) ||
+        value.data.size() % sizeof(wchar_t) != 0) {
+        return false;
+    }
+    std::vector<wchar_t> text(value.data.size() / sizeof(wchar_t));
+    std::memcpy(text.data(), value.data.data(), value.data.size());
+    if (text.back() != L'\0') return false;
+    const auto terminator = std::find(text.begin(), text.end(), L'\0');
+    if (std::any_of(terminator, text.end(), [](wchar_t character) {
+            return character != L'\0';
+        })) {
+        return false;
+    }
+    const std::wstring_view clsid(text.data(),
+        static_cast<std::size_t>(terminator - text.begin()));
+    return clsid.empty() || AppendClsid(clsid, clsids);
+}
+
+bool ParseMultiStringValue(const ApoFxRegistryValue& value,
+    std::vector<std::wstring>* clsids) {
+    if (clsids == nullptr || value.data.size() < sizeof(wchar_t) * 2 ||
+        value.data.size() % sizeof(wchar_t) != 0) {
+        return false;
+    }
+    std::vector<wchar_t> text(value.data.size() / sizeof(wchar_t));
+    std::memcpy(text.data(), value.data.data(), value.data.size());
+    if (text[text.size() - 1] != L'\0' || text[text.size() - 2] != L'\0') {
+        return false;
+    }
+    std::size_t offset = 0;
+    while (offset < text.size() && text[offset] != L'\0') {
+        const auto terminator = std::find(text.begin() + static_cast<std::ptrdiff_t>(offset),
+            text.end(), L'\0');
+        if (terminator == text.end()) return false;
+        const std::wstring_view clsid(text.data() + offset,
+            static_cast<std::size_t>(terminator - (text.begin() + static_cast<std::ptrdiff_t>(offset))));
+        if (!AppendClsid(clsid, clsids)) return false;
+        offset = static_cast<std::size_t>(terminator - text.begin()) + 1;
+    }
+    return true;
+}
+
+bool IsRelevantValueName(std::wstring_view name) {
+    return CompareStringOrdinal(name.data(), static_cast<int>(name.size()),
+        kLegacyEfxValueName, -1, TRUE) == CSTR_EQUAL ||
+        CompareStringOrdinal(name.data(), static_cast<int>(name.size()),
+        kCompositeEfxValueName, -1, TRUE) == CSTR_EQUAL;
+}
+
+bool ParseRelevantValue(const ApoFxRegistryValue& value,
+    std::vector<std::wstring>* clsids) {
+    if (value.type == REG_SZ) return ParseStringValue(value, clsids);
+    if (value.type == REG_MULTI_SZ) return ParseMultiStringValue(value, clsids);
+    return false;
+}
+
+bool ReadAllValues(HKEY key, std::vector<ApoFxRegistryValue>* values,
+    std::wstring* errorMessage) {
+    if (key == nullptr || values == nullptr) return false;
+    DWORD valueCount = 0;
+    DWORD maxValueNameLength = 0;
+    DWORD maxValueDataLength = 0;
+    LSTATUS status = RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        &valueCount, &maxValueNameLength, &maxValueDataLength, nullptr, nullptr);
+    if (status != ERROR_SUCCESS) {
+        if (errorMessage != nullptr) *errorMessage = FormatWin32Error(status);
+        return false;
+    }
+
+    std::vector<wchar_t> nameBuffer(static_cast<std::size_t>(maxValueNameLength) + 2);
+    std::vector<std::uint8_t> dataBuffer(static_cast<std::size_t>(maxValueDataLength) + 1);
+    values->clear();
+    values->reserve(valueCount);
+    for (DWORD index = 0; index < valueCount; ++index) {
+        for (;;) {
+            DWORD nameLength = static_cast<DWORD>(nameBuffer.size() - 1);
+            DWORD dataLength = static_cast<DWORD>(dataBuffer.size());
+            DWORD type = REG_NONE;
+            status = RegEnumValueW(key, index, nameBuffer.data(), &nameLength,
+                nullptr, &type, dataBuffer.empty() ? nullptr : dataBuffer.data(), &dataLength);
+            if (status == ERROR_MORE_DATA) {
+                nameBuffer.resize((std::max)(nameBuffer.size() * 2,
+                    static_cast<std::size_t>(nameLength) + 2));
+                dataBuffer.resize((std::max)(dataBuffer.size() * 2,
+                    static_cast<std::size_t>(dataLength) + 1));
+                continue;
+            }
+            if (status != ERROR_SUCCESS) {
+                if (errorMessage != nullptr) *errorMessage = FormatWin32Error(status);
+                return false;
+            }
+            ApoFxRegistryValue value;
+            value.name.assign(nameBuffer.data(), nameLength);
+            value.type = type;
+            value.data.assign(dataBuffer.begin(), dataBuffer.begin() + dataLength);
+            values->push_back(std::move(value));
+            break;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+bool CaptureApoEndpointFxSnapshot(std::wstring_view endpointId,
+    ApoEndpointFxSnapshot* snapshot, std::wstring* errorMessage) {
+    if (snapshot == nullptr) {
+        if (errorMessage != nullptr) *errorMessage = L"Snapshot output is null.";
+        return false;
+    }
+    snapshot->endpointId.assign(endpointId);
+    snapshot->endpointGuid.clear();
+    snapshot->keyExists = false;
+    snapshot->values.clear();
+    if (!ParseEndpointGuid(endpointId, &snapshot->endpointGuid)) {
+        if (errorMessage != nullptr) *errorMessage = L"Endpoint ID does not end in a valid endpoint GUID.";
+        return false;
+    }
+
+    const std::wstring path = std::wstring(kRenderEndpointRegistryPath) +
+        snapshot->endpointGuid + L"\\FxProperties";
+    RegistryKey key;
+    const LSTATUS openStatus = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0,
+        KEY_READ | KEY_WOW64_64KEY, key.put());
+    if (openStatus == ERROR_FILE_NOT_FOUND || openStatus == ERROR_PATH_NOT_FOUND) {
+        return true;
+    }
+    if (openStatus != ERROR_SUCCESS) {
+        if (errorMessage != nullptr) *errorMessage = FormatWin32Error(openStatus);
+        return false;
+    }
+    snapshot->keyExists = true;
+    return ReadAllValues(key.get(), &snapshot->values, errorMessage);
+}
+
+ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
+    const ApoEndpointFxSnapshot& snapshot) {
+    ApoInstallPreflightResult result;
+    if (!snapshot.keyExists) {
+        result.status = ApoInstallPreflightStatus::FxPropertiesMissing;
+        result.reason = L"The selected endpoint has no FxProperties key.";
+        return result;
+    }
+
+    std::vector<std::wstring> legacyClsids;
+    std::vector<std::wstring> compositeClsids;
+    bool sawLegacy = false;
+    bool sawComposite = false;
+    for (const auto& value : snapshot.values) {
+        if (!IsRelevantValueName(value.name)) continue;
+        const bool isLegacy = CompareStringOrdinal(value.name.data(),
+            static_cast<int>(value.name.size()), kLegacyEfxValueName, -1, TRUE) == CSTR_EQUAL;
+        auto& destination = isLegacy ? legacyClsids : compositeClsids;
+        bool& seen = isLegacy ? sawLegacy : sawComposite;
+        if (seen || !ParseRelevantValue(value, &destination)) {
+            result.status = ApoInstallPreflightStatus::InvalidFxProperties;
+            result.reason = L"The EFX properties contain duplicate names or an unsupported/malformed CLSID value.";
+            return result;
+        }
+        seen = true;
+    }
+
+    result.referencedClsids.reserve(legacyClsids.size() + compositeClsids.size());
+    result.referencedClsids.insert(result.referencedClsids.end(),
+        legacyClsids.begin(), legacyClsids.end());
+    result.referencedClsids.insert(result.referencedClsids.end(),
+        compositeClsids.begin(), compositeClsids.end());
+
+    const std::wstring legacyR6 = UpperInvariant(kLegacyR6SystemGainApoClsid);
+    const auto referencesLegacyR6 = [&legacyR6](const std::vector<std::wstring>& clsids) {
+        return std::any_of(clsids.begin(), clsids.end(),
+            [&legacyR6](const std::wstring& clsid) { return UpperInvariant(clsid) == legacyR6; });
+    };
+    if (referencesLegacyR6(legacyClsids) || referencesLegacyR6(compositeClsids)) {
+        result.status = ApoInstallPreflightStatus::LegacyR6ReferenceNeedsRecovery;
+        result.reason = L"The endpoint effect chain still references the legacy R6 APO CLSID; installation is blocked until its effect-chain baseline is recovered.";
+        return result;
+    }
+
+    const std::wstring productClsid = UpperInvariant(ClsidString(CLSID_SystemGainApo));
+    const auto referencesProduct = [&productClsid](const std::vector<std::wstring>& clsids) {
+        return std::any_of(clsids.begin(), clsids.end(),
+            [&productClsid](const std::wstring& clsid) { return UpperInvariant(clsid) == productClsid; });
+    };
+    if (referencesProduct(legacyClsids) || referencesProduct(compositeClsids)) {
+        result.status = ApoInstallPreflightStatus::ProductApoReferenceFound;
+        result.reason = L"The endpoint effect chain references this product APO; verify package ownership and runtime state before changing it.";
+        return result;
+    }
+
+    if (!result.referencedClsids.empty()) {
+        result.status = ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation;
+        result.reason = L"The endpoint has an existing EFX chain without a validated coexistence profile.";
+        return result;
+    }
+
+    result.status = ApoInstallPreflightStatus::ReadyForPackage;
+    result.reason = L"No existing EFX APO reference was found; package and device-family checks are still required.";
+    return result;
+}
+
+const wchar_t* ToString(ApoInstallPreflightStatus status) noexcept {
+    switch (status) {
+        case ApoInstallPreflightStatus::ReadyForPackage: return L"READY_FOR_PACKAGE";
+        case ApoInstallPreflightStatus::ProductApoReferenceFound: return L"PRODUCT_APO_REFERENCE_FOUND";
+        case ApoInstallPreflightStatus::LegacyR6ReferenceNeedsRecovery: return L"LEGACY_R6_RECOVERY_REQUIRED";
+        case ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation: return L"EFFECT_CHAIN_UNVERIFIED";
+        case ApoInstallPreflightStatus::FxPropertiesMissing: return L"FX_PROPERTIES_MISSING";
+        case ApoInstallPreflightStatus::InvalidFxProperties: return L"INVALID_FX_PROPERTIES";
+    }
+    return L"UNKNOWN";
+}
+
+}  // namespace meeting_audio

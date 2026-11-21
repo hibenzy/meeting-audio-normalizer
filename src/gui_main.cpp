@@ -1,4 +1,5 @@
 #include "meeting_audio/feedback_controller.h"
+#include "meeting_audio/apo_install_preflight.h"
 #include "meeting_audio/loopback_capture.h"
 #include "meeting_audio/normalization_engine.h"
 #include "meeting_audio/process_tracker.h"
@@ -93,9 +94,20 @@ bool NeedsSeparateOutputEndpointRow(int logicalClientWidth) {
     return refreshX - outputComboX - 10 < 80;
 }
 
+bool NeedsSeparateApoStatusRow(int logicalClientWidth) {
+    const int right = std::max(kWindowMargin + 1,
+        logicalClientWidth - kWindowMargin);
+    return right - 400 < 200;
+}
+
 using meeting_audio::AudioSessionInfo;
 using meeting_audio::AudioEndpointInfo;
 using meeting_audio::AudioStats;
+using meeting_audio::ApoEndpointFxSnapshot;
+using meeting_audio::ApoInstallPreflightResult;
+using meeting_audio::ApoInstallPreflightStatus;
+using meeting_audio::CaptureApoEndpointFxSnapshot;
+using meeting_audio::ClassifyApoEndpointFxSnapshot;
 using meeting_audio::FeedbackControllerConfig;
 using meeting_audio::LoopbackCapture;
 using meeting_audio::NormalizationEngine;
@@ -249,6 +261,8 @@ private:
     void SetUiScale(int percent);
     void RefreshTargets(bool announce = true);
     void RefreshOutputEndpoints(bool preserveSelection = true);
+    void RefreshApoPreflightStatus(bool force = false);
+    bool ApoPreflightAllowsCompensation() const;
     void UpdateSelectedTargetInfo();
     void UpdateDiagnostics();
     void UpdateUi();
@@ -310,6 +324,7 @@ private:
     HWND titleLabel_ = nullptr;
     HWND targetAppNameLabel_ = nullptr;
     HWND outputEndpointNameLabel_ = nullptr;
+    HWND apoDeviceStatusLabel_ = nullptr;
     HWND apoCompensationCheck_ = nullptr;
     HWND controlModeLabel_ = nullptr;
     HWND targetSlider_ = nullptr;
@@ -375,6 +390,10 @@ private:
     NOTIFYICONDATAW trayIcon_{};
     std::vector<Target> targets_;
     std::vector<AudioEndpointInfo> outputEndpoints_;
+    ApoInstallPreflightResult apoPreflight_{};
+    std::wstring apoPreflightEndpointId_;
+    std::wstring apoPreflightReadError_;
+    bool apoPreflightCaptured_ = false;
     std::thread worker_;
     std::thread probeWorker_;
     std::atomic_bool stopRequested_{false};
@@ -552,6 +571,7 @@ bool GuiApp::Create() {
     CreateControls();
     RefreshOutputEndpoints(false);
     LoadOrCreateSettings();
+    RefreshApoPreflightStatus();
     ApplyRuntimeSliderChanges();
     AddTrayIcon();
     RefreshTargets();
@@ -598,7 +618,8 @@ int GuiApp::MaximumUiScalePercent(bool advanced) const {
             static_cast<int>(dpi_) * percent);
         const bool narrowLayout = logicalWidth < 762;
         const int extraLayoutHeight = (narrowLayout ? 38 : 0) +
-            (NeedsSeparateOutputEndpointRow(logicalWidth) ? 38 : 0);
+            (NeedsSeparateOutputEndpointRow(logicalWidth) ? 38 : 0) +
+            (NeedsSeparateApoStatusRow(logicalWidth) ? 38 : 0);
         const int requiredHeight = !advanced ? 360
             : (narrowLayout
                 ? (diagnosticsVisible_ ? 648 : 600)
@@ -749,6 +770,7 @@ void GuiApp::CreateControls() {
         Scale(20), Scale(118), Scale(255), Scale(24), window_,
         reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_APO_COMPENSATION)),
         instance_, nullptr);
+    apoDeviceStatusLabel_ = label(L"APO 预检：读取播放设备状态中。", 400, 118, 360, 36);
 
     systemVolumeNameLabel_ = label(L"系统音量", 20, 154, 110, 22);
     systemVolumeSlider_ = slider(ID_SYSTEM_VOLUME, 0, 100, 100, 140, 146, 560);
@@ -856,7 +878,7 @@ void GuiApp::ApplyFontsToControls() {
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
         }
     }
-    for (HWND control : {selectionInfoLabel_, statusLabel_, diagnosticsLabel_}) {
+    for (HWND control : {selectionInfoLabel_, statusLabel_, diagnosticsLabel_, apoDeviceStatusLabel_}) {
         if (control != nullptr) {
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(compactFont_), TRUE);
         }
@@ -879,8 +901,11 @@ void GuiApp::LayoutControls() {
     const bool narrowLayout = clientWidth < 762;
     const bool separateOutputEndpointRow =
         NeedsSeparateOutputEndpointRow(clientWidth);
+    const bool apoStatusBelowToggle = NeedsSeparateApoStatusRow(clientWidth);
     const int outputRowOffset = separateOutputEndpointRow ? 38 : 0;
-    const int advancedRowOffset = outputRowOffset + (narrowLayout ? 38 : 0);
+    const int apoStatusRowOffset = apoStatusBelowToggle ? 38 : 0;
+    const int advancedRowOffset = outputRowOffset + (narrowLayout ? 38 : 0) +
+        apoStatusRowOffset;
     const int sliderX = 140;
     const int sliderWidth = std::max(1, valueX - sliderX - 10);
     const int refreshWidth = 60;
@@ -899,6 +924,7 @@ void GuiApp::LayoutControls() {
     const int targetSliderWidth = narrowLayout
         ? std::max(1, std::min(130, valueX - targetSliderX - 10))
         : std::max(1, valueX - targetSliderX - 10);
+    const int explanationWidth = right - kWindowMargin;
     const UINT moveFlags = SWP_NOZORDER | SWP_NOACTIVATE;
 
     auto place = [&](HWND control, int x, int y, int width, int height, bool show) {
@@ -932,6 +958,11 @@ void GuiApp::LayoutControls() {
         (narrowLayout ? 116 : 86) + outputRowOffset, kValueLabelWidth, 22, true);
     place(apoCompensationCheck_, kWindowMargin,
         (narrowLayout ? 150 : 118) + outputRowOffset, 255, 24, true);
+    place(apoDeviceStatusLabel_, apoStatusBelowToggle ? kWindowMargin : 400,
+        (narrowLayout ? 150 : 118) + outputRowOffset +
+            (apoStatusBelowToggle ? 26 : 0),
+        apoStatusBelowToggle ? explanationWidth : right - 400,
+        36, true);
     place(advancedButton_, 282,
         (narrowLayout ? 150 : 116) + outputRowOffset, 108, 28, true);
 
@@ -956,7 +987,6 @@ void GuiApp::LayoutControls() {
     place(apoGainLimitSlider_, sliderX, 336 + advancedRowOffset, sliderWidth, 32, showAdvanced);
     place(apoGainLimitValueLabel_, valueX, 344 + advancedRowOffset, kValueLabelWidth, 22, showAdvanced);
 
-    const int explanationWidth = right - kWindowMargin;
     const bool showAdvancedExplanation = showAdvanced && !compactAdvanced;
     place(explanationLabel1_, kWindowMargin, 380 + advancedRowOffset, explanationWidth, 22, showAdvancedExplanation);
     place(explanationLabel2_, kWindowMargin, 404 + advancedRowOffset, explanationWidth, 22, showAdvancedExplanation);
@@ -979,7 +1009,7 @@ void GuiApp::LayoutControls() {
 
     const int primaryY = showAdvanced
         ? (compactAdvanced ? 416 : 510) + advancedRowOffset
-        : (narrowLayout ? 192 : 154) + outputRowOffset;
+        : (narrowLayout ? 192 : 154) + outputRowOffset + apoStatusRowOffset;
     place(applySettingsButton_, kWindowMargin, primaryY, 82, 28, true);
     place(saveSettingsButton_, kWindowMargin + 87, primaryY, 82, 28, true);
     place(restoreSettingsButton_, kWindowMargin + 174, primaryY, 82, 28, true);
@@ -998,9 +1028,8 @@ void GuiApp::LayoutControls() {
     const int visualizationBase = showAdvanced
         ? (compactAdvanced ? (narrowLayout ? 488 : 456) : (narrowLayout ? 586 : 550)) +
             advancedRowOffset
-        : (narrowLayout ? 262 : 194) + outputRowOffset;
-    const int visualizationTopLogical = std::max(
-        minimumVisualizationTop, visualizationBase);
+        : (narrowLayout ? 262 : 194) + outputRowOffset + apoStatusRowOffset;
+    const int visualizationTopLogical = std::max(minimumVisualizationTop, visualizationBase);
     visualizationTop_ = Scale(visualizationTopLogical);
     const int statusHeight = compactAdvanced && !quickGuideVisible_ ? 48 : 72;
     const int selectionHeight = compactAdvanced ? 32 : 42;
@@ -1083,6 +1112,7 @@ void GuiApp::SetAdvancedVisibility(bool visible) {
                 : (diagnosticsVisible_ ? 658 : 608)) +
                 (narrow ? 38 : 0) +
                 (NeedsSeparateOutputEndpointRow(workWidth) ? 38 : 0) +
+                (NeedsSeparateApoStatusRow(workWidth) ? 38 : 0) +
                 (quickGuideVisible_ ? 24 : 0);
             if (workHeight < requiredHeight) {
                 SetStatus(L"当前显示器可用空间不足，无法展开高级设置；请提高分辨率或缩小显示缩放。");
@@ -1215,6 +1245,7 @@ void GuiApp::RefreshOutputEndpoints(bool preserveSelection) {
         outputEndpoints_.clear();
         SendMessageW(outputEndpointCombo_, CB_RESETCONTENT, 0, 0);
         refreshingEndpoints_ = false;
+        RefreshApoPreflightStatus(true);
         if (!error.empty()) {
             SetStatus(L"读取播放设备失败：" + error);
         }
@@ -1262,9 +1293,97 @@ void GuiApp::RefreshOutputEndpoints(bool preserveSelection) {
         SendMessageW(outputEndpointCombo_, CB_SETCURSEL, selected, 0);
     }
     refreshingEndpoints_ = false;
+    RefreshApoPreflightStatus();
     if (selected < 0) {
         SetStatus(L"没有可用的播放设备；APO 补偿保持关闭。");
     }
+}
+
+bool GuiApp::ApoPreflightAllowsCompensation() const {
+    if (!apoPreflightCaptured_ || !apoPreflightReadError_.empty()) {
+        return false;
+    }
+    return apoPreflight_.status == ApoInstallPreflightStatus::ReadyForPackage ||
+        apoPreflight_.status == ApoInstallPreflightStatus::ProductApoReferenceFound;
+}
+
+void GuiApp::RefreshApoPreflightStatus(bool force) {
+    std::wstring endpointId;
+    const int selection = static_cast<int>(SendMessageW(
+        outputEndpointCombo_, CB_GETCURSEL, 0, 0));
+    if (selection >= 0) {
+        const LRESULT endpointIndex = SendMessageW(
+            outputEndpointCombo_, CB_GETITEMDATA, selection, 0);
+        if (endpointIndex >= 0 &&
+            endpointIndex < static_cast<LRESULT>(outputEndpoints_.size())) {
+            endpointId = outputEndpoints_[static_cast<std::size_t>(endpointIndex)].id;
+        }
+    }
+    const bool needsCapture = force || !apoPreflightCaptured_ ||
+        endpointId != apoPreflightEndpointId_;
+    if (needsCapture) {
+        apoPreflightEndpointId_ = endpointId;
+        apoPreflightReadError_.clear();
+        apoPreflightCaptured_ = true;
+        if (endpointId.empty()) {
+            apoPreflight_ = {};
+            apoPreflight_.status = ApoInstallPreflightStatus::FxPropertiesMissing;
+            apoPreflight_.reason = L"No active render endpoint is selected.";
+        } else {
+            ApoEndpointFxSnapshot snapshot;
+            if (!CaptureApoEndpointFxSnapshot(endpointId, &snapshot, &apoPreflightReadError_)) {
+                apoPreflight_ = {};
+                apoPreflight_.status = ApoInstallPreflightStatus::InvalidFxProperties;
+                apoPreflight_.reason = L"The selected endpoint's FxProperties could not be read.";
+            } else {
+                apoPreflight_ = ClassifyApoEndpointFxSnapshot(snapshot);
+            }
+        }
+    }
+
+    const bool allowed = ApoPreflightAllowsCompensation();
+    bool disabledSavedSetting = false;
+    if (apoCompensationCheck_ != nullptr) {
+        EnableWindow(apoCompensationCheck_, allowed && !running_ && !probeRunning_);
+        if (!allowed && SendMessageW(
+            apoCompensationCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+            SendMessageW(apoCompensationCheck_, BM_SETCHECK, BST_UNCHECKED, 0);
+            disabledSavedSetting = true;
+        }
+    }
+    if (disabledSavedSetting) {
+        ApplyRuntimeSliderChanges();
+    }
+    if (apoDeviceStatusLabel_ == nullptr) {
+        return;
+    }
+
+    std::wstring status;
+    if (!apoPreflightReadError_.empty()) {
+        status = L"APO 预检：无法读取设备效果链，补偿已禁用。";
+    } else {
+        switch (apoPreflight_.status) {
+            case ApoInstallPreflightStatus::ReadyForPackage:
+                status = L"APO 预检：无现存 EFX 项；待安装和回调验证。";
+                break;
+            case ApoInstallPreflightStatus::ProductApoReferenceFound:
+                status = L"APO 预检：本程序 APO 已登记；待回调验证。";
+                break;
+            case ApoInstallPreflightStatus::LegacyR6ReferenceNeedsRecovery:
+                status = L"APO 预检：旧 R6 引用待恢复；补偿锁定。";
+                break;
+            case ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation:
+                status = L"APO 预检：现有效果链未验证；补偿锁定。";
+                break;
+            case ApoInstallPreflightStatus::FxPropertiesMissing:
+                status = L"APO 预检：设备状态未知；补偿锁定。";
+                break;
+            case ApoInstallPreflightStatus::InvalidFxProperties:
+                status = L"APO 预检：效果链数据无效；补偿锁定。";
+                break;
+        }
+    }
+    SetWindowTextW(apoDeviceStatusLabel_, status.c_str());
 }
 
 void GuiApp::RefreshTargets(bool announce) {
@@ -1546,7 +1665,9 @@ void GuiApp::SetControlState(bool running) {
     if (stopButton_ != nullptr) EnableWindow(stopButton_, running);
     if (sessionCombo_ != nullptr) EnableWindow(sessionCombo_, !busy);
     if (outputEndpointCombo_ != nullptr) EnableWindow(outputEndpointCombo_, !busy);
-    if (apoCompensationCheck_ != nullptr) EnableWindow(apoCompensationCheck_, !busy);
+    if (apoCompensationCheck_ != nullptr) {
+        EnableWindow(apoCompensationCheck_, !busy && ApoPreflightAllowsCompensation());
+    }
     if (targetSlider_ != nullptr) EnableWindow(targetSlider_, true);
     if (targetMetricCombo_ != nullptr) EnableWindow(targetMetricCombo_, !probeRunning_);
     if (systemVolumeSlider_ != nullptr) EnableWindow(systemVolumeSlider_, true);
@@ -1769,8 +1890,8 @@ bool GuiApp::ReadSettingsFromControls(meeting_audio::Preset* settings) {
     settings->controlIntervalMs = controlInterval;
     settings->maxApoGainDb = static_cast<float>(SendMessageW(
         apoGainLimitSlider_, TBM_GETPOS, 0, 0));
-    settings->apoCompensationEnabled = SendMessageW(
-        apoCompensationCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    settings->apoCompensationEnabled = ApoPreflightAllowsCompensation() &&
+        SendMessageW(apoCompensationCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
     const int outputSelection = static_cast<int>(SendMessageW(
         outputEndpointCombo_, CB_GETCURSEL, 0, 0));
     if (outputSelection >= 0) {
@@ -2070,8 +2191,8 @@ bool GuiApp::ReadRuntimeNormalizationSettings(
     settings->controlIntervalMs = controlInterval;
     settings->maxApoGainDb = static_cast<float>(SendMessageW(
         apoGainLimitSlider_, TBM_GETPOS, 0, 0));
-    settings->apoCompensationEnabled = SendMessageW(
-        apoCompensationCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    settings->apoCompensationEnabled = ApoPreflightAllowsCompensation() &&
+        SendMessageW(apoCompensationCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
     const int outputSelection = static_cast<int>(SendMessageW(
         outputEndpointCombo_, CB_GETCURSEL, 0, 0));
     if (outputSelection < 0) {
@@ -3491,7 +3612,11 @@ LRESULT GuiApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 }
             }
             break;
-        case ID_REFRESH: RefreshTargets(); break;
+        case ID_REFRESH:
+            RefreshTargets();
+            RefreshApoPreflightStatus(true);
+            ApplyRuntimeSliderChanges();
+            break;
         case ID_START: StartNormalization(); break;
         case ID_STOP: StopNormalization(); break;
         case ID_PROBE: ProbeSelectedTarget(); break;
@@ -3527,6 +3652,7 @@ LRESULT GuiApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             break;
         case ID_OUTPUT_ENDPOINT:
             if (HIWORD(wParam) == CBN_SELCHANGE && !refreshingEndpoints_) {
+                RefreshApoPreflightStatus(true);
                 ApplyRuntimeSliderChanges();
                 RefreshTargets(false);
                 UpdateSelectedTargetInfo();
@@ -3534,6 +3660,13 @@ LRESULT GuiApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             break;
         case ID_APO_COMPENSATION:
             if (HIWORD(wParam) == BN_CLICKED) {
+                if (SendMessageW(apoCompensationCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED &&
+                    !ApoPreflightAllowsCompensation()) {
+                    SendMessageW(apoCompensationCheck_, BM_SETCHECK, BST_UNCHECKED, 0);
+                    ApplyRuntimeSliderChanges();
+                    SetStatus(L"当前设备的 APO 效果链未通过只读预检，补偿保持关闭。");
+                    break;
+                }
                 ApplyRuntimeSliderChanges();
                 if (SendMessageW(apoCompensationCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED) {
                     SetStatus(L"该功能需要所选设备已安装并加载本程序 APO，且会增大该设备上的所有声音；此开发分支尚无设备安装器，未检测到有效回调时保持 0 dB。");
@@ -3585,7 +3718,8 @@ LRESULT GuiApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         const int requestedWidth = Scale(440);
         const int logicalWorkWidth = Logical(workWidth);
         const int extraLayoutHeight = (logicalWorkWidth < 762 ? 38 : 0) +
-            (NeedsSeparateOutputEndpointRow(logicalWorkWidth) ? 38 : 0);
+            (NeedsSeparateOutputEndpointRow(logicalWorkWidth) ? 38 : 0) +
+            (NeedsSeparateApoStatusRow(logicalWorkWidth) ? 38 : 0);
         const int requestedHeight = advancedVisible_
             ? Scale((diagnosticsVisible_ ? 688 : 638) + extraLayoutHeight +
                 (quickGuideVisible_ ? 24 : 0))
@@ -3677,7 +3811,8 @@ LRESULT GuiApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 const int clientWidth = Logical(client.right - client.left);
                 const int clientHeight = Logical(client.bottom - client.top);
                 const int extraLayoutHeight = (clientWidth < 762 ? 38 : 0) +
-                    (NeedsSeparateOutputEndpointRow(clientWidth) ? 38 : 0);
+                    (NeedsSeparateOutputEndpointRow(clientWidth) ? 38 : 0) +
+                    (NeedsSeparateApoStatusRow(clientWidth) ? 38 : 0);
                 const int requiredHeight = (clientWidth < 762
                     ? (diagnosticsVisible_ ? 648 : 600)
                     : (diagnosticsVisible_ ? 616 : 568)) + extraLayoutHeight +
@@ -3740,7 +3875,8 @@ LRESULT GuiApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 const int clientWidth = Logical(client.right - client.left);
                 const int clientHeight = Logical(client.bottom - client.top);
                 const int extraLayoutHeight = (clientWidth < 762 ? 38 : 0) +
-                    (NeedsSeparateOutputEndpointRow(clientWidth) ? 38 : 0);
+                    (NeedsSeparateOutputEndpointRow(clientWidth) ? 38 : 0) +
+                    (NeedsSeparateApoStatusRow(clientWidth) ? 38 : 0);
                 const int requiredClientHeight = (clientWidth < 762
                     ? (diagnosticsVisible_ ? 648 : 600)
                     : (diagnosticsVisible_ ? 616 : 568)) + extraLayoutHeight +
