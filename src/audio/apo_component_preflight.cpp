@@ -31,6 +31,7 @@ struct PnpDevice final {
     SP_DEVINFO_DATA info{};
     std::wstring instanceId;
     std::wstring deviceClass;
+    bool deviceClassKnown = false;
 };
 
 class DeviceInfoSet final {
@@ -251,7 +252,10 @@ PnpDevice* FindDevice(std::vector<PnpDevice>& devices,
 
 }  // namespace
 
-bool CaptureApoEndpointComponentSnapshot(std::wstring_view endpointId,
+namespace {
+
+bool CaptureApoEndpointComponentSnapshotFromDevices(std::wstring_view endpointId,
+    HDEVINFO deviceInfoSet, std::vector<PnpDevice>& devices, DWORD osBuild,
     ApoEndpointComponentSnapshot* snapshot, std::wstring* errorMessage) {
     if (snapshot == nullptr) {
         SetError(errorMessage, L"组件快照输出不能为空。");
@@ -263,37 +267,16 @@ bool CaptureApoEndpointComponentSnapshot(std::wstring_view endpointId,
         SetError(errorMessage, L"播放端点 ID 无效。");
         return false;
     }
-    if (!GetOsBuild(&snapshot->osBuild, errorMessage)) return false;
-
-    DeviceInfoSet set(SetupDiGetClassDevsW(nullptr, nullptr, nullptr,
-        DIGCF_ALLCLASSES | DIGCF_PRESENT));
-    if (set.get() == INVALID_HANDLE_VALUE) {
-        SetError(errorMessage, L"枚举当前 PnP 设备失败。");
-        return false;
-    }
-    std::vector<PnpDevice> devices;
-    for (DWORD index = 0;; ++index) {
-        PnpDevice device;
-        device.info.cbSize = sizeof(device.info);
-        if (!SetupDiEnumDeviceInfo(set.get(), index, &device.info)) {
-            if (GetLastError() == ERROR_NO_MORE_ITEMS) break;
-            SetError(errorMessage, L"枚举当前 PnP 设备失败。");
-            return false;
-        }
-        if (!GetDeviceInstanceId(set.get(), &device.info, &device.instanceId)) {
-            SetError(errorMessage, L"读取 PnP 设备实例 ID 失败。");
-            return false;
-        }
-        GetDeviceClass(set.get(), &device.info, &device.deviceClass);
-        devices.push_back(std::move(device));
-    }
+    snapshot->osBuild = osBuild;
 
     std::vector<PnpDevice*> endpointMatches;
     for (auto& device : devices) {
-        if (SameText(device.deviceClass, L"AudioEndpoint") &&
-            EndsWithText(device.instanceId, snapshot->endpointGuid)) {
-            endpointMatches.push_back(&device);
+        if (!EndsWithText(device.instanceId, snapshot->endpointGuid)) continue;
+        if (!device.deviceClassKnown) {
+            SetError(errorMessage, L"无法确认所选端点的 PnP 设备类别。");
+            return false;
         }
+        if (SameText(device.deviceClass, L"AudioEndpoint")) endpointMatches.push_back(&device);
     }
     if (endpointMatches.size() != 1) {
         snapshot->endpointPresent = false;
@@ -315,10 +298,10 @@ bool CaptureApoEndpointComponentSnapshot(std::wstring_view endpointId,
         endpointAncestry.push_back(current->instanceId);
         std::vector<std::wstring> hardwareIds;
         std::vector<std::wstring> compatibleIds;
-        if (!GetDevicePropertyStringList(set.get(),
+        if (!GetDevicePropertyStringList(deviceInfoSet,
                 &current->info,
                 DEVPKEY_Device_HardwareIds, &hardwareIds) ||
-            !GetDevicePropertyStringList(set.get(),
+            !GetDevicePropertyStringList(deviceInfoSet,
                 &current->info,
                 DEVPKEY_Device_CompatibleIds, &compatibleIds)) {
             SetError(errorMessage, L"读取音频设备硬件 ID 失败。");
@@ -331,24 +314,38 @@ bool CaptureApoEndpointComponentSnapshot(std::wstring_view endpointId,
             }
         }
         std::wstring parentId;
-        if (!GetDevicePropertyString(set.get(),
+        if (!GetDevicePropertyString(deviceInfoSet,
                 &current->info,
                 DEVPKEY_Device_Parent, &parentId, false, errorMessage)) {
             return false;
         }
-        if (parentId.empty()) break;
+        if (parentId.empty()) {
+            break;
+        }
         current = FindDevice(devices, parentId);
         if (current == nullptr) break;
     }
 
     for (auto& device : devices) {
-        if ((!SameText(device.deviceClass, L"SoftwareComponent") &&
-                !SameText(device.deviceClass, L"AudioProcessingObject")) ||
-            !ContainsText(device.instanceId, kApoComponentInstanceMarker)) {
-            continue;
+        if (!ContainsText(device.instanceId, kApoComponentInstanceMarker)) continue;
+        std::wstring componentParentInstanceId;
+        if (!GetDevicePropertyString(deviceInfoSet, &device.info,
+                DEVPKEY_Device_Parent, &componentParentInstanceId, false,
+                errorMessage)) return false;
+        const bool parentMatchesEndpointPath = std::any_of(
+            endpointAncestry.begin(), endpointAncestry.end(),
+            [&componentParentInstanceId](const std::wstring& id) {
+                return SameText(id, componentParentInstanceId);
+            });
+        if (!parentMatchesEndpointPath) continue;
+        if (!device.deviceClassKnown) {
+            SetError(errorMessage, L"无法确认所选设备关联 APO 组件的 PnP 类别。");
+            return false;
         }
+        if (!SameText(device.deviceClass, L"SoftwareComponent") &&
+            !SameText(device.deviceClass, L"AudioProcessingObject")) continue;
         std::vector<std::wstring> hardwareIds;
-        if (!GetDevicePropertyStringList(set.get(),
+        if (!GetDevicePropertyStringList(deviceInfoSet,
                 &device.info,
                 DEVPKEY_Device_HardwareIds, &hardwareIds)) {
             SetError(errorMessage, L"读取 APO 组件硬件 ID 失败。");
@@ -369,29 +366,87 @@ bool CaptureApoEndpointComponentSnapshot(std::wstring_view endpointId,
         ULONG problemNumber = 0;
         component.started = CM_Get_DevNode_Status(&statusFlags, &problemNumber,
             device.info.DevInst, 0) == CR_SUCCESS && (statusFlags & DN_STARTED) != 0;
-        if (!GetDevicePropertyString(set.get(),
-                &device.info,
-                DEVPKEY_Device_Parent, &component.parentInstanceId, true,
-                errorMessage) ||
-            !GetDevicePropertyString(set.get(),
+        component.parentInstanceId = std::move(componentParentInstanceId);
+        if (!GetDevicePropertyString(deviceInfoSet,
                 &device.info,
                 DEVPKEY_Device_DriverInfPath, &component.publishedInfPath, true,
                 errorMessage) ||
-            !GetDevicePropertyString(set.get(),
+            !GetDevicePropertyString(deviceInfoSet,
                 &device.info,
                 DEVPKEY_Device_DriverVersion, &component.driverVersion, true,
                 errorMessage)) {
             return false;
         }
-        component.parentMatchesEndpointPath = std::any_of(
-            endpointAncestry.begin(), endpointAncestry.end(),
-            [&component](const std::wstring& id) {
-                return SameText(id, component.parentInstanceId);
-            });
-        if (component.parentMatchesEndpointPath) {
-            snapshot->components.push_back(std::move(component));
-        }
+        component.parentMatchesEndpointPath = true;
+        snapshot->components.push_back(std::move(component));
     }
+    return true;
+}
+
+}  // namespace
+
+bool CaptureApoEndpointComponentSnapshots(
+    const std::vector<std::wstring>& endpointIds,
+    std::vector<ApoEndpointComponentSnapshot>* snapshots,
+    std::wstring* errorMessage) {
+    if (snapshots == nullptr) {
+        SetError(errorMessage, L"组件快照输出不能为空。");
+        return false;
+    }
+    snapshots->clear();
+    if (endpointIds.empty()) return true;
+
+    DWORD osBuild = 0;
+    if (!GetOsBuild(&osBuild, errorMessage)) return false;
+    DeviceInfoSet set(SetupDiGetClassDevsW(nullptr, nullptr, nullptr,
+        DIGCF_ALLCLASSES | DIGCF_PRESENT));
+    if (set.get() == INVALID_HANDLE_VALUE) {
+        SetError(errorMessage, L"枚举当前 PnP 设备失败。");
+        return false;
+    }
+    std::vector<PnpDevice> devices;
+    for (DWORD index = 0;; ++index) {
+        PnpDevice device;
+        device.info.cbSize = sizeof(device.info);
+        if (!SetupDiEnumDeviceInfo(set.get(), index, &device.info)) {
+            if (GetLastError() == ERROR_NO_MORE_ITEMS) break;
+            SetError(errorMessage, L"枚举当前 PnP 设备失败。");
+            return false;
+        }
+        if (!GetDeviceInstanceId(set.get(), &device.info, &device.instanceId)) {
+            SetError(errorMessage, L"读取 PnP 设备实例 ID 失败。");
+            return false;
+        }
+        device.deviceClassKnown = GetDeviceClass(set.get(), &device.info, &device.deviceClass);
+        devices.push_back(std::move(device));
+    }
+
+    std::vector<ApoEndpointComponentSnapshot> captured;
+    captured.reserve(endpointIds.size());
+    for (const auto& endpointId : endpointIds) {
+        ApoEndpointComponentSnapshot snapshot;
+        if (!CaptureApoEndpointComponentSnapshotFromDevices(
+                endpointId, set.get(), devices, osBuild, &snapshot, errorMessage)) {
+            return false;
+        }
+        captured.push_back(std::move(snapshot));
+    }
+    *snapshots = std::move(captured);
+    return true;
+}
+
+bool CaptureApoEndpointComponentSnapshot(std::wstring_view endpointId,
+    ApoEndpointComponentSnapshot* snapshot, std::wstring* errorMessage) {
+    if (snapshot == nullptr) {
+        SetError(errorMessage, L"组件快照输出不能为空。");
+        return false;
+    }
+    std::vector<ApoEndpointComponentSnapshot> snapshots;
+    if (!CaptureApoEndpointComponentSnapshots(
+            {std::wstring(endpointId)}, &snapshots, errorMessage)) {
+        return false;
+    }
+    *snapshot = std::move(snapshots.front());
     return true;
 }
 
@@ -462,6 +517,20 @@ ApoComponentPreflightResult ClassifyApoEndpointComponentSnapshot(
     result.status = ApoComponentPreflightStatus::Ready;
     result.reason = L"The matching component package is installed under the selected audio device.";
     return result;
+}
+
+bool CanSelectApoEndpointForGain(ApoInstallPreflightStatus endpointStatus,
+    ApoComponentPreflightStatus componentStatus,
+    bool legacyGlobalPathReady) noexcept {
+    if (endpointStatus == ApoInstallPreflightStatus::ReadyForPackage) {
+        return componentStatus == ApoComponentPreflightStatus::NotInstalled;
+    }
+    if (endpointStatus == ApoInstallPreflightStatus::ProductApoReferenceFound) {
+        return componentStatus == ApoComponentPreflightStatus::Ready ||
+            (legacyGlobalPathReady &&
+                componentStatus == ApoComponentPreflightStatus::NotInstalled);
+    }
+    return false;
 }
 
 const wchar_t* ToString(ApoComponentPreflightStatus status) noexcept {

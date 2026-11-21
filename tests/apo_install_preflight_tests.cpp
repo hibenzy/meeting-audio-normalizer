@@ -58,6 +58,7 @@ int main() {
     using meeting_audio::ClassifyApoEndpointComponentSnapshot;
     using meeting_audio::ClassifyApoGlobalRegistrationSnapshot;
     using meeting_audio::ClassifyApoEndpointFxSnapshot;
+    using meeting_audio::CanSelectApoEndpointForGain;
     using meeting_audio::IsApoEndpointSelectionChangeAllowed;
     using meeting_audio::PlanApoEndpointFxRestore;
     constexpr wchar_t kLegacySfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},5";
@@ -71,6 +72,8 @@ int main() {
         componentSnapshot.endpointId =
             L"{0.0.0.00000000}.{01234567-89AB-CDEF-0123-456789ABCDEF}";
         componentSnapshot.endpointGuid = L"{01234567-89AB-CDEF-0123-456789ABCDEF}";
+        componentSnapshot.endpointInstanceId =
+            L"SWD\\MMDEVAPI\\{01234567-89AB-CDEF-0123-456789ABCDEF}";
         componentSnapshot.osBuild = 19044;
         componentSnapshot.endpointPresent = true;
         componentSnapshot.supportedAudioParentFound = true;
@@ -93,6 +96,23 @@ int main() {
     failures += !Expect(ClassifyApoEndpointComponentSnapshot(componentSnapshot).status ==
         ApoComponentPreflightStatus::Ready,
         "a started Win10 SoftwareComponent with matching package metadata is accepted");
+
+    failures += !Expect(CanSelectApoEndpointForGain(
+            ApoInstallPreflightStatus::ReadyForPackage,
+            ApoComponentPreflightStatus::NotInstalled, false) &&
+        CanSelectApoEndpointForGain(
+            ApoInstallPreflightStatus::ProductApoReferenceFound,
+            ApoComponentPreflightStatus::Ready, false) &&
+        CanSelectApoEndpointForGain(
+            ApoInstallPreflightStatus::ProductApoReferenceFound,
+            ApoComponentPreflightStatus::NotInstalled, true) &&
+        !CanSelectApoEndpointForGain(
+            ApoInstallPreflightStatus::ProductApoReferenceFound,
+            ApoComponentPreflightStatus::NotInstalled, false) &&
+        !CanSelectApoEndpointForGain(
+            ApoInstallPreflightStatus::ReadyForPackage,
+            ApoComponentPreflightStatus::UnsupportedAudioFamily, false),
+        "selection requires a safe effect-chain/component pair for the selected endpoint");
 
     componentSnapshot.osBuild = 22621;
     componentSnapshot.components[0].deviceClass = L"AudioProcessingObject";

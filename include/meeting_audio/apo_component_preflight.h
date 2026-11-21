@@ -1,5 +1,7 @@
 #pragma once
 
+#include "meeting_audio/apo_install_preflight.h"
+
 #include <Windows.h>
 
 #include <string>
@@ -63,8 +65,20 @@ struct ApoComponentPreflightResult {
 bool CaptureApoEndpointComponentSnapshot(std::wstring_view endpointId,
     ApoEndpointComponentSnapshot* snapshot, std::wstring* errorMessage);
 
+// Captures several endpoint component snapshots from one PnP inventory.
+bool CaptureApoEndpointComponentSnapshots(
+    const std::vector<std::wstring>& endpointIds,
+    std::vector<ApoEndpointComponentSnapshot>* snapshots,
+    std::wstring* errorMessage);
+
 ApoComponentPreflightResult ClassifyApoEndpointComponentSnapshot(
     const ApoEndpointComponentSnapshot& snapshot);
+
+// Allows a saved gain target only when its endpoint FxProperties state and
+// component state form a supported pair.
+bool CanSelectApoEndpointForGain(ApoInstallPreflightStatus endpointStatus,
+    ApoComponentPreflightStatus componentStatus,
+    bool legacyGlobalPathReady) noexcept;
 
 const wchar_t* ToString(ApoComponentPreflightStatus status) noexcept;
 

@@ -31,9 +31,9 @@ Assert-Contains $extension '(?m)^%Device\.ExtensionDesc%\s*=\s*DeviceExtension_I
 Assert-Contains $extension '(?m)^%Device\.BluetoothA2dpExtensionDesc%\s*=\s*BluetoothExtension_Install,BTHENUM\\\{0000110B-0000-1000-8000-00805F9B34FB\}\s*$' 'The extension must declare only the Bluetooth A2DP candidate profile.'
 Assert-Contains $extension '(?m)^AddComponent\s*=\s*SystemGainApo,,SystemGainApo_Component\s*$' 'The extension must add the product APO child component.'
 Assert-Contains $extension '(?m)^ComponentIDs\s*=\s*VEN_MAN&CID_SYSTEM_GAIN_APO\s*$' 'The extension component ID does not match the APO package.'
-Assert-Contains $extension '(?m)^HKR,FX\\0,%PKEY_FX_Association%,,%KSNODETYPE_ANY%\s*$' 'The extension must create the endpoint effects association.'
-Assert-Contains $extension '(?m)^HKR,FX\\0,%PKEY_CompositeFX_EndpointEffectClsid%,0x00010000,%SYSTEM_GAIN_APO_CLSID%\s*$' 'The extension must add the componentized APO to the Composite EFX list as REG_MULTI_SZ.'
-Assert-Contains $extension ([regex]::Escape($expectedClsid)) 'The extension endpoint effect must use the componentized APO CLSID.'
+if ($extension -match '(?i)AddInterface|PKEY_CompositeFX_EndpointEffectClsid|HKR,FX\\0|DeviceExtensions\.I\.APO') {
+    throw 'The parent-scoped extension must not associate the APO with effects; selected-endpoint FxProperties are applied by the journaled endpoint transaction.'
+}
 if ($extension -match '(?i)Realtek|VEN_10EC|SUBSYS_') {
     throw 'The generic extension source must not contain vendor- or model-specific IDs.'
 }

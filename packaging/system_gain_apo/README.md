@@ -10,10 +10,12 @@ is intentionally distinct from the legacy machine-wide APO CLSID.
 `AudioDeviceExtension.inf` adds that component to candidate HDAUDIO,
 INTELAUDIO, and Bluetooth A2DP audio families. Those compatible IDs identify
 candidates; they do not mean that every vendor driver or endpoint has passed
-runtime testing. Generic USB audio, Bluetooth HFP, virtual audio devices,
-Windows 11 runtime, and non-default or multi-endpoint package isolation remain
-unverified. The installer must inspect the package impact before changing a
-device and refuse any scope it cannot isolate.
+runtime testing. The extension installs the APO component under the matching
+audio parent but does not attach it to the parent's shared effect interfaces.
+The selected playback endpoint is associated later through its own MMDevice
+`FxProperties` transaction, so sibling render/capture endpoints are not
+implicitly selected. Generic USB audio, Bluetooth HFP, virtual audio devices,
+and Windows 11 runtime remain unverified.
 
 Run `tools/verify_apo_component_package.ps1` for source-level consistency
 checks. `tools/build_apo_component_package.ps1` stages the Release APO DLL,

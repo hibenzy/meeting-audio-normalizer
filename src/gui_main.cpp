@@ -116,8 +116,10 @@ using meeting_audio::ApoInstallPreflightResult;
 using meeting_audio::ApoInstallPreflightStatus;
 using meeting_audio::CaptureApoEndpointFxSnapshot;
 using meeting_audio::CaptureApoEndpointComponentSnapshot;
+using meeting_audio::CaptureApoEndpointComponentSnapshots;
 using meeting_audio::ClassifyApoEndpointComponentSnapshot;
 using meeting_audio::ClassifyApoEndpointFxSnapshot;
+using meeting_audio::CanSelectApoEndpointForGain;
 using meeting_audio::FeedbackControllerConfig;
 using meeting_audio::LoopbackCapture;
 using meeting_audio::NormalizationEngine;
@@ -1713,7 +1715,9 @@ void GuiApp::RefreshApoPreflightStatus(bool force) {
     if (!apoComponentPreflightReadError_.empty()) {
         componentStatus = L"设备组件：PnP 预检读取失败。";
     } else {
-        switch (ClassifyApoEndpointComponentSnapshot(apoComponentPreflight_).status) {
+        const auto componentPreflight =
+            ClassifyApoEndpointComponentSnapshot(apoComponentPreflight_);
+        switch (componentPreflight.status) {
             case ApoComponentPreflightStatus::Ready:
                 componentStatus = L"设备组件：已匹配并启动；仍需效果链和回调验证。";
                 break;
@@ -1792,6 +1796,33 @@ void GuiApp::ShowApoDeviceSelector() {
     context.initialSelections = context.selections;
     std::unordered_set<std::wstring> enumeratedEndpointIds;
     context.rows.reserve(endpoints.size() + context.selections.size());
+
+    std::vector<std::wstring> activePlaybackEndpointIds;
+    for (const auto& endpoint : endpoints) {
+        if (endpoint.direction == AudioEndpointDirection::Playback &&
+            (endpoint.state & DEVICE_STATE_ACTIVE) != 0) {
+            activePlaybackEndpointIds.push_back(endpoint.id);
+        }
+    }
+    std::vector<ApoEndpointComponentSnapshot> componentSnapshots;
+    std::wstring componentCaptureError;
+    const bool componentSnapshotsCaptured =
+        CaptureApoEndpointComponentSnapshots(activePlaybackEndpointIds,
+            &componentSnapshots, &componentCaptureError) &&
+        componentSnapshots.size() == activePlaybackEndpointIds.size();
+    std::unordered_map<std::wstring, std::size_t> componentSnapshotIndex;
+    if (componentSnapshotsCaptured) {
+        componentSnapshotIndex.reserve(activePlaybackEndpointIds.size());
+        for (std::size_t index = 0; index < activePlaybackEndpointIds.size(); ++index) {
+            componentSnapshotIndex.emplace(activePlaybackEndpointIds[index], index);
+        }
+    }
+    const bool legacyGlobalPathReady = globalApoRegistrationCaptured_ &&
+        globalApoRegistrationReadError_.empty() &&
+        globalApoRegistration_.unsignedApoLoadEnabled &&
+        ClassifyApoGlobalRegistrationSnapshot(globalApoRegistration_) ==
+            ApoGlobalRegistrationStatus::Registered;
+
     for (auto& endpoint : endpoints) {
         enumeratedEndpointIds.insert(endpoint.id);
         ApoDeviceSelectorRow row;
@@ -1817,27 +1848,84 @@ void GuiApp::ShowApoDeviceSelector() {
             } else {
                 const auto preflight = ClassifyApoEndpointFxSnapshot(snapshot);
                 row.preflightStatus = preflight.status;
-                switch (preflight.status) {
-                case ApoInstallPreflightStatus::ReadyForPackage:
-                    row.selectable = true;
-                    row.status = L"效果链无已知 APO；等待匹配的设备安装包";
-                    break;
-                case ApoInstallPreflightStatus::ProductApoReferenceFound:
-                    row.selectable = true;
-                    row.status = L"已发现本产品 APO 链接；仍需运行时回调验证";
-                    break;
-                case ApoInstallPreflightStatus::LegacyR6ReferenceNeedsRecovery:
-                    row.status = L"发现旧版 R6 APO；恢复核验前不可选择";
-                    break;
-                case ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation:
-                    row.status = L"已有其他 APO；效果链核验前不可选择";
-                    break;
-                case ApoInstallPreflightStatus::FxPropertiesMissing:
-                    row.status = L"效果链属性缺失；不可选择";
-                    break;
-                case ApoInstallPreflightStatus::InvalidFxProperties:
-                    row.status = L"效果链数据无效；不可选择";
-                    break;
+                if (preflight.status != ApoInstallPreflightStatus::ReadyForPackage &&
+                    preflight.status != ApoInstallPreflightStatus::ProductApoReferenceFound) {
+                    switch (preflight.status) {
+                    case ApoInstallPreflightStatus::ReadyForPackage:
+                    case ApoInstallPreflightStatus::ProductApoReferenceFound:
+                        break;
+                    case ApoInstallPreflightStatus::LegacyR6ReferenceNeedsRecovery:
+                        row.status = L"发现旧版 R6 APO；恢复核验前不可选择";
+                        break;
+                    case ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation:
+                        row.status = L"已有其他 APO；效果链核验前不可选择";
+                        break;
+                    case ApoInstallPreflightStatus::FxPropertiesMissing:
+                        row.status = L"效果链属性缺失；不可选择";
+                        break;
+                    case ApoInstallPreflightStatus::InvalidFxProperties:
+                        row.status = L"效果链数据无效；不可选择";
+                        break;
+                    }
+                } else if (!componentSnapshotsCaptured) {
+                    row.status = L"无法确认 PnP 安装影响范围；选择受限";
+                } else {
+                    const auto componentIndex = componentSnapshotIndex.find(row.endpoint.id);
+                    if (componentIndex == componentSnapshotIndex.end()) {
+                        row.status = L"PnP 快照缺少此端点；选择受限";
+                    } else {
+                        const auto componentPreflight =
+                            ClassifyApoEndpointComponentSnapshot(
+                                componentSnapshots[componentIndex->second]);
+                        if (!CanSelectApoEndpointForGain(
+                                preflight.status, componentPreflight.status,
+                                legacyGlobalPathReady)) {
+                            switch (componentPreflight.status) {
+                            case ApoComponentPreflightStatus::InvalidEndpoint:
+                            case ApoComponentPreflightStatus::EndpointNotFound:
+                                row.status = L"PnP 中未找到对应播放端点";
+                                break;
+                            case ApoComponentPreflightStatus::UnsupportedWindowsVersion:
+                                row.status = L"当前 Windows 版本不在组件包支持范围";
+                                break;
+                            case ApoComponentPreflightStatus::UnsupportedAudioFamily:
+                                row.status = L"当前设备系列无匹配组件包";
+                                break;
+                            case ApoComponentPreflightStatus::NotInstalled:
+                                row.status = L"效果链引用了本产品 APO，但组件未安装";
+                                break;
+                            case ApoComponentPreflightStatus::Ambiguous:
+                                row.status = L"发现多个本产品 APO 组件";
+                                break;
+                            case ApoComponentPreflightStatus::ParentMismatch:
+                                row.status = L"APO 组件与音频父设备不匹配";
+                                break;
+                            case ApoComponentPreflightStatus::ComponentNotStarted:
+                                row.status = L"APO 组件未启动";
+                                break;
+                            case ApoComponentPreflightStatus::ComponentClassMismatch:
+                                row.status = L"APO 组件类与 Windows 版本不匹配";
+                                break;
+                            case ApoComponentPreflightStatus::PackageMismatch:
+                                row.status = L"已安装 APO 组件包版本不匹配";
+                                break;
+                            case ApoComponentPreflightStatus::Ready:
+                                row.status = L"组件已安装，但端点效果链状态不匹配";
+                                break;
+                            }
+                        } else {
+                            row.selectable = true;
+                            if (preflight.status ==
+                                    ApoInstallPreflightStatus::ReadyForPackage) {
+                                row.status = L"所选端点效果链可用；等待匹配的签名组件包";
+                            } else if (componentPreflight.status ==
+                                    ApoComponentPreflightStatus::Ready) {
+                                row.status = L"本产品 APO 已关联；仍需运行时回调验证";
+                            } else {
+                                row.status = L"旧版全局 APO 路径可用；仍需运行时回调验证";
+                            }
+                        }
+                    }
                 }
             }
         }
