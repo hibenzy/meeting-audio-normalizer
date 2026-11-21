@@ -69,6 +69,7 @@ target_link_libraries(meeting_tone_source PRIVATE
 add_library(meeting_audio_system_gain STATIC
     src/audio/apo_component_preflight.cpp
     src/audio/apo_install_journal.cpp
+    src/audio/apo_install_journal_executor.cpp
     src/audio/apo_install_preflight.cpp
     src/audio/system_gain_control.cpp
     src/audio/system_gain_meter.cpp

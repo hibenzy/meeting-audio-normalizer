@@ -1,13 +1,17 @@
 #include "meeting_audio/apo_component_preflight.h"
 #include "meeting_audio/apo_install_journal.h"
+#include "meeting_audio/apo_install_journal_executor.h"
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -80,13 +84,179 @@ meeting_audio::ApoInstallJournalDeviceSnapshot MakeDeviceSnapshot(
     return current;
 }
 
+std::optional<meeting_audio::ApoFxRegistryValue> FindValue(
+    const meeting_audio::ApoEndpointFxSnapshot& snapshot,
+    std::wstring_view name) {
+    const auto found = std::find_if(snapshot.values.begin(), snapshot.values.end(),
+        [name](const meeting_audio::ApoFxRegistryValue& value) {
+            return CompareStringOrdinal(value.name.data(),
+                static_cast<int>(value.name.size()), name.data(),
+                static_cast<int>(name.size()), TRUE) == CSTR_EQUAL;
+        });
+    if (found == snapshot.values.end()) return std::nullopt;
+    return *found;
+}
+
+bool SameValue(const std::optional<meeting_audio::ApoFxRegistryValue>& left,
+    const std::optional<meeting_audio::ApoFxRegistryValue>& right) {
+    if (left.has_value() != right.has_value()) return false;
+    if (!left.has_value()) return true;
+    return CompareStringOrdinal(left->name.data(),
+            static_cast<int>(left->name.size()), right->name.data(),
+            static_cast<int>(right->name.size()), TRUE) == CSTR_EQUAL &&
+        left->type == right->type && left->data == right->data;
+}
+
+class FakeJournalDeviceStore final :
+    public meeting_audio::ApoInstallJournalDeviceStore {
+public:
+    explicit FakeJournalDeviceStore(
+        meeting_audio::ApoInstallJournalDeviceSnapshot snapshot)
+        : current_(std::move(snapshot)) {}
+
+    bool Capture(meeting_audio::ApoInstallJournalDeviceSnapshot* snapshot,
+        std::wstring* errorMessage) override {
+        if (snapshot == nullptr) {
+            if (errorMessage != nullptr) *errorMessage = L"null snapshot";
+            return false;
+        }
+        *snapshot = current_;
+        return true;
+    }
+
+    bool VerifyPackage(const meeting_audio::ApoInstallJournal&,
+        const meeting_audio::ApoInstallJournalDeviceSnapshot&,
+        std::wstring* errorMessage) override {
+        ++verifyCalls;
+        if (packageValid) return true;
+        if (errorMessage != nullptr) *errorMessage = L"fake signature mismatch";
+        return false;
+    }
+
+    bool ApplyIfExpected(const meeting_audio::ApoInstallJournal&,
+        const meeting_audio::ApoInstallJournalDeviceSnapshot& expected,
+        const meeting_audio::ApoInstallJournalOperation& operation,
+        std::wstring* errorMessage) override {
+        ++applyCalls;
+        if (!durableIntentPath.empty()) {
+            meeting_audio::ApoInstallJournal durable;
+            std::wstring loadError;
+            durableIntentObserved =
+                meeting_audio::LoadApoInstallJournal(durableIntentPath,
+                    &durable, &loadError) &&
+                !durable.operations.empty() &&
+                durable.operations[0].state ==
+                    meeting_audio::ApoInstallJournalOperationState::IntentDurable;
+        }
+        if (!SameDevice(expected)) {
+            if (errorMessage != nullptr) *errorMessage = L"device identity changed";
+            return false;
+        }
+        auto& fx = current_.endpointFx;
+        if (fx.keyExists != operation.expectedKeyExists) {
+            if (errorMessage != nullptr) *errorMessage = L"FxProperties key changed";
+            return false;
+        }
+        const auto existing = operation.valueName.empty()
+            ? std::nullopt : FindValue(fx, operation.valueName);
+        if (operation.kind == meeting_audio::ApoInstallJournalOperationKind::SetFxValue ||
+            operation.kind == meeting_audio::ApoInstallJournalOperationKind::DeleteFxValue) {
+            if (!SameValue(existing, operation.expectedCurrent)) {
+                if (errorMessage != nullptr) *errorMessage = L"value changed";
+                return false;
+            }
+        } else if (operation.kind ==
+                meeting_audio::ApoInstallJournalOperationKind::EnsureFxPropertiesKey) {
+            if (fx.keyExists || !fx.values.empty()) return false;
+        } else if (operation.kind ==
+                meeting_audio::ApoInstallJournalOperationKind::RemoveFxPropertiesKeyIfEmpty) {
+            if (!fx.keyExists || !fx.values.empty()) return false;
+        }
+        if (!allowApply) {
+            if (errorMessage != nullptr) *errorMessage = L"fake write failure";
+            return false;
+        }
+
+        switch (operation.kind) {
+        case meeting_audio::ApoInstallJournalOperationKind::EnsureFxPropertiesKey:
+            fx.keyExists = true;
+            break;
+        case meeting_audio::ApoInstallJournalOperationKind::SetFxValue: {
+            const auto found = std::find_if(fx.values.begin(), fx.values.end(),
+                [&operation](const meeting_audio::ApoFxRegistryValue& value) {
+                    return CompareStringOrdinal(value.name.data(),
+                        static_cast<int>(value.name.size()),
+                        operation.valueName.data(),
+                        static_cast<int>(operation.valueName.size()), TRUE) == CSTR_EQUAL;
+                });
+            if (found == fx.values.end()) fx.values.push_back(*operation.desiredValue);
+            else *found = *operation.desiredValue;
+            break;
+        }
+        case meeting_audio::ApoInstallJournalOperationKind::DeleteFxValue: {
+            const auto found = std::find_if(fx.values.begin(), fx.values.end(),
+                [&operation](const meeting_audio::ApoFxRegistryValue& value) {
+                    return CompareStringOrdinal(value.name.data(),
+                        static_cast<int>(value.name.size()),
+                        operation.valueName.data(),
+                        static_cast<int>(operation.valueName.size()), TRUE) == CSTR_EQUAL;
+                });
+            if (found != fx.values.end()) fx.values.erase(found);
+            break;
+        }
+        case meeting_audio::ApoInstallJournalOperationKind::RemoveFxPropertiesKeyIfEmpty:
+            fx.keyExists = false;
+            break;
+        }
+        return true;
+    }
+
+    int applyCalls = 0;
+    int verifyCalls = 0;
+    bool packageValid = true;
+    bool allowApply = true;
+    bool durableIntentObserved = false;
+    std::wstring durableIntentPath;
+
+    void SetCurrentValue(const meeting_audio::ApoFxRegistryValue& value) {
+        const auto found = std::find_if(current_.endpointFx.values.begin(),
+            current_.endpointFx.values.end(), [&value](const auto& existing) {
+                return CompareStringOrdinal(existing.name.data(),
+                    static_cast<int>(existing.name.size()), value.name.data(),
+                    static_cast<int>(value.name.size()), TRUE) == CSTR_EQUAL;
+            });
+        if (found == current_.endpointFx.values.end()) {
+            current_.endpointFx.values.push_back(value);
+        } else {
+            *found = value;
+        }
+    }
+
+private:
+    bool SameDevice(const meeting_audio::ApoInstallJournalDeviceSnapshot& expected) const {
+        return current_.endpointFx.endpointId == expected.endpointFx.endpointId &&
+            current_.endpointFx.endpointGuid == expected.endpointFx.endpointGuid &&
+            current_.endpointInstanceId == expected.endpointInstanceId &&
+            current_.parentInstanceId == expected.parentInstanceId &&
+            current_.componentInstanceId == expected.componentInstanceId &&
+            current_.componentHardwareId == expected.componentHardwareId &&
+            current_.publishedInfPath == expected.publishedInfPath &&
+            current_.driverVersion == expected.driverVersion &&
+            current_.osBuild == expected.osBuild;
+    }
+
+    meeting_audio::ApoInstallJournalDeviceSnapshot current_;
+};
+
 class JournalFiles final {
 public:
     JournalFiles() {
         const auto root = std::filesystem::temp_directory_path();
+        static unsigned int sequence = 0;
         const auto name = L"MeetingAudioNormalizer-ApoJournal-" +
             std::to_wstring(GetCurrentProcessId()) + L"-" +
-            std::to_wstring(GetTickCount64()) + L".bin";
+            std::to_wstring(GetTickCount64()) + L"-" +
+            std::to_wstring(++sequence) + L".bin";
         path_ = (root / name).wstring();
     }
     ~JournalFiles() {
@@ -260,6 +430,167 @@ int RunTests() {
     }
     failures += !Expect(!LoadApoInstallJournal(files.CorruptPath(), &loaded, &error),
         "a corrupted journal is rejected by its checksum");
+
+    auto executeJournal = MakeJournal();
+    auto executeDevice = MakeDeviceSnapshot(executeJournal.originalFx);
+    JournalFiles executeFiles;
+    FakeJournalDeviceStore executeStore(executeDevice);
+    executeStore.durableIntentPath = executeFiles.Path();
+    failures += !Expect(SaveApoInstallJournal(executeFiles.Path(),
+            executeJournal, &error),
+        "an executable transaction starts from a durable prepared journal");
+    const auto executeResult = meeting_audio::ExecuteNextApoInstallJournalOperation(
+        executeFiles.Path(), &executeJournal, executeStore);
+    meeting_audio::ApoInstallJournalDeviceSnapshot executeAfter;
+    const bool executeCaptured = executeStore.Capture(&executeAfter, &error);
+    const auto executeFinalValue = executeCaptured
+        ? FindValue(executeAfter.endpointFx, kEffectValueName) : std::nullopt;
+    failures += !Expect(executeResult.status ==
+            meeting_audio::ApoInstallJournalExecutionStatus::Applied &&
+        executeCaptured && executeStore.durableIntentObserved && executeStore.applyCalls == 1 &&
+        executeStore.verifyCalls == 1 && executeFinalValue.has_value() &&
+        executeFinalValue->data == std::vector<std::uint8_t>({0x30, 0x40}) &&
+        executeJournal.phase == ApoInstallJournalPhase::AppliedPendingValidation,
+        "the executor durably records intent before one write and confirms readback");
+
+    ApoInstallJournal restoreExecutionJournal;
+    JournalFiles restoreExecutionFiles;
+    const bool restoreExecutionPrepared = executeCaptured &&
+        meeting_audio::BuildApoInstallRestoreJournal(executeJournal, executeAfter,
+            L"{DDDDDDDD-1111-2222-3333-444444444444}",
+            &restoreExecutionJournal, &error) &&
+        SaveApoInstallJournal(restoreExecutionFiles.Path(),
+            restoreExecutionJournal, &error);
+    FakeJournalDeviceStore restoreExecutionStore(executeAfter);
+    const auto restoreExecutionResult = restoreExecutionPrepared
+        ? meeting_audio::ExecuteNextApoInstallJournalOperation(
+            restoreExecutionFiles.Path(), &restoreExecutionJournal,
+            restoreExecutionStore)
+        : meeting_audio::ApoInstallJournalExecutionResult{};
+    meeting_audio::ApoInstallJournalDeviceSnapshot restoreExecutionAfter;
+    const bool restoreExecutionCaptured = restoreExecutionStore.Capture(
+        &restoreExecutionAfter, &error);
+    const auto restoredValue = restoreExecutionCaptured
+        ? FindValue(restoreExecutionAfter.endpointFx, kEffectValueName)
+        : std::nullopt;
+    failures += !Expect(restoreExecutionPrepared &&
+        restoreExecutionResult.status ==
+            meeting_audio::ApoInstallJournalExecutionStatus::Applied &&
+        restoreExecutionStore.verifyCalls == 0 && restoreExecutionStore.applyCalls == 1 &&
+        restoreExecutionCaptured && restoredValue.has_value() &&
+        restoredValue->data == std::vector<std::uint8_t>({0x10, 0x20}) &&
+        restoreExecutionJournal.phase == ApoInstallJournalPhase::Restored,
+        "restore execution compare-writes the saved value without requiring the package");
+
+    auto retryJournal = MakeJournal();
+    const auto retryDevice = MakeDeviceSnapshot(retryJournal.originalFx);
+    JournalFiles retryFiles;
+    failures += !Expect(SaveApoInstallJournal(retryFiles.Path(), retryJournal, &error) &&
+        BeginApoInstallJournalOperation(&retryJournal, 0, retryDevice, &error) &&
+        SaveApoInstallJournal(retryFiles.Path(), retryJournal, &error),
+        "a simulated crash can leave a durable intent before the write");
+    FakeJournalDeviceStore retryStore(retryDevice);
+    retryStore.durableIntentPath = retryFiles.Path();
+    const auto retryResult = meeting_audio::ExecuteNextApoInstallJournalOperation(
+        retryFiles.Path(), &retryJournal, retryStore);
+    failures += !Expect(retryResult.status ==
+            meeting_audio::ApoInstallJournalExecutionStatus::Applied &&
+        retryStore.applyCalls == 1 && retryStore.durableIntentObserved,
+        "restart retries an intent only while the exact before value remains current");
+
+    auto recoveredJournal = MakeJournal();
+    const auto recoveredDevice = MakeDeviceSnapshot(recoveredJournal.originalFx);
+    JournalFiles recoveredFiles;
+    failures += !Expect(SaveApoInstallJournal(recoveredFiles.Path(),
+            recoveredJournal, &error) &&
+        BeginApoInstallJournalOperation(&recoveredJournal, 0,
+            recoveredDevice, &error) &&
+        SaveApoInstallJournal(recoveredFiles.Path(), recoveredJournal, &error),
+        "a second simulated crash leaves the same durable intent");
+    FakeJournalDeviceStore recoveredStore(recoveredDevice);
+    recoveredStore.SetCurrentValue(*recoveredJournal.operations[0].desiredValue);
+    const auto recoveredResult = meeting_audio::ExecuteNextApoInstallJournalOperation(
+        recoveredFiles.Path(), &recoveredJournal, recoveredStore);
+    failures += !Expect(recoveredResult.status ==
+            meeting_audio::ApoInstallJournalExecutionStatus::RecoveredApplied &&
+        recoveredStore.applyCalls == 0 &&
+        recoveredJournal.phase == ApoInstallJournalPhase::AppliedPendingValidation,
+        "restart records an already-applied value without repeating the write");
+
+    auto rejectedJournal = MakeJournal();
+    JournalFiles rejectedFiles;
+    failures += !Expect(SaveApoInstallJournal(rejectedFiles.Path(),
+            rejectedJournal, &error),
+        "a package rejection case starts from a durable journal");
+    FakeJournalDeviceStore rejectedStore(
+        MakeDeviceSnapshot(rejectedJournal.originalFx));
+    rejectedStore.packageValid = false;
+    const auto rejectedResult = meeting_audio::ExecuteNextApoInstallJournalOperation(
+        rejectedFiles.Path(), &rejectedJournal, rejectedStore);
+    ApoInstallJournal rejectedDurable;
+    failures += !Expect(rejectedResult.status ==
+            meeting_audio::ApoInstallJournalExecutionStatus::PackageRejected &&
+        rejectedStore.applyCalls == 0 &&
+        LoadApoInstallJournal(rejectedFiles.Path(), &rejectedDurable, &error) &&
+        rejectedDurable.phase == ApoInstallJournalPhase::Conflict,
+        "a rejected package creates a durable conflict and performs no write");
+
+    auto changedValueJournal = MakeJournal();
+    JournalFiles changedValueFiles;
+    failures += !Expect(SaveApoInstallJournal(changedValueFiles.Path(),
+            changedValueJournal, &error),
+        "an external edit case starts from a durable journal");
+    FakeJournalDeviceStore changedValueStore(
+        MakeDeviceSnapshot(changedValueJournal.originalFx));
+    changedValueStore.SetCurrentValue(MakeValue(kEffectValueName, {0x77}));
+    const auto changedValueResult =
+        meeting_audio::ExecuteNextApoInstallJournalOperation(
+            changedValueFiles.Path(), &changedValueJournal, changedValueStore);
+    ApoInstallJournal changedValueDurable;
+    failures += !Expect(changedValueResult.status ==
+            meeting_audio::ApoInstallJournalExecutionStatus::Conflict &&
+        changedValueStore.applyCalls == 0 &&
+        LoadApoInstallJournal(changedValueFiles.Path(), &changedValueDurable, &error) &&
+        changedValueDurable.phase == ApoInstallJournalPhase::Conflict,
+        "an external value edit becomes a durable conflict without overwrite");
+
+    auto failedWriteJournal = MakeJournal();
+    JournalFiles failedWriteFiles;
+    failures += !Expect(SaveApoInstallJournal(failedWriteFiles.Path(),
+            failedWriteJournal, &error),
+        "a failed write case starts from a durable journal");
+    FakeJournalDeviceStore failedWriteStore(
+        MakeDeviceSnapshot(failedWriteJournal.originalFx));
+    failedWriteStore.allowApply = false;
+    const auto failedWriteResult = meeting_audio::ExecuteNextApoInstallJournalOperation(
+        failedWriteFiles.Path(), &failedWriteJournal, failedWriteStore);
+    ApoInstallJournal failedWriteDurable;
+    failures += !Expect(failedWriteResult.status ==
+            meeting_audio::ApoInstallJournalExecutionStatus::PendingRetry &&
+        failedWriteStore.applyCalls == 1 && failedWriteJournal.phase ==
+            ApoInstallJournalPhase::Applying &&
+        failedWriteJournal.operations[0].state ==
+            meeting_audio::ApoInstallJournalOperationState::IntentDurable &&
+        LoadApoInstallJournal(failedWriteFiles.Path(), &failedWriteDurable, &error) &&
+        failedWriteDurable.operations[0].state ==
+            meeting_audio::ApoInstallJournalOperationState::IntentDurable,
+        "an unsuccessful write retains its durable intent for a safe retry");
+
+    auto missingParentJournal = MakeJournal();
+    JournalFiles missingParentFiles;
+    const auto missingParentPath = missingParentFiles.Path() + L"\\missing\\journal.bin";
+    FakeJournalDeviceStore missingParentStore(
+        MakeDeviceSnapshot(missingParentJournal.originalFx));
+    const auto persistenceResult =
+        meeting_audio::ExecuteNextApoInstallJournalOperation(
+            missingParentPath, &missingParentJournal, missingParentStore);
+    failures += !Expect(persistenceResult.status ==
+            meeting_audio::ApoInstallJournalExecutionStatus::PersistenceFailure &&
+        missingParentStore.applyCalls == 0 &&
+        missingParentJournal.phase == ApoInstallJournalPhase::Prepared &&
+        missingParentJournal.operations[0].state ==
+            meeting_audio::ApoInstallJournalOperationState::Planned,
+        "a failed intent flush prevents every device mutation");
 
     return failures;
 }
