@@ -139,7 +139,9 @@ struct ApoDeviceSelectorRow {
 struct ApoDeviceSelectorContext {
     std::vector<ApoDeviceSelectorRow> rows;
     std::vector<std::wstring> selections;
+    std::vector<std::wstring> initialSelections;
     bool initializing = true;
+    bool revertingBlockedCheck = false;
 };
 
 INT_PTR CALLBACK ApoDeviceSelectorDialogProc(
@@ -580,11 +582,44 @@ INT_PTR CALLBACK ApoDeviceSelectorDialogProc(
                     }
                     const auto& row = context->rows[
                         static_cast<std::size_t>(item.lParam)];
+                    const UINT oldStateImage =
+                        (change->uOldState & LVIS_STATEIMAGEMASK) >> 12;
                     const UINT newStateImage =
                         (change->uNewState & LVIS_STATEIMAGEMASK) >> 12;
                     if (row.endpoint.direction == AudioEndpointDirection::Capture ||
-                        (newStateImage == 2 && !row.selectable)) {
+                        !meeting_audio::IsApoEndpointSelectionChangeAllowed(
+                            row.selectable, oldStateImage == 2,
+                            newStateImage == 2)) {
                         return TRUE;
+                    }
+                }
+            } else if (header->code == LVN_ITEMCHANGED &&
+                !context->initializing && !context->revertingBlockedCheck) {
+                const auto* change = reinterpret_cast<const NMLISTVIEW*>(lParam);
+                if ((change->uChanged & LVIF_STATE) != 0 &&
+                    ((change->uOldState ^ change->uNewState) &
+                        LVIS_STATEIMAGEMASK) != 0) {
+                    LVITEMW item{};
+                    item.mask = LVIF_PARAM;
+                    item.iItem = change->iItem;
+                    if (ListView_GetItem(header->hwndFrom, &item) &&
+                        item.lParam >= 0 && static_cast<std::size_t>(item.lParam) <
+                            context->rows.size()) {
+                        const auto& row = context->rows[
+                            static_cast<std::size_t>(item.lParam)];
+                        const UINT oldStateImage =
+                            (change->uOldState & LVIS_STATEIMAGEMASK) >> 12;
+                        const UINT newStateImage =
+                            (change->uNewState & LVIS_STATEIMAGEMASK) >> 12;
+                        if (row.endpoint.direction == AudioEndpointDirection::Capture ||
+                            !meeting_audio::IsApoEndpointSelectionChangeAllowed(
+                                row.selectable, oldStateImage == 2,
+                                newStateImage == 2)) {
+                            context->revertingBlockedCheck = true;
+                            ListView_SetCheckState(header->hwndFrom, change->iItem,
+                                oldStateImage == 2);
+                            context->revertingBlockedCheck = false;
+                        }
                     }
                 }
             } else if (header->code == NM_CUSTOMDRAW) {
@@ -613,6 +648,7 @@ INT_PTR CALLBACK ApoDeviceSelectorDialogProc(
         switch (LOWORD(wParam)) {
         case IDOK: {
             HWND list = GetDlgItem(dialog, IDC_APO_DEVICE_LIST);
+            const auto initialSelections = context->initialSelections;
             context->selections.clear();
             for (int itemIndex = 0;
                  itemIndex < ListView_GetItemCount(list);
@@ -626,7 +662,10 @@ INT_PTR CALLBACK ApoDeviceSelectorDialogProc(
                 }
                 const auto& row = context->rows[static_cast<std::size_t>(item.lParam)];
                 if (row.endpoint.direction == AudioEndpointDirection::Playback &&
-                    ListView_GetCheckState(list, itemIndex)) {
+                    ListView_GetCheckState(list, itemIndex) &&
+                    (row.selectable || std::find(initialSelections.begin(),
+                        initialSelections.end(), row.endpoint.id) !=
+                            initialSelections.end())) {
                     context->selections.push_back(row.endpoint.id);
                 }
             }
@@ -1694,6 +1733,7 @@ void GuiApp::ShowApoDeviceSelector() {
 
     ApoDeviceSelectorContext context;
     context.selections = apoSelectedRenderEndpointIds_;
+    context.initialSelections = context.selections;
     std::unordered_set<std::wstring> enumeratedEndpointIds;
     context.rows.reserve(endpoints.size() + context.selections.size());
     for (auto& endpoint : endpoints) {

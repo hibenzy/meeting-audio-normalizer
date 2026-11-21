@@ -21,6 +21,11 @@ enum class ApoInstallPreflightStatus {
     InvalidFxProperties,
 };
 
+inline constexpr bool IsApoEndpointSelectionChangeAllowed(
+    bool selectable, bool wasSelected, bool willBeSelected) noexcept {
+    return !willBeSelected || wasSelected || selectable;
+}
+
 enum class ApoGlobalRegistrationStatus {
     NotRegistered,
     RegistrationIncomplete,

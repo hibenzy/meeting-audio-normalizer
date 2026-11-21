@@ -52,11 +52,19 @@ int main() {
     using meeting_audio::ApoInstallPreflightStatus;
     using meeting_audio::ClassifyApoGlobalRegistrationSnapshot;
     using meeting_audio::ClassifyApoEndpointFxSnapshot;
+    using meeting_audio::IsApoEndpointSelectionChangeAllowed;
     constexpr wchar_t kLegacySfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},5";
     constexpr wchar_t kCompositeMfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},14";
     constexpr wchar_t kLegacyEfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7";
     constexpr wchar_t kCompositeEfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},15";
     int failures = 0;
+
+    failures += !Expect(!IsApoEndpointSelectionChangeAllowed(false, false, true),
+        "a blocked endpoint cannot be newly selected");
+    failures += !Expect(IsApoEndpointSelectionChangeAllowed(false, true, false),
+        "a previously selected blocked endpoint can still be cleared");
+    failures += !Expect(IsApoEndpointSelectionChangeAllowed(true, false, true),
+        "a selectable endpoint can be selected");
 
     ApoGlobalRegistrationSnapshot globalRegistration;
     failures += !Expect(ClassifyApoGlobalRegistrationSnapshot(globalRegistration) ==
