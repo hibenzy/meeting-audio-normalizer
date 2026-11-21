@@ -21,6 +21,27 @@ constexpr wchar_t kLegacyEfxValueName[] =
     L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7";
 constexpr wchar_t kCompositeEfxValueName[] =
     L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},15";
+constexpr std::array<std::wstring_view, 12> kPlaybackEffectValueNames = {
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},1",
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},2",
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},5",
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},6",
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7",
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},11",
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},12",
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},13",
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},14",
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},15",
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},19",
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},20",
+};
+constexpr std::array<std::wstring_view, 5> kCompositePlaybackEffectValueNames = {
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},13",
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},14",
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},15",
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},19",
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},20",
+};
 constexpr wchar_t kProductApoFriendlyName[] =
     L"Meeting Audio Normalizer system gain";
 constexpr wchar_t kProductComRegistryPath[] =
@@ -151,18 +172,36 @@ bool ParseMultiStringValue(const ApoFxRegistryValue& value,
     return true;
 }
 
+bool SameRegistryName(std::wstring_view left, std::wstring_view right) {
+    return CompareStringOrdinal(left.data(), static_cast<int>(left.size()),
+        right.data(), static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
+}
+
 bool IsRelevantValueName(std::wstring_view name) {
-    return CompareStringOrdinal(name.data(), static_cast<int>(name.size()),
-        kLegacyEfxValueName, -1, TRUE) == CSTR_EQUAL ||
-        CompareStringOrdinal(name.data(), static_cast<int>(name.size()),
-        kCompositeEfxValueName, -1, TRUE) == CSTR_EQUAL;
+    return std::any_of(kPlaybackEffectValueNames.begin(),
+        kPlaybackEffectValueNames.end(), [name](std::wstring_view candidate) {
+            return SameRegistryName(name, candidate);
+        });
+}
+
+bool IsCompositeEffectValueName(std::wstring_view name) {
+    return std::any_of(kCompositePlaybackEffectValueNames.begin(),
+        kCompositePlaybackEffectValueNames.end(), [name](std::wstring_view candidate) {
+            return SameRegistryName(name, candidate);
+        });
+}
+
+bool IsEndpointEffectValueName(std::wstring_view name) {
+    return SameRegistryName(name, kLegacyEfxValueName) ||
+        SameRegistryName(name, kCompositeEfxValueName);
 }
 
 bool ParseRelevantValue(const ApoFxRegistryValue& value,
     std::vector<std::wstring>* clsids) {
-    if (value.type == REG_SZ) return ParseStringValue(value, clsids);
-    if (value.type == REG_MULTI_SZ) return ParseMultiStringValue(value, clsids);
-    return false;
+    if (IsCompositeEffectValueName(value.name)) {
+        return value.type == REG_MULTI_SZ && ParseMultiStringValue(value, clsids);
+    }
+    return value.type == REG_SZ && ParseStringValue(value, clsids);
 }
 
 bool ReadAllValues(HKEY key, std::vector<ApoFxRegistryValue>* values,
@@ -335,44 +374,53 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
         return result;
     }
 
-    std::vector<std::wstring> legacyClsids;
-    std::vector<std::wstring> compositeClsids;
-    bool sawLegacy = false;
-    bool sawComposite = false;
+    std::vector<std::wstring> endpointEffectClsids;
+    std::vector<std::wstring> seenPropertyNames;
     for (const auto& value : snapshot.values) {
         if (!IsRelevantValueName(value.name)) continue;
-        const bool isLegacy = CompareStringOrdinal(value.name.data(),
-            static_cast<int>(value.name.size()), kLegacyEfxValueName, -1, TRUE) == CSTR_EQUAL;
-        auto& destination = isLegacy ? legacyClsids : compositeClsids;
-        bool& seen = isLegacy ? sawLegacy : sawComposite;
-        if (seen || !ParseRelevantValue(value, &destination)) {
+        const bool duplicateName = std::any_of(seenPropertyNames.begin(),
+            seenPropertyNames.end(), [&value](const std::wstring& seenName) {
+                return SameRegistryName(value.name, seenName);
+            });
+        std::vector<std::wstring> propertyClsids;
+        if (duplicateName || !ParseRelevantValue(value, &propertyClsids)) {
             result.status = ApoInstallPreflightStatus::InvalidFxProperties;
-            result.reason = L"The EFX properties contain duplicate names or an unsupported/malformed CLSID value.";
+            result.reason = L"The playback effect properties contain duplicate names or an unsupported/malformed CLSID value.";
             return result;
         }
-        seen = true;
+        seenPropertyNames.push_back(value.name);
+        result.referencedClsids.insert(result.referencedClsids.end(),
+            propertyClsids.begin(), propertyClsids.end());
+        if (IsEndpointEffectValueName(value.name)) {
+            endpointEffectClsids.insert(endpointEffectClsids.end(),
+                propertyClsids.begin(), propertyClsids.end());
+        }
     }
 
-    result.referencedClsids.reserve(legacyClsids.size() + compositeClsids.size());
-    result.referencedClsids.insert(result.referencedClsids.end(),
-        legacyClsids.begin(), legacyClsids.end());
-    result.referencedClsids.insert(result.referencedClsids.end(),
-        compositeClsids.begin(), compositeClsids.end());
-
     const std::wstring legacyR6 = UpperInvariant(kLegacyR6SystemGainApoClsid);
-    const auto referencesLegacyR6 = [&legacyR6](const std::vector<std::wstring>& clsids) {
-        return std::any_of(clsids.begin(), clsids.end(),
-            [&legacyR6](const std::wstring& clsid) { return UpperInvariant(clsid) == legacyR6; });
-    };
-    if (referencesLegacyR6(legacyClsids) || referencesLegacyR6(compositeClsids)) {
+    const bool referencesLegacyR6 = std::any_of(result.referencedClsids.begin(),
+        result.referencedClsids.end(), [&legacyR6](const std::wstring& clsid) {
+            return UpperInvariant(clsid) == legacyR6;
+        });
+    if (referencesLegacyR6) {
         result.status = ApoInstallPreflightStatus::LegacyR6ReferenceNeedsRecovery;
         result.reason = L"The endpoint effect chain still references the legacy R6 APO CLSID; installation is blocked until its effect-chain baseline is recovered.";
         return result;
     }
 
     const std::wstring productClsid = UpperInvariant(ClsidString(CLSID_SystemGainApo));
-    const std::size_t productReferenceCount = static_cast<std::size_t>(
-        std::count_if(result.referencedClsids.begin(), result.referencedClsids.end(),
+    const auto countProductReferences = [&productClsid](
+        const std::vector<std::wstring>& clsids) {
+        return static_cast<std::size_t>(
+            std::count_if(clsids.begin(), clsids.end(),
+                [&productClsid](const std::wstring& clsid) {
+                    return UpperInvariant(clsid) == productClsid;
+                }));
+    };
+    const std::size_t productReferenceCount = countProductReferences(
+        result.referencedClsids);
+    const std::size_t endpointProductReferenceCount = static_cast<std::size_t>(
+        std::count_if(endpointEffectClsids.begin(), endpointEffectClsids.end(),
             [&productClsid](const std::wstring& clsid) {
                 return UpperInvariant(clsid) == productClsid;
             }));
@@ -383,13 +431,18 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
         });
     if (hasUnvalidatedReference) {
         result.status = ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation;
-        result.reason = L"The endpoint effect chain contains an APO alongside this product whose coexistence has not been validated.";
+        result.reason = L"The endpoint effect chain contains an APO whose coexistence has not been validated.";
         return result;
     }
 
     if (productReferenceCount == 1) {
-        result.status = ApoInstallPreflightStatus::ProductApoReferenceFound;
-        result.reason = L"The endpoint effect chain references this product APO; verify package ownership and runtime state before changing it.";
+        if (endpointProductReferenceCount == 1) {
+            result.status = ApoInstallPreflightStatus::ProductApoReferenceFound;
+            result.reason = L"The endpoint effect slot references this product APO; verify package ownership and runtime state before changing it.";
+            return result;
+        }
+        result.status = ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation;
+        result.reason = L"The product APO is not referenced exactly once in the endpoint effect slot; verify the effect-chain layout before enabling compensation.";
         return result;
     }
 
@@ -401,12 +454,12 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
 
     if (!result.referencedClsids.empty()) {
         result.status = ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation;
-        result.reason = L"The endpoint has an existing EFX chain without a validated coexistence profile.";
+        result.reason = L"The endpoint has existing playback effects without a validated coexistence profile.";
         return result;
     }
 
     result.status = ApoInstallPreflightStatus::ReadyForPackage;
-    result.reason = L"No existing EFX APO reference was found; package and device-family checks are still required.";
+    result.reason = L"No existing playback APO reference was found; package and device-family checks are still required.";
     return result;
 }
 

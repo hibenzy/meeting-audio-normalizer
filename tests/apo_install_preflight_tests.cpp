@@ -52,6 +52,8 @@ int main() {
     using meeting_audio::ApoInstallPreflightStatus;
     using meeting_audio::ClassifyApoGlobalRegistrationSnapshot;
     using meeting_audio::ClassifyApoEndpointFxSnapshot;
+    constexpr wchar_t kLegacySfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},5";
+    constexpr wchar_t kCompositeMfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},14";
     constexpr wchar_t kLegacyEfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7";
     constexpr wchar_t kCompositeEfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},15";
     int failures = 0;
@@ -81,7 +83,7 @@ int main() {
     auto snapshot = EmptySnapshot();
     failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
         ApoInstallPreflightStatus::ReadyForPackage,
-        "an empty EFX chain is eligible for later package checks");
+        "empty playback effect slots are eligible for later package checks");
 
     snapshot.keyExists = false;
     failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
@@ -107,6 +109,13 @@ int main() {
         "a stale R6 CLSID in legacy EFX also requires recovery");
 
     snapshot = EmptySnapshot();
+    snapshot.values.push_back(MakeStringValue(kLegacySfx, REG_SZ,
+        {meeting_audio::kLegacyR6SystemGainApoClsid}));
+    failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
+        ApoInstallPreflightStatus::LegacyR6ReferenceNeedsRecovery,
+        "a stale R6 CLSID in a stream effect slot also requires recovery");
+
+    snapshot = EmptySnapshot();
     snapshot.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,
         {L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}"}));
     failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
@@ -118,6 +127,29 @@ int main() {
     failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
         ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation,
         "an unvalidated APO alongside the product keeps compensation locked");
+
+    snapshot = EmptySnapshot();
+    snapshot.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,
+        {L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}"}));
+    snapshot.values.push_back(MakeStringValue(kLegacySfx, REG_SZ,
+        {L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"}));
+    failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
+        ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation,
+        "an unvalidated stream APO alongside the product keeps compensation locked");
+
+    snapshot = EmptySnapshot();
+    snapshot.values.push_back(MakeStringValue(kCompositeMfx, REG_MULTI_SZ,
+        {L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"}));
+    failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
+        ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation,
+        "a mode effect is included in playback-chain preflight");
+
+    snapshot = EmptySnapshot();
+    snapshot.values.push_back(MakeStringValue(kLegacySfx, REG_SZ,
+        {L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}"}));
+    failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
+        ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation,
+        "the product APO is not accepted when installed in the stream slot");
 
     snapshot = EmptySnapshot();
     snapshot.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,
@@ -147,6 +179,15 @@ int main() {
     failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
         ApoInstallPreflightStatus::InvalidFxProperties,
         "an unsupported registry value type is rejected");
+
+    snapshot = EmptySnapshot();
+    snapshot.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,
+        {L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"}));
+    snapshot.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,
+        {L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"}));
+    failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
+        ApoInstallPreflightStatus::InvalidFxProperties,
+        "a duplicated playback property name is rejected");
 
     snapshot = EmptySnapshot();
     snapshot.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,

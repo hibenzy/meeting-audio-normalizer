@@ -1383,7 +1383,7 @@ void GuiApp::RefreshApoPreflightStatus(bool force) {
     } else {
         switch (apoPreflight_.status) {
             case ApoInstallPreflightStatus::ReadyForPackage:
-                endpointStatus = L"端点：EFX 无已知 APO；本产品尚未安装。";
+                endpointStatus = L"端点：播放效果链无已知 APO；本产品尚未安装。";
                 break;
             case ApoInstallPreflightStatus::ProductApoReferenceFound:
                 endpointStatus = L"端点：本产品 APO 已在效果链中。";
