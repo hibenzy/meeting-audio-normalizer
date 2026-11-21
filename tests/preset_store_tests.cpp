@@ -34,6 +34,9 @@ int main() {
     expected.correctionSpeedDbPerSecond = 3.5f;
     expected.maxCorrectionMagnitudeDb = 24.0f;
     expected.controlIntervalMs = 175;
+    expected.apoCompensationEnabled = true;
+    expected.maxApoGainDb = 8.0f;
+    expected.outputEndpointId = L"{0.0.0.00000000}.{test-endpoint-id}";
     expected.voiceBand = {true, 800, 5000};
     expected.processPath = L"C:\\Program Files\\Meeting App\\meeting.exe";
     expected.windowX = 120;
@@ -57,6 +60,9 @@ int main() {
     assert(std::abs(actual.correctionSpeedDbPerSecond - expected.correctionSpeedDbPerSecond) < 0.001f);
     assert(std::abs(actual.maxCorrectionMagnitudeDb - expected.maxCorrectionMagnitudeDb) < 0.001f);
     assert(actual.controlIntervalMs == expected.controlIntervalMs);
+    assert(actual.apoCompensationEnabled == expected.apoCompensationEnabled);
+    assert(std::abs(actual.maxApoGainDb - expected.maxApoGainDb) < 0.001f);
+    assert(actual.outputEndpointId == expected.outputEndpointId);
     assert(actual.voiceBand.enabled == expected.voiceBand.enabled);
     assert(actual.voiceBand.lowHz == expected.voiceBand.lowHz);
     assert(actual.voiceBand.highHz == expected.voiceBand.highHz);
@@ -82,6 +88,9 @@ int main() {
     assert(std::abs(legacyPreset.correctionSpeedDbPerSecond - 9.0f) < 0.001f);
     assert(std::abs(legacyPreset.maxCorrectionMagnitudeDb - 36.0f) < 0.001f);
     assert(legacyPreset.controlIntervalMs == 200);
+    assert(!legacyPreset.apoCompensationEnabled);
+    assert(std::abs(legacyPreset.maxApoGainDb - 6.0f) < 0.001f);
+    assert(legacyPreset.outputEndpointId.empty());
     assert(std::abs(legacyPreset.silenceGateDbfs - (-72.0f)) < 0.001f);
     assert(legacyPreset.uiScalePercent == 100);
     assert(!legacyPreset.voiceBand.enabled);
@@ -94,6 +103,18 @@ int main() {
         invalid << "silence_gate_dbfs=-20\n";
     }
     meeting_audio::Preset invalidPreset;
+    assert(!meeting_audio::LoadPreset(path.c_str(), &invalidPreset, &error));
+
+    {
+        std::ofstream invalidApoGain(path, std::ios::trunc);
+        invalidApoGain << "max_apo_gain_db=13\n";
+    }
+    assert(!meeting_audio::LoadPreset(path.c_str(), &invalidPreset, &error));
+
+    {
+        std::ofstream invalidApoFlag(path, std::ios::trunc);
+        invalidApoFlag << "apo_compensation_enabled=2\n";
+    }
     assert(!meeting_audio::LoadPreset(path.c_str(), &invalidPreset, &error));
 
     {

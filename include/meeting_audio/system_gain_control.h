@@ -26,6 +26,7 @@ struct SystemGainEndpointMeasurement {
     std::uint64_t sequence = 0;
     bool hasSample = false;
     bool silent = true;
+    bool rmsWindowValid = false;
     bool momentaryLufsValid = false;
 };
 

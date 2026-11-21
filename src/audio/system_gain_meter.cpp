@@ -91,6 +91,7 @@ bool SystemGainMeter::Initialize(std::uint32_t sampleRate,
         highPassFilters_.resize(channelCount);
         channelWeights_.assign(channelCount, 1.0);
         momentaryEnergies_.assign(static_cast<std::size_t>(windowFrames), 0.0);
+        rmsEnergies_.assign(static_cast<std::size_t>(windowFrames), 0.0);
 
         const auto shelf = MakeHighShelf(sampleRate);
         const auto highPass = MakeHighPass(sampleRate);
@@ -126,9 +127,13 @@ void SystemGainMeter::Reset() noexcept {
     highPassFilters_.clear();
     channelWeights_.clear();
     momentaryEnergies_.clear();
+    rmsEnergies_.clear();
     nextEnergyIndex_ = 0;
     energyCount_ = 0;
     energySum_ = 0.0;
+    nextRmsEnergyIndex_ = 0;
+    rmsEnergyCount_ = 0;
+    rmsEnergySum_ = 0.0;
     initialized_ = false;
 }
 
@@ -147,6 +152,7 @@ SystemGainMeasurement SystemGainMeter::Analyze(
     double peak = 0.0;
     for (std::uint32_t frame = 0; frame < frameCount; ++frame) {
         double frameLoudnessEnergy = 0.0;
+        double frameRmsEnergy = 0.0;
         const std::size_t frameOffset =
             static_cast<std::size_t>(frame) * channelCount_;
         for (std::uint32_t channel = 0; channel < channelCount_; ++channel) {
@@ -156,6 +162,7 @@ SystemGainMeasurement SystemGainMeter::Analyze(
                 sample = 0.0;
             }
             sumSquares += sample * sample;
+            frameRmsEnergy += sample * sample;
             peak = (std::max)(peak, std::abs(sample));
 
             const double filtered = Filter(highPassFilters_[channel],
@@ -171,10 +178,26 @@ SystemGainMeasurement SystemGainMeter::Analyze(
         momentaryEnergies_[nextEnergyIndex_] = frameLoudnessEnergy;
         energySum_ += frameLoudnessEnergy;
         nextEnergyIndex_ = (nextEnergyIndex_ + 1) % momentaryEnergies_.size();
+
+        if (rmsEnergyCount_ == rmsEnergies_.size()) {
+            rmsEnergySum_ -= rmsEnergies_[nextRmsEnergyIndex_];
+        } else {
+            ++rmsEnergyCount_;
+        }
+        const double meanFrameEnergy = frameRmsEnergy / channelCount_;
+        rmsEnergies_[nextRmsEnergyIndex_] = meanFrameEnergy;
+        rmsEnergySum_ += meanFrameEnergy;
+        nextRmsEnergyIndex_ = (nextRmsEnergyIndex_ + 1) % rmsEnergies_.size();
     }
 
     const double sampleCount = static_cast<double>(frameCount) * channelCount_;
     result.rmsDbfs = LinearToDb(std::sqrt(sumSquares / sampleCount));
+    if (rmsEnergyCount_ == rmsEnergies_.size()) {
+        const double meanRmsEnergy = (std::max)(0.0,
+            rmsEnergySum_ / static_cast<double>(rmsEnergyCount_));
+        result.rmsDbfs = LinearToDb(std::sqrt(meanRmsEnergy));
+        result.rmsWindowValid = true;
+    }
     result.peakDbfs = LinearToDb(peak);
     result.silent = result.rmsDbfs <= -96.0f && result.peakDbfs <= -96.0f;
 

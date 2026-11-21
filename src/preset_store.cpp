@@ -60,7 +60,7 @@ bool SavePreset(const std::wstring& path, const Preset& preset, std::wstring* er
         SetError(errorMessage, L"无法写入设置文件");
         return false;
     }
-    output << "version=9\n"
+    output << "version=10\n"
            << "system_volume_percent=" << preset.systemVolumePercent << "\n"
            << "session_volume_percent=" << preset.sessionVolumePercent << "\n"
            << "target_dbfs=" << preset.targetDbfs << "\n"
@@ -71,6 +71,9 @@ bool SavePreset(const std::wstring& path, const Preset& preset, std::wstring* er
            << "correction_speed_db_per_second=" << preset.correctionSpeedDbPerSecond << "\n"
            << "max_correction_magnitude_db=" << preset.maxCorrectionMagnitudeDb << "\n"
            << "control_interval_ms=" << preset.controlIntervalMs << "\n"
+           << "apo_compensation_enabled=" << (preset.apoCompensationEnabled ? 1 : 0) << "\n"
+           << "max_apo_gain_db=" << preset.maxApoGainDb << "\n"
+           << "output_endpoint_id=" << ToUtf8(preset.outputEndpointId) << "\n"
            << "voice_band_enabled=" << (preset.voiceBand.enabled ? 1 : 0) << "\n"
            << "voice_band_low_hz=" << preset.voiceBand.lowHz << "\n"
            << "voice_band_high_hz=" << preset.voiceBand.highHz << "\n"
@@ -132,6 +135,20 @@ bool LoadPreset(const std::wstring& path, Preset* preset, std::wstring* errorMes
             if (!ParseFloat(value, &loaded.maxCorrectionMagnitudeDb)) { SetError(errorMessage, L"最大调整量设置值无效"); return false; }
         } else if (key == L"control_interval_ms") {
             if (!ParseInt(value, &loaded.controlIntervalMs)) { SetError(errorMessage, L"检测间隔设置值无效"); return false; }
+        } else if (key == L"apo_compensation_enabled") {
+            int enabled = 0;
+            if (!ParseInt(value, &enabled) || (enabled != 0 && enabled != 1)) {
+                SetError(errorMessage, L"APO 补偿开关设置值无效");
+                return false;
+            }
+            loaded.apoCompensationEnabled = enabled != 0;
+        } else if (key == L"max_apo_gain_db") {
+            if (!ParseFloat(value, &loaded.maxApoGainDb)) {
+                SetError(errorMessage, L"APO 增益上限设置值无效");
+                return false;
+            }
+        } else if (key == L"output_endpoint_id") {
+            loaded.outputEndpointId = value;
         } else if (key == L"voice_band_enabled") {
             int enabled = 0;
             if (!ParseInt(value, &enabled) || (enabled != 0 && enabled != 1)) {
@@ -201,6 +218,10 @@ bool LoadPreset(const std::wstring& path, Preset* preset, std::wstring* errorMes
     }
     if (loaded.controlIntervalMs < 50 || loaded.controlIntervalMs > 500) {
         SetError(errorMessage, L"设置文件中的检测间隔超出允许范围（50-500 ms）");
+        return false;
+    }
+    if (loaded.maxApoGainDb < 1.0f || loaded.maxApoGainDb > 12.0f) {
+        SetError(errorMessage, L"设置文件中的 APO 增益上限超出允许范围（1-12 dB）");
         return false;
     }
     if (loaded.voiceBand.lowHz < 50 || loaded.voiceBand.highHz > 20000 ||

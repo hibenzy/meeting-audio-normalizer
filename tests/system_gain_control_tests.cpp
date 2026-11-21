@@ -192,6 +192,7 @@ int wmain(int argc, wchar_t* argv[]) {
     endpointAMeasurement.momentaryLufs = -30.0f;
     endpointAMeasurement.frames = 480;
     endpointAMeasurement.silent = false;
+    endpointAMeasurement.rmsWindowValid = true;
     endpointAMeasurement.momentaryLufsValid = true;
     controller.PublishEndpointMeasurement(endpointSlot, endpointAMeasurement);
     meeting_audio::SystemGainEndpointMeasurement endpointBMeasurement;
@@ -199,6 +200,7 @@ int wmain(int argc, wchar_t* argv[]) {
     endpointBMeasurement.momentaryLufs = -10.0f;
     endpointBMeasurement.frames = 480;
     endpointBMeasurement.silent = false;
+    endpointBMeasurement.rmsWindowValid = true;
     endpointBMeasurement.momentaryLufsValid = true;
     controller.PublishEndpointMeasurement(otherEndpointSlot, endpointBMeasurement);
 
@@ -229,7 +231,8 @@ int wmain(int argc, wchar_t* argv[]) {
             &otherEndpointProcessCount) || otherEndpointProcessCount != 1 ||
         !observer.ReadEndpointMeasurement(L"{render-endpoint-a}",
             &readEndpointA) || !readEndpointA.hasSample || readEndpointA.silent ||
-        !readEndpointA.momentaryLufsValid || readEndpointA.sequence != 1 ||
+        !readEndpointA.rmsWindowValid || !readEndpointA.momentaryLufsValid ||
+        readEndpointA.sequence != 1 ||
         std::abs(readEndpointA.rmsDbfs + 32.0f) > 0.0001f ||
         std::abs(readEndpointA.momentaryLufs + 30.0f) > 0.0001f ||
         !observer.ReadEndpointMeasurement(L"{RENDER-ENDPOINT-B}",

@@ -563,17 +563,28 @@ int wmain(int argc, wchar_t** argv) {
     meeting_audio::SystemGainSnapshot snapshot;
     meeting_audio::SystemGainEndpointMeasurement measurement;
     const bool outputValid = outputProperty.u32BufferFlags == BUFFER_VALID &&
-        Near(samples.back(), 0.1f * std::pow(10.0f, 6.0f / 20.0f)) &&
+        Near(samples.back(), 0.1f * std::pow(10.0f, 3.0f / 20.0f)) &&
         control.Read(&snapshot) && snapshot.enabled &&
         snapshot.apoProcessCount > 0 &&
         control.ReadEndpointProcessCount(kTestEndpointId,
             &snapshot.apoProcessCount) && snapshot.apoProcessCount == 1 &&
-        Near(snapshot.appliedGainDb, 6.0f);
+        Near(snapshot.appliedGainDb, 3.0f);
     const bool measurementValid = control.ReadEndpointMeasurement(
             kTestEndpointId, &measurement) && measurement.hasSample &&
         !measurement.silent && measurement.frames == 48000 &&
         Near(measurement.rmsDbfs, -20.0f, 0.02f) &&
+        measurement.rmsWindowValid &&
         measurement.momentaryLufsValid;
+
+    for (float& sample : samples) {
+        sample = 0.1f;
+    }
+    realtime->APOProcess(1, inputProperties, 1, outputProperties);
+    meeting_audio::SystemGainSnapshot attackSnapshot;
+    const bool attackRateValid =
+        Near(samples.back(), 0.1f * std::pow(10.0f, 6.0f / 20.0f)) &&
+        control.Read(&attackSnapshot) &&
+        Near(attackSnapshot.appliedGainDb, 6.0f);
 
     std::vector<float> splitInput(48000 * 2, 0.1f);
     std::vector<float> splitOutput(48000 * 2, 0.0f);
@@ -607,12 +618,22 @@ int wmain(int argc, wchar_t** argv) {
             sample = 0.1f;
         }
         realtime->APOProcess(1, inputProperties, 1, outputProperties);
+        const bool firstReleaseBlockValid =
+            Near(samples.front(),
+                0.1f * std::pow(10.0f, -6.0f / 20.0f), 0.0001f) &&
+            Near(samples.back(),
+                0.1f * std::pow(10.0f, -3.0f / 20.0f), 0.0001f);
+        for (float& sample : samples) {
+            sample = 0.1f;
+        }
+        realtime->APOProcess(1, inputProperties, 1, outputProperties);
+        restoreValid = firstReleaseBlockValid;
     }
     meeting_audio::SystemGainSnapshot restoreSnapshot;
     restoreValid = restoreValid &&
         outputProperty.u32BufferFlags == BUFFER_VALID &&
         Near(samples.front(),
-            0.1f * std::pow(10.0f, -6.0f / 20.0f), 0.0001f) &&
+            0.1f * std::pow(10.0f, -3.0f / 20.0f), 0.0001f) &&
         Near(samples.back(), 0.1f) &&
         control.Read(&restoreSnapshot) && !restoreSnapshot.enabled &&
         Near(restoreSnapshot.appliedGainDb, 0.0f);
@@ -640,7 +661,7 @@ int wmain(int argc, wchar_t** argv) {
     const HRESULT unloadResult = canUnloadNow();
     FreeLibrary(module);
 
-    if (!outputValid || !measurementValid || !splitBufferValid || !attenuationValid ||
+    if (!outputValid || !measurementValid || !attackRateValid || !splitBufferValid || !attenuationValid ||
         !restoreValid || !limiterValid || unloadResult != S_OK) {
         std::cerr << "APO did not apply positive/negative gain, restore to "
                      "unity, limit output peaks, publish pre-gain measurement, "

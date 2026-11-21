@@ -23,9 +23,24 @@ struct AudioSessionInfo {
     bool muted = false;
 };
 
+struct AudioEndpointInfo {
+    std::wstring id;
+    std::wstring friendlyName;
+    DWORD state = 0;
+    bool defaultConsole = false;
+    bool defaultCommunications = false;
+};
+
+bool EnumerateRenderEndpoints(
+    std::vector<AudioEndpointInfo>* endpoints,
+    std::wstring* errorMessage);
+
 class SessionManager {
 public:
     bool Refresh(std::wstring* errorMessage);
+    bool RefreshForEndpoint(
+        const std::wstring& endpointId,
+        std::wstring* errorMessage);
     bool SetSessionVolume(
         std::size_t index,
         float scalar,
@@ -58,6 +73,7 @@ public:
     bool SetEndpointVolume(float scalar, std::wstring* errorMessage);
 
     const std::vector<AudioSessionInfo>& sessions() const { return sessions_; }
+    const std::wstring& endpointId() const { return endpointId_; }
 
 private:
     static std::wstring ProcessPath(DWORD processId);
@@ -65,6 +81,7 @@ private:
 
     Microsoft::WRL::ComPtr<IMMDevice> device_;
     Microsoft::WRL::ComPtr<IAudioSessionManager2> sessionManager_;
+    std::wstring endpointId_;
     std::vector<AudioSessionInfo> sessions_;
 };
 

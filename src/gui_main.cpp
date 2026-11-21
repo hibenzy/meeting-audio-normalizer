@@ -4,6 +4,7 @@
 #include "meeting_audio/process_tracker.h"
 #include "meeting_audio/preset_store.h"
 #include "meeting_audio/session_manager.h"
+#include "meeting_audio/system_gain_control.h"
 #include "meeting_audio/version.h"
 #include "gui_resources.h"
 
@@ -74,6 +75,9 @@ constexpr UINT ID_DIAGNOSTICS = 1021;
 constexpr UINT ID_AUTOSTART = 1022;
 constexpr UINT ID_UI_SCALE = 1023;
 constexpr UINT ID_VOICE_BAND_SETTINGS = 1024;
+constexpr UINT ID_OUTPUT_ENDPOINT = 1025;
+constexpr UINT ID_APO_COMPENSATION = 1026;
+constexpr UINT ID_APO_GAIN_LIMIT = 1027;
 constexpr UINT ID_TRAY_OPEN = 2001;
 constexpr UINT ID_TRAY_START = 2002;
 constexpr UINT ID_TRAY_STOP = 2003;
@@ -81,7 +85,16 @@ constexpr UINT ID_TRAY_EXIT = 2004;
 constexpr UINT ID_TRAY_ABOUT = 2005;
 constexpr UINT ID_TRAY_GUIDE = 2006;
 
+bool NeedsSeparateOutputEndpointRow(int logicalClientWidth) {
+    const int right = std::max(kWindowMargin + 1,
+        logicalClientWidth - kWindowMargin);
+    const int refreshX = std::max(100, right - 60);
+    const int outputComboX = std::max(380, refreshX - 245);
+    return refreshX - outputComboX - 10 < 80;
+}
+
 using meeting_audio::AudioSessionInfo;
+using meeting_audio::AudioEndpointInfo;
 using meeting_audio::AudioStats;
 using meeting_audio::FeedbackControllerConfig;
 using meeting_audio::LoopbackCapture;
@@ -90,6 +103,10 @@ using meeting_audio::ProcessRecord;
 using meeting_audio::ProcessTracker;
 using meeting_audio::SessionManager;
 using meeting_audio::SessionVolumeObservation;
+using meeting_audio::SystemGainCallbackWatchdog;
+using meeting_audio::SystemGainControl;
+using meeting_audio::SystemGainEndpointMeasurement;
+using meeting_audio::SystemGainSnapshot;
 using meeting_audio::TargetMetric;
 using meeting_audio::VoiceBandSettings;
 
@@ -111,7 +128,10 @@ struct RuntimeNormalizationSettings {
     float silenceGateDbfs = -72.0f;
     float correctionSpeedDbPerSecond = 9.0f;
     float maxCorrectionMagnitudeDb = 36.0f;
+    float maxApoGainDb = 6.0f;
     int controlIntervalMs = 200;
+    bool apoCompensationEnabled = false;
+    std::wstring outputEndpointId;
     VoiceBandSettings voiceBand;
 };
 
@@ -131,6 +151,7 @@ struct UiSnapshot {
     float probeLufs = -96.0f;
     bool probeLufsValid = false;
     std::wstring state = L"等待选择会议应用";
+    std::wstring apoStatus;
     std::wstring error;
 };
 
@@ -227,6 +248,7 @@ private:
     int MaximumUiScalePercent(bool advanced) const;
     void SetUiScale(int percent);
     void RefreshTargets(bool announce = true);
+    void RefreshOutputEndpoints(bool preserveSelection = true);
     void UpdateSelectedTargetInfo();
     void UpdateDiagnostics();
     void UpdateUi();
@@ -284,8 +306,11 @@ private:
     HINSTANCE instance_ = nullptr;
     HWND window_ = nullptr;
     HWND sessionCombo_ = nullptr;
+    HWND outputEndpointCombo_ = nullptr;
     HWND titleLabel_ = nullptr;
     HWND targetAppNameLabel_ = nullptr;
+    HWND outputEndpointNameLabel_ = nullptr;
+    HWND apoCompensationCheck_ = nullptr;
     HWND controlModeLabel_ = nullptr;
     HWND targetSlider_ = nullptr;
     HWND targetMetricCombo_ = nullptr;
@@ -298,11 +323,14 @@ private:
     HWND maxCorrectionValueLabel_ = nullptr;
     HWND controlIntervalSlider_ = nullptr;
     HWND controlIntervalValueLabel_ = nullptr;
+    HWND apoGainLimitSlider_ = nullptr;
+    HWND apoGainLimitValueLabel_ = nullptr;
     HWND systemVolumeNameLabel_ = nullptr;
     HWND sessionVolumeNameLabel_ = nullptr;
     HWND correctionSpeedNameLabel_ = nullptr;
     HWND maxCorrectionNameLabel_ = nullptr;
     HWND controlIntervalNameLabel_ = nullptr;
+    HWND apoGainLimitNameLabel_ = nullptr;
     HWND explanationLabel1_ = nullptr;
     HWND explanationLabel2_ = nullptr;
     HWND explanationLabel3_ = nullptr;
@@ -338,6 +366,7 @@ private:
     bool advancedVisible_ = false;
     bool diagnosticsVisible_ = false;
     bool startHidden_ = false;
+    bool refreshingEndpoints_ = false;
     std::wstring preferredProcessPath_;
     int visualizationLeft_ = kVisualizationLeft;
     int visualizationRight_ = kVisualizationRight;
@@ -345,6 +374,7 @@ private:
     int visualizationBottom_ = 650;
     NOTIFYICONDATAW trayIcon_{};
     std::vector<Target> targets_;
+    std::vector<AudioEndpointInfo> outputEndpoints_;
     std::thread worker_;
     std::thread probeWorker_;
     std::atomic_bool stopRequested_{false};
@@ -391,6 +421,7 @@ std::wstring DefaultQuickGuideText() {
     return L"在应用工作状态下（有声音时），将系统音量调整合适。\r\n"
            L"依次点“刷新”、“检测3秒并设置目标”、“开始均衡”。\r\n"
            L"之后也可以更改“目标控制音量”调整。\r\n"
+           L"“播放设备”选择应用实际输出。APO 补偿需要设备已安装本程序 APO；当前开发分支尚无设备安装器，未检测到回调时保持 0 dB，且会影响该设备的所有声音。\r\n"
            L"停止均衡后，可以重新执行上述操作。";
 }
 
@@ -519,7 +550,9 @@ bool GuiApp::Create() {
 
     UpdateDpi();
     CreateControls();
+    RefreshOutputEndpoints(false);
     LoadOrCreateSettings();
+    ApplyRuntimeSliderChanges();
     AddTrayIcon();
     RefreshTargets();
     if (!startupSettingsStatus_.empty()) {
@@ -564,10 +597,13 @@ int GuiApp::MaximumUiScalePercent(bool advanced) const {
         const int logicalWidth = MulDiv(clientWidth, USER_DEFAULT_SCREEN_DPI * 100,
             static_cast<int>(dpi_) * percent);
         const bool narrowLayout = logicalWidth < 762;
+        const int extraLayoutHeight = (narrowLayout ? 38 : 0) +
+            (NeedsSeparateOutputEndpointRow(logicalWidth) ? 38 : 0);
         const int requiredHeight = !advanced ? 360
             : (narrowLayout
-                ? (diagnosticsVisible_ ? 610 : 562)
-                : (diagnosticsVisible_ ? 578 : 530)) +
+                ? (diagnosticsVisible_ ? 648 : 600)
+                : (diagnosticsVisible_ ? 616 : 568)) +
+                extraLayoutHeight +
                 (quickGuideVisible_ ? 24 : 0);
         const int logicalHeight = MulDiv(availableClientHeight,
             USER_DEFAULT_SCREEN_DPI * 100, static_cast<int>(dpi_) * percent);
@@ -672,6 +708,11 @@ void GuiApp::CreateControls() {
         WS_CHILD | WS_VISIBLE | WS_VSCROLL | CBS_DROPDOWNLIST,
         Scale(100), Scale(48), Scale(585), Scale(160), window_,
         reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_SESSION)), instance_, nullptr);
+    outputEndpointNameLabel_ = label(L"播放设备", 390, 52, 60, 22);
+    outputEndpointCombo_ = CreateWindowW(L"COMBOBOX", nullptr,
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | CBS_DROPDOWNLIST,
+        Scale(455), Scale(48), Scale(235), Scale(160), window_,
+        reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_OUTPUT_ENDPOINT)), instance_, nullptr);
 
     auto slider = [&](int id, int minimum, int maximum, int position,
                       int x, int y, int width) {
@@ -702,6 +743,12 @@ void GuiApp::CreateControls() {
     advancedButton_ = CreateWindowW(L"BUTTON", L"显示高级设置",
         WS_CHILD | WS_VISIBLE, Scale(282), Scale(116), Scale(108), Scale(28),
         window_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_ADVANCED)), instance_, nullptr);
+    apoCompensationCheck_ = CreateWindowW(L"BUTTON",
+        L"会话到顶后补偿（该设备的所有声音）",
+        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+        Scale(20), Scale(118), Scale(255), Scale(24), window_,
+        reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_APO_COMPENSATION)),
+        instance_, nullptr);
 
     systemVolumeNameLabel_ = label(L"系统音量", 20, 154, 110, 22);
     systemVolumeSlider_ = slider(ID_SYSTEM_VOLUME, 0, 100, 100, 140, 146, 560);
@@ -720,6 +767,9 @@ void GuiApp::CreateControls() {
     controlIntervalNameLabel_ = label(L"检测间隔", 20, 306, 110, 22);
     controlIntervalSlider_ = slider(ID_CONTROL_INTERVAL, 50, 500, 200, 140, 298, 560);
     controlIntervalValueLabel_ = label(L"200 ms", 710, 306, 65, 22);
+    apoGainLimitNameLabel_ = label(L"APO 增益上限", 20, 344, 110, 22);
+    apoGainLimitSlider_ = slider(ID_APO_GAIN_LIMIT, 1, 12, 6, 140, 336, 560);
+    apoGainLimitValueLabel_ = label(L"+6 dB", 710, 344, 65, 22);
     explanationLabel1_ = label(L"RMS dBFS 反应快；Momentary LUFS 更接近听感，约需 400 ms。目标控制音量是要达到的音量标准。", 20, 342, 740, 22);
     explanationLabel2_ = label(L"系统音量影响所有程序；目标会话音量只设置选定程序及其子进程，并作为均衡基线。", 20, 364, 740, 22);
     explanationLabel3_ = label(L"调整速度 = 每秒最大 dB 变化；最大调整量 = 相对基线的累计上下限。", 20, 386, 740, 22);
@@ -789,18 +839,19 @@ void GuiApp::RecreateFonts() {
 }
 
 void GuiApp::ApplyFontsToControls() {
-    for (HWND control : {sessionCombo_, targetMetricCombo_, targetSlider_, systemVolumeSlider_, sessionVolumeSlider_,
-                         correctionSpeedSlider_, maxCorrectionSlider_, controlIntervalSlider_,
+    for (HWND control : {sessionCombo_, outputEndpointCombo_, targetMetricCombo_, targetSlider_, systemVolumeSlider_, sessionVolumeSlider_,
+                         correctionSpeedSlider_, maxCorrectionSlider_, controlIntervalSlider_, apoGainLimitSlider_,
                          startButton_, probeButton_, stopButton_, applySettingsButton_, advancedButton_,
-                         voiceBandSettingsButton_,
+                         voiceBandSettingsButton_, apoCompensationCheck_,
                          saveSettingsButton_, restoreSettingsButton_, refreshButton_,
                          diagnosticsButton_,
-                         autoStartCheck_, titleLabel_, targetAppNameLabel_,
+                         autoStartCheck_, titleLabel_, targetAppNameLabel_, outputEndpointNameLabel_,
                          uiScaleNameLabel_, uiScaleCombo_,
                          controlModeLabel_,
                          targetLevelNameLabel_, targetValueLabel_,
                          systemVolumeValueLabel_, sessionVolumeValueLabel_,
-                         correctionSpeedValueLabel_, maxCorrectionValueLabel_, controlIntervalValueLabel_}) {
+                         correctionSpeedValueLabel_, maxCorrectionValueLabel_, controlIntervalValueLabel_,
+                         apoGainLimitNameLabel_, apoGainLimitValueLabel_}) {
         if (control != nullptr) {
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
         }
@@ -826,10 +877,24 @@ void GuiApp::LayoutControls() {
     const int right = std::max(kWindowMargin + 1, clientWidth - kWindowMargin);
     const int valueX = std::max(0, right - kValueLabelWidth);
     const bool narrowLayout = clientWidth < 762;
+    const bool separateOutputEndpointRow =
+        NeedsSeparateOutputEndpointRow(clientWidth);
+    const int outputRowOffset = separateOutputEndpointRow ? 38 : 0;
+    const int advancedRowOffset = outputRowOffset + (narrowLayout ? 38 : 0);
     const int sliderX = 140;
     const int sliderWidth = std::max(1, valueX - sliderX - 10);
     const int refreshWidth = 60;
     const int refreshX = std::max(100, right - refreshWidth);
+    const int outputComboX = separateOutputEndpointRow
+        ? 100 : std::max(380, refreshX - 245);
+    const int outputLabelX = separateOutputEndpointRow
+        ? kWindowMargin : outputComboX - 65;
+    const int outputComboWidth = separateOutputEndpointRow
+        ? std::max(80, right - outputComboX)
+        : std::max(80, refreshX - outputComboX - 10);
+    const int appComboWidth = separateOutputEndpointRow
+        ? std::max(100, refreshX - 10 - 100)
+        : std::max(100, outputLabelX - 10 - 100);
     const int targetSliderX = narrowLayout ? 140 : 400;
     const int targetSliderWidth = narrowLayout
         ? std::max(1, std::min(130, valueX - targetSliderX - 10))
@@ -850,43 +915,57 @@ void GuiApp::LayoutControls() {
 
     place(titleLabel_, 20, 14, 280, 26, true);
     place(targetAppNameLabel_, 20, 52, 70, 22, true);
-    place(sessionCombo_, 100, 48, std::max(80, refreshX - 10 - 100), 160, true);
-    place(controlModeLabel_, kWindowMargin, 86, 70, 22, true);
-    place(targetMetricCombo_, 100, 82, narrowLayout ? 160 : 175, 120, true);
+    place(sessionCombo_, 100, 48, appComboWidth, 160, true);
+    place(outputEndpointNameLabel_, outputLabelX,
+        separateOutputEndpointRow ? 86 : 52, 70, 22, true);
+    place(outputEndpointCombo_, outputComboX,
+        separateOutputEndpointRow ? 82 : 48, outputComboWidth, 160, true);
+    place(controlModeLabel_, kWindowMargin, 86 + outputRowOffset, 70, 22, true);
+    place(targetMetricCombo_, 100, 82 + outputRowOffset,
+        narrowLayout ? 160 : 175, 120, true);
     place(targetLevelNameLabel_, narrowLayout ? kWindowMargin : 285,
-        narrowLayout ? 116 : 86, 110, 22, true);
-    place(targetSlider_, targetSliderX, narrowLayout ? 108 : 78, targetSliderWidth, 32, true);
-    place(targetValueLabel_, valueX, 86, kValueLabelWidth, 22, true);
-    place(advancedButton_, 282, 116, 108, 28, true);
+        (narrowLayout ? 116 : 86) + outputRowOffset, 110, 22, true);
+    place(targetSlider_, targetSliderX,
+        (narrowLayout ? 108 : 78) + outputRowOffset,
+        targetSliderWidth, 32, true);
+    place(targetValueLabel_, valueX,
+        (narrowLayout ? 116 : 86) + outputRowOffset, kValueLabelWidth, 22, true);
+    place(apoCompensationCheck_, kWindowMargin,
+        (narrowLayout ? 150 : 118) + outputRowOffset, 255, 24, true);
+    place(advancedButton_, 282,
+        (narrowLayout ? 150 : 116) + outputRowOffset, 108, 28, true);
 
     const bool showAdvanced = advancedVisible_;
     const bool compactAdvanced = showAdvanced && clientHeight < 900;
-    place(systemVolumeNameLabel_, kWindowMargin, 154, 110, 22, showAdvanced);
-    place(systemVolumeSlider_, sliderX, 146, sliderWidth, 32, showAdvanced);
-    place(systemVolumeValueLabel_, valueX, 154, kValueLabelWidth, 22, showAdvanced);
-    place(sessionVolumeNameLabel_, kWindowMargin, 192, 110, 22, showAdvanced);
-    place(sessionVolumeSlider_, sliderX, 184, sliderWidth, 32, showAdvanced);
-    place(sessionVolumeValueLabel_, valueX, 192, kValueLabelWidth, 22, showAdvanced);
-    place(correctionSpeedNameLabel_, kWindowMargin, 230, 110, 22, showAdvanced);
-    place(correctionSpeedSlider_, sliderX, 222, sliderWidth, 32, showAdvanced);
-    place(correctionSpeedValueLabel_, valueX, 230, kValueLabelWidth, 22, showAdvanced);
-    place(maxCorrectionNameLabel_, kWindowMargin, 268, 110, 22, showAdvanced);
-    place(maxCorrectionSlider_, sliderX, 260, sliderWidth, 32, showAdvanced);
-    place(maxCorrectionValueLabel_, valueX, 268, kValueLabelWidth, 22, showAdvanced);
-    place(controlIntervalNameLabel_, kWindowMargin, 306, 110, 22, showAdvanced);
-    place(controlIntervalSlider_, sliderX, 298, sliderWidth, 32, showAdvanced);
-    place(controlIntervalValueLabel_, valueX, 306, kValueLabelWidth, 22, showAdvanced);
+    place(systemVolumeNameLabel_, kWindowMargin, 154 + advancedRowOffset, 110, 22, showAdvanced);
+    place(systemVolumeSlider_, sliderX, 146 + advancedRowOffset, sliderWidth, 32, showAdvanced);
+    place(systemVolumeValueLabel_, valueX, 154 + advancedRowOffset, kValueLabelWidth, 22, showAdvanced);
+    place(sessionVolumeNameLabel_, kWindowMargin, 192 + advancedRowOffset, 110, 22, showAdvanced);
+    place(sessionVolumeSlider_, sliderX, 184 + advancedRowOffset, sliderWidth, 32, showAdvanced);
+    place(sessionVolumeValueLabel_, valueX, 192 + advancedRowOffset, kValueLabelWidth, 22, showAdvanced);
+    place(correctionSpeedNameLabel_, kWindowMargin, 230 + advancedRowOffset, 110, 22, showAdvanced);
+    place(correctionSpeedSlider_, sliderX, 222 + advancedRowOffset, sliderWidth, 32, showAdvanced);
+    place(correctionSpeedValueLabel_, valueX, 230 + advancedRowOffset, kValueLabelWidth, 22, showAdvanced);
+    place(maxCorrectionNameLabel_, kWindowMargin, 268 + advancedRowOffset, 110, 22, showAdvanced);
+    place(maxCorrectionSlider_, sliderX, 260 + advancedRowOffset, sliderWidth, 32, showAdvanced);
+    place(maxCorrectionValueLabel_, valueX, 268 + advancedRowOffset, kValueLabelWidth, 22, showAdvanced);
+    place(controlIntervalNameLabel_, kWindowMargin, 306 + advancedRowOffset, 110, 22, showAdvanced);
+    place(controlIntervalSlider_, sliderX, 298 + advancedRowOffset, sliderWidth, 32, showAdvanced);
+    place(controlIntervalValueLabel_, valueX, 306 + advancedRowOffset, kValueLabelWidth, 22, showAdvanced);
+    place(apoGainLimitNameLabel_, kWindowMargin, 344 + advancedRowOffset, 110, 22, showAdvanced);
+    place(apoGainLimitSlider_, sliderX, 336 + advancedRowOffset, sliderWidth, 32, showAdvanced);
+    place(apoGainLimitValueLabel_, valueX, 344 + advancedRowOffset, kValueLabelWidth, 22, showAdvanced);
 
     const int explanationWidth = right - kWindowMargin;
     const bool showAdvancedExplanation = showAdvanced && !compactAdvanced;
-    place(explanationLabel1_, kWindowMargin, 342, explanationWidth, 22, showAdvancedExplanation);
-    place(explanationLabel2_, kWindowMargin, 366, explanationWidth, 22, showAdvancedExplanation);
-    place(explanationLabel3_, kWindowMargin, 390, explanationWidth, 22, showAdvancedExplanation);
-    place(explanationLabel4_, kWindowMargin, 414, explanationWidth, 22, showAdvancedExplanation);
-    const int minimumAdvancedClientHeight = narrowLayout ? 610 : 578;
+    place(explanationLabel1_, kWindowMargin, 380 + advancedRowOffset, explanationWidth, 22, showAdvancedExplanation);
+    place(explanationLabel2_, kWindowMargin, 404 + advancedRowOffset, explanationWidth, 22, showAdvancedExplanation);
+    place(explanationLabel3_, kWindowMargin, 428 + advancedRowOffset, explanationWidth, 22, showAdvancedExplanation);
+    place(explanationLabel4_, kWindowMargin, 452 + advancedRowOffset, explanationWidth, 22, showAdvancedExplanation);
+    const int minimumAdvancedClientHeight = (narrowLayout ? 648 : 616) + advancedRowOffset;
     const bool showAutoStart = showAdvanced &&
         clientHeight >= (diagnosticsVisible_ ? minimumAdvancedClientHeight : minimumAdvancedClientHeight - 48);
-    const int preferenceRowY = compactAdvanced ? 342 : 440;
+    const int preferenceRowY = (compactAdvanced ? 380 : 478) + advancedRowOffset;
     const int uiScaleComboWidth = 90;
     const int uiScaleComboX = std::max(kWindowMargin + 65, right - uiScaleComboWidth);
     const int uiScaleLabelX = uiScaleComboX - 68;
@@ -898,8 +977,9 @@ void GuiApp::LayoutControls() {
     place(uiScaleCombo_, uiScaleComboX, preferenceRowY - 4,
         uiScaleComboWidth, 120, showAdvanced);
 
-    const int primaryY = showAdvanced ? (compactAdvanced ? 378 : 472)
-        : (narrowLayout ? 154 : 116);
+    const int primaryY = showAdvanced
+        ? (compactAdvanced ? 416 : 510) + advancedRowOffset
+        : (narrowLayout ? 192 : 154) + outputRowOffset;
     place(applySettingsButton_, kWindowMargin, primaryY, 82, 28, true);
     place(saveSettingsButton_, kWindowMargin + 87, primaryY, 82, 28, true);
     place(restoreSettingsButton_, kWindowMargin + 174, primaryY, 82, 28, true);
@@ -915,9 +995,12 @@ void GuiApp::LayoutControls() {
     place(refreshButton_, refreshX, 48, refreshWidth, 26, true);
 
     const int minimumVisualizationTop = actionY + 28 + 12;
-    const int visualizationTopLogical = std::max(minimumVisualizationTop, showAdvanced
-        ? (compactAdvanced ? (narrowLayout ? 450 : 418) : (narrowLayout ? 548 : 512))
-        : (narrowLayout ? 224 : 170));
+    const int visualizationBase = showAdvanced
+        ? (compactAdvanced ? (narrowLayout ? 488 : 456) : (narrowLayout ? 586 : 550)) +
+            advancedRowOffset
+        : (narrowLayout ? 262 : 194) + outputRowOffset;
+    const int visualizationTopLogical = std::max(
+        minimumVisualizationTop, visualizationBase);
     visualizationTop_ = Scale(visualizationTopLogical);
     const int statusHeight = compactAdvanced && !quickGuideVisible_ ? 48 : 72;
     const int selectionHeight = compactAdvanced ? 32 : 42;
@@ -996,8 +1079,11 @@ void GuiApp::SetAdvancedVisibility(bool visible) {
             const int workHeight = Logical(workArea.bottom - workArea.top);
             const bool narrow = workWidth < 800;
             const int requiredHeight = (narrow
-                ? (diagnosticsVisible_ ? 650 : 600)
-                : (diagnosticsVisible_ ? 620 : 570)) + (quickGuideVisible_ ? 24 : 0);
+                ? (diagnosticsVisible_ ? 688 : 638)
+                : (diagnosticsVisible_ ? 658 : 608)) +
+                (narrow ? 38 : 0) +
+                (NeedsSeparateOutputEndpointRow(workWidth) ? 38 : 0) +
+                (quickGuideVisible_ ? 24 : 0);
             if (workHeight < requiredHeight) {
                 SetStatus(L"当前显示器可用空间不足，无法展开高级设置；请提高分辨率或缩小显示缩放。");
                 return;
@@ -1105,14 +1191,92 @@ bool GuiApp::SetAutoStartEnabled(bool enabled) const {
     return SUCCEEDED(result);
 }
 
+void GuiApp::RefreshOutputEndpoints(bool preserveSelection) {
+    if (outputEndpointCombo_ == nullptr || refreshingEndpoints_) {
+        return;
+    }
+    refreshingEndpoints_ = true;
+
+    std::wstring previousId;
+    const int previousSelection = static_cast<int>(SendMessageW(
+        outputEndpointCombo_, CB_GETCURSEL, 0, 0));
+    if (preserveSelection && previousSelection >= 0) {
+        const LRESULT endpointIndex = SendMessageW(
+            outputEndpointCombo_, CB_GETITEMDATA, previousSelection, 0);
+        if (endpointIndex >= 0 &&
+            endpointIndex < static_cast<LRESULT>(outputEndpoints_.size())) {
+            previousId = outputEndpoints_[static_cast<std::size_t>(endpointIndex)].id;
+        }
+    }
+
+    std::vector<AudioEndpointInfo> endpoints;
+    std::wstring error;
+    if (!meeting_audio::EnumerateRenderEndpoints(&endpoints, &error)) {
+        outputEndpoints_.clear();
+        SendMessageW(outputEndpointCombo_, CB_RESETCONTENT, 0, 0);
+        refreshingEndpoints_ = false;
+        if (!error.empty()) {
+            SetStatus(L"读取播放设备失败：" + error);
+        }
+        return;
+    }
+
+    outputEndpoints_ = std::move(endpoints);
+    SendMessageW(outputEndpointCombo_, CB_RESETCONTENT, 0, 0);
+    SendMessageW(outputEndpointCombo_, CB_SETDROPPEDWIDTH, 360, 0);
+    int preferredSelection = -1;
+    int defaultSelection = -1;
+    int firstActiveSelection = -1;
+    for (std::size_t index = 0; index < outputEndpoints_.size(); ++index) {
+        const auto& endpoint = outputEndpoints_[index];
+        if ((endpoint.state & DEVICE_STATE_ACTIVE) == 0) {
+            continue;
+        }
+        std::wstring label = endpoint.friendlyName;
+        if (endpoint.defaultConsole) {
+            label += L"（默认）";
+        } else if (endpoint.defaultCommunications) {
+            label += L"（默认通信）";
+        }
+        const LRESULT item = SendMessageW(outputEndpointCombo_, CB_ADDSTRING,
+            0, reinterpret_cast<LPARAM>(label.c_str()));
+        if (item == CB_ERR || item == CB_ERRSPACE) {
+            continue;
+        }
+        SendMessageW(outputEndpointCombo_, CB_SETITEMDATA, item,
+            static_cast<LPARAM>(index));
+        if (firstActiveSelection < 0) {
+            firstActiveSelection = static_cast<int>(item);
+        }
+        if (endpoint.id == previousId) {
+            preferredSelection = static_cast<int>(item);
+        }
+        if (endpoint.defaultConsole) {
+            defaultSelection = static_cast<int>(item);
+        }
+    }
+
+    const int selected = preferredSelection >= 0 ? preferredSelection
+        : defaultSelection >= 0 ? defaultSelection : firstActiveSelection;
+    if (selected >= 0) {
+        SendMessageW(outputEndpointCombo_, CB_SETCURSEL, selected, 0);
+    }
+    refreshingEndpoints_ = false;
+    if (selected < 0) {
+        SetStatus(L"没有可用的播放设备；APO 补偿保持关闭。");
+    }
+}
+
 void GuiApp::RefreshTargets(bool announce) {
+    RefreshOutputEndpoints(true);
     if (running_ || probeRunning_) {
         return;
     }
     const auto previousTargets = targets_;
     SessionManager manager;
     std::wstring error;
-    if (!manager.Refresh(&error)) {
+    const auto outputSettings = GetRuntimeNormalizationSettings();
+    if (!manager.RefreshForEndpoint(outputSettings.outputEndpointId, &error)) {
         SetStatus(L"无法读取音频会话: " + error);
         return;
     }
@@ -1318,7 +1482,11 @@ void GuiApp::UpdateUi() {
     if (quickGuideVisible_) {
         SetWindowTextW(statusLabel_, kQuickGuidePromptText);
     } else {
-        SetStatus(snapshot.error.empty() ? snapshot.state : snapshot.error);
+        std::wstring status = snapshot.error.empty() ? snapshot.state : snapshot.error;
+        if (snapshot.running && !snapshot.apoStatus.empty()) {
+            status += L"\n" + snapshot.apoStatus;
+        }
+        SetStatus(status);
     }
     UpdateTrayStatus(snapshot);
     RECT visualizationRect{
@@ -1371,11 +1539,14 @@ void GuiApp::ApplyProbeResult(UiSnapshot* snapshot) {
 
 void GuiApp::SetControlState(bool running) {
     const bool busy = running || probeRunning_;
-    if (startButton_ != nullptr) EnableWindow(startButton_, !busy && !targets_.empty());
+    if (startButton_ != nullptr) EnableWindow(startButton_,
+        !busy && !targets_.empty() && !outputEndpoints_.empty());
     if (probeButton_ != nullptr) EnableWindow(probeButton_, !busy && !targets_.empty());
     if (advancedButton_ != nullptr) EnableWindow(advancedButton_, true);
     if (stopButton_ != nullptr) EnableWindow(stopButton_, running);
     if (sessionCombo_ != nullptr) EnableWindow(sessionCombo_, !busy);
+    if (outputEndpointCombo_ != nullptr) EnableWindow(outputEndpointCombo_, !busy);
+    if (apoCompensationCheck_ != nullptr) EnableWindow(apoCompensationCheck_, !busy);
     if (targetSlider_ != nullptr) EnableWindow(targetSlider_, true);
     if (targetMetricCombo_ != nullptr) EnableWindow(targetMetricCombo_, !probeRunning_);
     if (systemVolumeSlider_ != nullptr) EnableWindow(systemVolumeSlider_, true);
@@ -1486,6 +1657,10 @@ void GuiApp::ApplySettings() {
         SetStatus(L"请先选择会议应用");
         return;
     }
+    RuntimeNormalizationSettings runtimeSettings;
+    if (!ReadRuntimeNormalizationSettings(&runtimeSettings)) {
+        return;
+    }
 
     int systemPercent = 0;
     int sessionPercent = 0;
@@ -1503,7 +1678,7 @@ void GuiApp::ApplySettings() {
     SessionManager manager;
     ProcessTracker tracker;
     std::wstring error;
-    if (!manager.Refresh(&error)) {
+    if (!manager.RefreshForEndpoint(runtimeSettings.outputEndpointId, &error)) {
         SetStatus(L"应用设置失败：" + error);
         return;
     }
@@ -1531,7 +1706,8 @@ void GuiApp::ApplySettings() {
 void GuiApp::ApplyVolumeSliderChanges(HWND changedSlider) {
     SessionManager manager;
     std::wstring error;
-    if (!manager.Refresh(&error)) {
+    const auto runtimeSettings = GetRuntimeNormalizationSettings();
+    if (!manager.RefreshForEndpoint(runtimeSettings.outputEndpointId, &error)) {
         SetStatus(L"设置音量失败：" + error);
         return;
     }
@@ -1591,6 +1767,21 @@ bool GuiApp::ReadSettingsFromControls(meeting_audio::Preset* settings) {
     settings->correctionSpeedDbPerSecond = correctionSpeed;
     settings->maxCorrectionMagnitudeDb = maxCorrection;
     settings->controlIntervalMs = controlInterval;
+    settings->maxApoGainDb = static_cast<float>(SendMessageW(
+        apoGainLimitSlider_, TBM_GETPOS, 0, 0));
+    settings->apoCompensationEnabled = SendMessageW(
+        apoCompensationCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const int outputSelection = static_cast<int>(SendMessageW(
+        outputEndpointCombo_, CB_GETCURSEL, 0, 0));
+    if (outputSelection >= 0) {
+        const LRESULT endpointIndex = SendMessageW(
+            outputEndpointCombo_, CB_GETITEMDATA, outputSelection, 0);
+        if (endpointIndex >= 0 &&
+            endpointIndex < static_cast<LRESULT>(outputEndpoints_.size())) {
+            settings->outputEndpointId = outputEndpoints_[
+                static_cast<std::size_t>(endpointIndex)].id;
+        }
+    }
     settings->targetMetric = ReadTargetMetric();
     settings->voiceBand = voiceBandSettings_;
     settings->uiScalePercent = uiScalePercent_;
@@ -1681,6 +1872,25 @@ void GuiApp::ApplySettingsToControls(const meeting_audio::Preset& settings) {
     SendMessageW(maxCorrectionSlider_, TBM_SETPOS, TRUE,
         static_cast<int>(std::lround(settings.maxCorrectionMagnitudeDb)));
     SendMessageW(controlIntervalSlider_, TBM_SETPOS, TRUE, settings.controlIntervalMs);
+    SendMessageW(apoGainLimitSlider_, TBM_SETPOS, TRUE,
+        static_cast<int>(std::lround(settings.maxApoGainDb)));
+    SendMessageW(apoCompensationCheck_, BM_SETCHECK,
+        settings.apoCompensationEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
+    if (!settings.outputEndpointId.empty()) {
+        const int count = static_cast<int>(SendMessageW(
+            outputEndpointCombo_, CB_GETCOUNT, 0, 0));
+        for (int item = 0; item < count; ++item) {
+            const LRESULT endpointIndex = SendMessageW(
+                outputEndpointCombo_, CB_GETITEMDATA, item, 0);
+            if (endpointIndex >= 0 &&
+                endpointIndex < static_cast<LRESULT>(outputEndpoints_.size()) &&
+                outputEndpoints_[static_cast<std::size_t>(endpointIndex)].id ==
+                    settings.outputEndpointId) {
+                SendMessageW(outputEndpointCombo_, CB_SETCURSEL, item, 0);
+                break;
+            }
+        }
+    }
     rmsTargetSliderPosition_ = static_cast<int>(std::lround(settings.targetDbfs * 10.0f));
     lufsTargetSliderPosition_ = static_cast<int>(std::lround(settings.targetLufs * 10.0f));
     SendMessageW(targetMetricCombo_, CB_SETCURSEL,
@@ -1858,6 +2068,25 @@ bool GuiApp::ReadRuntimeNormalizationSettings(
     settings->correctionSpeedDbPerSecond = correctionSpeed;
     settings->maxCorrectionMagnitudeDb = maxCorrection;
     settings->controlIntervalMs = controlInterval;
+    settings->maxApoGainDb = static_cast<float>(SendMessageW(
+        apoGainLimitSlider_, TBM_GETPOS, 0, 0));
+    settings->apoCompensationEnabled = SendMessageW(
+        apoCompensationCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const int outputSelection = static_cast<int>(SendMessageW(
+        outputEndpointCombo_, CB_GETCURSEL, 0, 0));
+    if (outputSelection < 0) {
+        SetStatus(L"请选择一个可用的播放设备。");
+        return false;
+    }
+    const LRESULT endpointIndex = SendMessageW(
+        outputEndpointCombo_, CB_GETITEMDATA, outputSelection, 0);
+    if (endpointIndex < 0 ||
+        endpointIndex >= static_cast<LRESULT>(outputEndpoints_.size())) {
+        SetStatus(L"当前播放设备已不可用，请刷新设备列表后重试。");
+        return false;
+    }
+    settings->outputEndpointId = outputEndpoints_[
+        static_cast<std::size_t>(endpointIndex)].id;
     {
         std::lock_guard lock(runtimeSettingsMutex_);
         settings->silenceGateDbfs = runtimeSettings_.silenceGateDbfs;
@@ -1883,11 +2112,13 @@ void GuiApp::ApplyRuntimeSliderChanges() {
     const wchar_t* unit = settings.targetMetric == TargetMetric::MomentaryLufs
         ? L"LUFS" : L"dBFS";
     SetStatus(std::format(
-        L"已即时应用均衡设置：目标控制音量 {:.1f} {}，调整速度 {:.1f} dB/s，最大调整量 ±{:.0f} dB，检测间隔 {} ms。",
+        L"已即时应用设置：目标 {:.1f} {}，速度 {:.1f} dB/s，会话最大调整 ±{:.0f} dB，APO {}（上限 +{:.0f} dB），检测间隔 {} ms。",
         settings.targetLevel,
         unit,
         settings.correctionSpeedDbPerSecond,
         settings.maxCorrectionMagnitudeDb,
+        settings.apoCompensationEnabled ? L"补偿已启用" : L"补偿已关闭",
+        settings.maxApoGainDb,
         settings.controlIntervalMs));
 }
 
@@ -1946,6 +2177,10 @@ void GuiApp::UpdateSliderLabels() {
     if (controlIntervalSlider_ != nullptr) {
         const int interval = static_cast<int>(SendMessageW(controlIntervalSlider_, TBM_GETPOS, 0, 0));
         SetWindowTextW(controlIntervalValueLabel_, std::format(L"{} ms", interval).c_str());
+    }
+    if (apoGainLimitSlider_ != nullptr) {
+        const int gainLimit = static_cast<int>(SendMessageW(apoGainLimitSlider_, TBM_GETPOS, 0, 0));
+        SetWindowTextW(apoGainLimitValueLabel_, std::format(L"+{} dB", gainLimit).c_str());
     }
 }
 
@@ -2516,7 +2751,7 @@ void GuiApp::WorkerMain(
     SessionManager manager;
     ProcessTracker tracker;
     std::wstring error;
-    if (!manager.Refresh(&error)) {
+    if (!manager.RefreshForEndpoint(initialSettings.outputEndpointId, &error)) {
         std::lock_guard lock(snapshotMutex_);
         snapshot_.error = L"无法读取音频会话: " + error;
         snapshot_.running = false;
@@ -2525,9 +2760,40 @@ void GuiApp::WorkerMain(
         PostMessageW(window_, WM_APP_STATE, 0, 0);
         return;
     }
+    const std::wstring endpointId = manager.endpointId();
+    SystemGainControl apoControl;
+    bool apoControlReady = false;
+    std::wstring apoControlError;
+    SystemGainCallbackWatchdog apoCallbackWatchdog;
+    SystemGainCallbackWatchdog apoMeasurementWatchdog;
+    if (initialSettings.apoCompensationEnabled) {
+        if (apoControl.Open(SystemGainControl::kDefaultMappingName, true,
+                &apoControlError) &&
+            apoControl.AcquireEndpointControl(endpointId, &apoControlError) &&
+            apoControl.SetTargetGainDb(0.0f) && apoControl.SetEnabled(true)) {
+            apoControlReady = true;
+            std::uint64_t processCount = 0;
+            if (apoControl.ReadEndpointProcessCount(endpointId, &processCount)) {
+                apoCallbackWatchdog.Reset(processCount);
+            }
+            SystemGainEndpointMeasurement baselineMeasurement;
+            if (apoControl.ReadEndpointMeasurement(
+                    endpointId, &baselineMeasurement)) {
+                apoMeasurementWatchdog.Reset(baselineMeasurement.sequence);
+            }
+        } else {
+            if (apoControlError.empty()) {
+                apoControlError = L"APO 控制通道初始化失败";
+            }
+            apoControl.ReleaseEndpointControl();
+            apoControl.Close();
+        }
+    }
 
     auto BuildFeedbackConfig = [](const RuntimeNormalizationSettings& settings) {
         FeedbackControllerConfig config;
+        config.apoCompensationEnabled = settings.apoCompensationEnabled;
+        config.maxApoCompensationDb = settings.maxApoGainDb;
         config.targetMetric = settings.targetMetric;
         config.silenceGateDbfs = settings.silenceGateDbfs;
         if (settings.targetMetric == TargetMetric::MomentaryLufs) {
@@ -2585,6 +2851,17 @@ void GuiApp::WorkerMain(
         snapshot_.state = state;
         snapshot_.error = workerError;
         PostMessageW(window_, WM_APP_STATE, 0, 0);
+    };
+
+    auto HoldApoAtZero = [&](const std::wstring& status) {
+        if (apoControlReady &&
+            (!apoControl.Heartbeat() || !apoControl.SetTargetGainDb(0.0f))) {
+            apoControl.ReleaseEndpointControl();
+            apoControlReady = false;
+            apoControlError = L"APO 安全回退命令失败，已撤销控制租约";
+        }
+        std::lock_guard lock(snapshotMutex_);
+        snapshot_.apoStatus = status;
     };
 
     auto GetTreeAndSessions = [&](DWORD rootId,
@@ -2779,6 +3056,8 @@ void GuiApp::WorkerMain(
     auto nextControl = std::chrono::steady_clock::now();
     auto nextProcessCheck = nextControl;
     auto nextReplacementAttempt = nextControl;
+    auto nextEndpointScan = nextControl + std::chrono::milliseconds(500);
+    bool endpointInventoryReady = true;
     AudioStats latest{};
     AudioStatsAccumulator statsWindow;
     while (!stopRequested_) {
@@ -2792,7 +3071,17 @@ void GuiApp::WorkerMain(
         if (nextControl > now + liveControlInterval) {
             nextControl = now + liveControlInterval;
         }
+        if (now >= nextEndpointScan) {
+            std::wstring endpointError;
+            endpointInventoryReady = manager.RefreshForEndpoint(
+                endpointId, &endpointError);
+            if (!endpointInventoryReady) {
+                error = endpointError;
+            }
+            nextEndpointScan = now + std::chrono::milliseconds(500);
+        }
         if (capture == nullptr) {
+            HoldApoAtZero(L"音频捕获暂停，APO 已请求退回 0 dB");
             if (now >= nextReplacementAttempt) {
                 if (TryBindExistingRoot()) {
                     SetWorkerState(L"音频捕获已在当前进程 PID 上恢复，继续均衡");
@@ -2886,11 +3175,18 @@ void GuiApp::WorkerMain(
                     trackedProcessIds,
                     &current,
                     &sessionError)) {
+                HoldApoAtZero(L"会话读数不可用，APO 已请求退回 0 dB");
                 SetWorkerState(L"已跟踪会议进程，等待其产生音频会话");
                 nextControl = now + std::chrono::milliseconds(250);
                 if (!hadPacket) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 }
+                continue;
+            }
+            if (current.empty()) {
+                HoldApoAtZero(L"所选播放设备没有会议会话，APO 已请求退回 0 dB");
+                SetWorkerState(L"所选播放设备上没有会议会话，APO 保持 0 dB");
+                nextControl = now + liveControlInterval;
                 continue;
             }
             currentSessions = current;
@@ -2918,6 +3214,106 @@ void GuiApp::WorkerMain(
                     break;
                 }
             }
+            bool otherActiveOutputSession = false;
+            if (endpointInventoryReady) {
+                otherActiveOutputSession = std::any_of(
+                    manager.sessions().begin(), manager.sessions().end(),
+                    [&](const AudioSessionInfo& session) {
+                        return session.state == AudioSessionStateActive &&
+                            !session.muted && session.volumeScalar > 0.001f &&
+                            std::find(trackedProcessIds.begin(), trackedProcessIds.end(),
+                                session.processId) == trackedProcessIds.end();
+                    });
+            }
+
+            SystemGainEndpointMeasurement endpointMeasurement;
+            SystemGainSnapshot apoSnapshot;
+            bool apoTelemetryFresh = false;
+            bool apoMeasurementAdvanced = false;
+            bool apoSnapshotReady = false;
+            if (apoControlReady) {
+                if (!apoControl.Heartbeat()) {
+                    apoControlError = L"APO 控制租约已失效";
+                    apoControl.SetTargetGainDb(0.0f);
+                    apoControl.ReleaseEndpointControl();
+                    apoControlReady = false;
+                } else {
+                    std::uint64_t processCount = 0;
+                    if (apoControl.ReadEndpointProcessCount(endpointId, &processCount)) {
+                        apoCallbackWatchdog.Observe(processCount, now);
+                    }
+                    if (apoControl.ReadEndpointMeasurement(
+                            endpointId, &endpointMeasurement)) {
+                        apoMeasurementAdvanced = apoMeasurementWatchdog.Observe(
+                            endpointMeasurement.sequence, now);
+                    }
+                    const bool metricValid = liveSettings.targetMetric ==
+                            TargetMetric::MomentaryLufs
+                        ? endpointMeasurement.momentaryLufsValid
+                        : endpointMeasurement.rmsWindowValid;
+                    apoTelemetryFresh = endpointMeasurement.hasSample &&
+                        !endpointMeasurement.silent && metricValid &&
+                        apoCallbackWatchdog.IsFresh(now) &&
+                        apoMeasurementWatchdog.IsFresh(now);
+                }
+            }
+
+            float apoTargetGainDb = 0.0f;
+            if (apoControlReady && liveSettings.apoCompensationEnabled &&
+                endpointInventoryReady && !otherActiveOutputSession &&
+                !commandFailed && !liveSettings.voiceBand.enabled &&
+                step.apoGainAuthorized && apoTelemetryFresh &&
+                apoMeasurementAdvanced) {
+                const float endpointLevel = liveSettings.targetMetric ==
+                        TargetMetric::MomentaryLufs
+                    ? endpointMeasurement.momentaryLufs
+                    : endpointMeasurement.rmsDbfs;
+                const float measuredGapDb = liveSettings.targetLevel - endpointLevel;
+                apoTargetGainDb = std::clamp(std::min(
+                    step.apoTargetGainDb, measuredGapDb), 0.0f,
+                    liveSettings.maxApoGainDb);
+            }
+            if (apoControlReady) {
+                if (!apoControl.SetTargetGainDb(apoTargetGainDb)) {
+                    apoTargetGainDb = 0.0f;
+                    apoControl.SetTargetGainDb(0.0f);
+                    apoControl.SetEnabled(false);
+                    apoControl.ReleaseEndpointControl();
+                    apoControlReady = false;
+                    apoControlError = L"APO 目标写入失败，已撤销控制租约";
+                }
+                if (apoControlReady) {
+                    if (!apoControl.Read(&apoSnapshot)) {
+                        apoControl.SetTargetGainDb(0.0f);
+                        apoControl.ReleaseEndpointControl();
+                        apoControlReady = false;
+                        apoControlError = L"无法读取 APO 实际增益，已撤销控制租约";
+                    } else {
+                        apoSnapshotReady = true;
+                    }
+                }
+            }
+
+            std::wstring apoStatus;
+            if (liveSettings.apoCompensationEnabled) {
+                if (!apoControlReady) {
+                    apoStatus = L"APO 控制不可用，保持 0 dB";
+                } else if (!apoTelemetryFresh) {
+                    apoStatus = L"未检测到该设备的新 APO 回调/测量，保持 0 dB";
+                } else if (!apoMeasurementAdvanced) {
+                    apoStatus = L"设备测量尚未更新，保持 0 dB";
+                } else if (liveSettings.voiceBand.enabled) {
+                    apoStatus = L"人声频段测量与设备全频段读数不一致，保持 0 dB";
+                } else if (otherActiveOutputSession) {
+                    apoStatus = L"检测到设备上还有其他活动声音，保持 0 dB";
+                } else if (!apoSnapshotReady) {
+                    apoStatus = L"APO 实际增益读数不可用，保持 0 dB";
+                } else {
+                    apoStatus = std::format(L"APO 实际增益 {:+.1f} dB{}",
+                        apoSnapshot.appliedGainDb,
+                        apoSnapshot.peakLimited ? L"（限幅）" : L"");
+                }
+            }
             {
                 std::lock_guard lock(snapshotMutex_);
                 snapshot_.rmsDbfs = measurement.rmsDbfs;
@@ -2927,6 +3323,7 @@ void GuiApp::WorkerMain(
                 snapshot_.shortTermLufsValid = measurement.shortTermLufsValid;
                 snapshot_.volumePercent = step.feedback.sessionScalar * 100.0f;
                 snapshot_.correctionDb = step.feedback.correctionDb;
+                snapshot_.apoStatus = std::move(apoStatus);
                 if (step.feedback.metricUnavailable) {
                     snapshot_.state = L"正在等待 LUFS 窗口填满，保持当前音量";
                 } else if (step.feedback.silent) {
@@ -2969,9 +3366,12 @@ void GuiApp::WorkerMain(
         capture->Stop();
         capture.reset();
     }
+    apoControl.ReleaseEndpointControl();
+    apoControl.Close();
     const bool restored = RestoreCurrentEngine();
     {
         std::lock_guard lock(snapshotMutex_);
+        snapshot_.apoStatus.clear();
         snapshot_.running = false;
         snapshot_.stopping = false;
         if (stopRequested_ && restored) {
@@ -3125,6 +3525,21 @@ LRESULT GuiApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 UpdateSelectedTargetInfo();
             }
             break;
+        case ID_OUTPUT_ENDPOINT:
+            if (HIWORD(wParam) == CBN_SELCHANGE && !refreshingEndpoints_) {
+                ApplyRuntimeSliderChanges();
+                RefreshTargets(false);
+                UpdateSelectedTargetInfo();
+            }
+            break;
+        case ID_APO_COMPENSATION:
+            if (HIWORD(wParam) == BN_CLICKED) {
+                ApplyRuntimeSliderChanges();
+                if (SendMessageW(apoCompensationCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+                    SetStatus(L"该功能需要所选设备已安装并加载本程序 APO，且会增大该设备上的所有声音；此开发分支尚无设备安装器，未检测到有效回调时保持 0 dB。");
+                }
+            }
+            break;
         case ID_METRIC:
             if (HIWORD(wParam) == CBN_SELCHANGE) {
                 UpdateTargetMetricControls();
@@ -3168,8 +3583,12 @@ LRESULT GuiApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         const int workHeight = GetWindowWorkArea(&workArea)
             ? workArea.bottom - workArea.top : Scale(kWindowHeight);
         const int requestedWidth = Scale(440);
+        const int logicalWorkWidth = Logical(workWidth);
+        const int extraLayoutHeight = (logicalWorkWidth < 762 ? 38 : 0) +
+            (NeedsSeparateOutputEndpointRow(logicalWorkWidth) ? 38 : 0);
         const int requestedHeight = advancedVisible_
-            ? Scale((diagnosticsVisible_ ? 650 : 600) + (quickGuideVisible_ ? 24 : 0))
+            ? Scale((diagnosticsVisible_ ? 688 : 638) + extraLayoutHeight +
+                (quickGuideVisible_ ? 24 : 0))
             : Scale(kWindowHeight);
         minMaxInfo->ptMinTrackSize.x = std::min(requestedWidth, workWidth);
         minMaxInfo->ptMinTrackSize.y = std::min(requestedHeight, workHeight);
@@ -3199,7 +3618,8 @@ LRESULT GuiApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         if (reinterpret_cast<HWND>(lParam) == targetSlider_ ||
             reinterpret_cast<HWND>(lParam) == correctionSpeedSlider_ ||
             reinterpret_cast<HWND>(lParam) == maxCorrectionSlider_ ||
-            reinterpret_cast<HWND>(lParam) == controlIntervalSlider_) {
+            reinterpret_cast<HWND>(lParam) == controlIntervalSlider_ ||
+            reinterpret_cast<HWND>(lParam) == apoGainLimitSlider_) {
             ApplyRuntimeSliderChanges();
         }
         if (reinterpret_cast<HWND>(lParam) == targetSlider_ ||
@@ -3207,7 +3627,8 @@ LRESULT GuiApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             reinterpret_cast<HWND>(lParam) == sessionVolumeSlider_ ||
             reinterpret_cast<HWND>(lParam) == correctionSpeedSlider_ ||
             reinterpret_cast<HWND>(lParam) == maxCorrectionSlider_ ||
-            reinterpret_cast<HWND>(lParam) == controlIntervalSlider_) {
+            reinterpret_cast<HWND>(lParam) == controlIntervalSlider_ ||
+            reinterpret_cast<HWND>(lParam) == apoGainLimitSlider_) {
             UpdateSliderLabels();
             RECT visualizationRect{
                 visualizationLeft_, visualizationTop_,
@@ -3255,16 +3676,20 @@ LRESULT GuiApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 GetClientRect(window_, &client);
                 const int clientWidth = Logical(client.right - client.left);
                 const int clientHeight = Logical(client.bottom - client.top);
+                const int extraLayoutHeight = (clientWidth < 762 ? 38 : 0) +
+                    (NeedsSeparateOutputEndpointRow(clientWidth) ? 38 : 0);
                 const int requiredHeight = (clientWidth < 762
-                    ? (diagnosticsVisible_ ? 610 : 562)
-                    : (diagnosticsVisible_ ? 578 : 530)) + (quickGuideVisible_ ? 24 : 0);
+                    ? (diagnosticsVisible_ ? 648 : 600)
+                    : (diagnosticsVisible_ ? 616 : 568)) + extraLayoutHeight +
+                    (quickGuideVisible_ ? 24 : 0);
                 if (clientHeight < requiredHeight) {
                     RECT workArea{};
                     RECT windowRect{};
                     if (GetWindowWorkArea(&workArea) && GetWindowRect(window_, &windowRect)) {
                         const int minimumOuterHeight = Scale((clientWidth < 762
-                            ? (diagnosticsVisible_ ? 650 : 600)
-                            : (diagnosticsVisible_ ? 620 : 570)) +
+                            ? (diagnosticsVisible_ ? 688 : 638)
+                            : (diagnosticsVisible_ ? 658 : 608)) +
+                            extraLayoutHeight +
                             (quickGuideVisible_ ? 24 : 0));
                         const int workHeight = workArea.bottom - workArea.top;
                         const int currentHeight = windowRect.bottom - windowRect.top;
@@ -3314,15 +3739,19 @@ LRESULT GuiApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 GetClientRect(window_, &client);
                 const int clientWidth = Logical(client.right - client.left);
                 const int clientHeight = Logical(client.bottom - client.top);
+                const int extraLayoutHeight = (clientWidth < 762 ? 38 : 0) +
+                    (NeedsSeparateOutputEndpointRow(clientWidth) ? 38 : 0);
                 const int requiredClientHeight = (clientWidth < 762
-                    ? (diagnosticsVisible_ ? 610 : 562)
-                    : (diagnosticsVisible_ ? 578 : 530)) + (quickGuideVisible_ ? 24 : 0);
+                    ? (diagnosticsVisible_ ? 648 : 600)
+                    : (diagnosticsVisible_ ? 616 : 568)) + extraLayoutHeight +
+                    (quickGuideVisible_ ? 24 : 0);
                 if (clientHeight < requiredClientHeight) {
                     RECT availableArea{};
                     RECT currentRect{};
                     const int desiredOuterHeight = Scale((clientWidth < 762
-                        ? (diagnosticsVisible_ ? 650 : 600)
-                        : (diagnosticsVisible_ ? 620 : 570)) + (quickGuideVisible_ ? 24 : 0));
+                        ? (diagnosticsVisible_ ? 688 : 638)
+                        : (diagnosticsVisible_ ? 658 : 608)) + extraLayoutHeight +
+                        (quickGuideVisible_ ? 24 : 0));
                     if (GetWindowWorkArea(&availableArea) && GetWindowRect(window_, &currentRect) &&
                         availableArea.bottom - availableArea.top >= desiredOuterHeight) {
                         const int top = std::clamp(static_cast<int>(currentRect.top),

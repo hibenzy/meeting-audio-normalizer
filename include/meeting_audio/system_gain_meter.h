@@ -12,6 +12,7 @@ struct SystemGainMeasurement {
     float momentaryLufs = -96.0f;
     std::uint32_t frames = 0;
     bool silent = true;
+    bool rmsWindowValid = false;
     bool momentaryLufsValid = false;
 };
 
@@ -47,9 +48,13 @@ private:
     std::vector<Biquad> highPassFilters_;
     std::vector<double> channelWeights_;
     std::vector<double> momentaryEnergies_;
+    std::vector<double> rmsEnergies_;
     std::size_t nextEnergyIndex_ = 0;
     std::size_t energyCount_ = 0;
     double energySum_ = 0.0;
+    std::size_t nextRmsEnergyIndex_ = 0;
+    std::size_t rmsEnergyCount_ = 0;
+    double rmsEnergySum_ = 0.0;
     bool initialized_ = false;
 };
 

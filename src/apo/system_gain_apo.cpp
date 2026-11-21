@@ -26,6 +26,8 @@ TRACELOGGING_DEFINE_PROVIDER(
 
 INIT_ONCE g_systemGainApoTraceInitOnce = INIT_ONCE_STATIC_INIT;
 std::atomic<long> g_liveObjects{0};
+constexpr float kCompensationRiseDbPerSecond = 3.0f;
+constexpr float kCompensationReleaseDbPerSecond = 12.0f;
 
 BOOL CALLBACK RegisterSystemGainApoTrace(PINIT_ONCE, PVOID, PVOID*) noexcept {
     TraceLoggingRegister(g_systemGainApoTrace);
@@ -443,6 +445,7 @@ public:
                 0,
                 measurement.frames > 0,
                 measurement.silent,
+                measurement.rmsWindowValid,
                 measurement.momentaryLufsValid});
         }
         if (input.u32BufferFlags == BUFFER_SILENT || output.pBuffer == 0) {
@@ -455,6 +458,9 @@ public:
                 control_->ReadEndpointControl(endpointSlot_, &snapshot) && snapshot.enabled
             ? snapshot.targetGainDb
             : 0.0f;
+        const float slewRateDbPerSecond = targetGainDb < gainStage_.currentGainDb()
+            ? kCompensationReleaseDbPerSecond
+            : kCompensationRiseDbPerSecond;
         meeting_audio::SystemGainStageResult result;
         if (gainStage_.Process(
                 reinterpret_cast<float*>(output.pBuffer),
@@ -462,7 +468,7 @@ public:
                 channels_,
                 sampleRate_,
                 targetGainDb,
-                9.0f,
+                slewRateDbPerSecond,
                 0.98f,
                 &result)) {
             if (control_ != nullptr) {

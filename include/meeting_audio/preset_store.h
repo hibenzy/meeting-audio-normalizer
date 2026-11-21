@@ -18,6 +18,9 @@ struct Preset {
     float correctionSpeedDbPerSecond = 9.0f;
     float maxCorrectionMagnitudeDb = 36.0f;
     int controlIntervalMs = 200;
+    bool apoCompensationEnabled = false;
+    float maxApoGainDb = 6.0f;
+    std::wstring outputEndpointId;
     VoiceBandSettings voiceBand;
     std::wstring processPath;
     int windowX = 0;

@@ -1,6 +1,9 @@
 #include "meeting_audio/session_manager.h"
 
 #include <endpointvolume.h>
+#include <functiondiscoverykeys_devpkey.h>
+#include <propvarutil.h>
+#include <propsys.h>
 
 #include <algorithm>
 #include <format>
@@ -60,6 +63,97 @@ void SetError(std::wstring* errorMessage, const wchar_t* operation, HRESULT hr) 
 
 }  // namespace
 
+bool EnumerateRenderEndpoints(
+    std::vector<AudioEndpointInfo>* endpoints,
+    std::wstring* errorMessage) {
+    if (endpoints == nullptr) {
+        if (errorMessage != nullptr) {
+            *errorMessage = L"An endpoint output list is required";
+        }
+        return false;
+    }
+    endpoints->clear();
+
+    Microsoft::WRL::ComPtr<IMMDeviceEnumerator> enumerator;
+    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
+        CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
+    if (FAILED(hr)) {
+        SetError(errorMessage, L"CoCreateInstance(MMDeviceEnumerator)", hr);
+        return false;
+    }
+
+    auto ReadDefaultId = [&](ERole role) {
+        std::wstring id;
+        Microsoft::WRL::ComPtr<IMMDevice> device;
+        if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, role, &device)) &&
+            device != nullptr) {
+            LPWSTR value = nullptr;
+            if (SUCCEEDED(device->GetId(&value)) && value != nullptr) {
+                id = value;
+                CoTaskMemFree(value);
+            }
+        }
+        return id;
+    };
+    const std::wstring defaultConsoleId = ReadDefaultId(eConsole);
+    const std::wstring defaultCommunicationsId = ReadDefaultId(eCommunications);
+
+    Microsoft::WRL::ComPtr<IMMDeviceCollection> collection;
+    hr = enumerator->EnumAudioEndpoints(
+        eRender, DEVICE_STATEMASK_ALL, &collection);
+    if (FAILED(hr)) {
+        SetError(errorMessage, L"IMMDeviceEnumerator::EnumAudioEndpoints", hr);
+        return false;
+    }
+
+    UINT count = 0;
+    hr = collection->GetCount(&count);
+    if (FAILED(hr)) {
+        SetError(errorMessage, L"IMMDeviceCollection::GetCount", hr);
+        return false;
+    }
+
+    endpoints->reserve(count);
+    for (UINT index = 0; index < count; ++index) {
+        Microsoft::WRL::ComPtr<IMMDevice> device;
+        if (FAILED(collection->Item(index, &device)) || device == nullptr) {
+            continue;
+        }
+
+        AudioEndpointInfo endpoint;
+        LPWSTR endpointId = nullptr;
+        if (FAILED(device->GetId(&endpointId)) || endpointId == nullptr) {
+            CoTaskMemFree(endpointId);
+            continue;
+        }
+        endpoint.id = endpointId;
+        CoTaskMemFree(endpointId);
+        if (FAILED(device->GetState(&endpoint.state))) {
+            continue;
+        }
+
+        Microsoft::WRL::ComPtr<IPropertyStore> properties;
+        if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, &properties)) &&
+            properties != nullptr) {
+            PROPVARIANT friendlyName;
+            PropVariantInit(&friendlyName);
+            if (SUCCEEDED(properties->GetValue(
+                    PKEY_Device_FriendlyName, &friendlyName)) &&
+                friendlyName.vt == VT_LPWSTR && friendlyName.pwszVal != nullptr) {
+                endpoint.friendlyName = friendlyName.pwszVal;
+            }
+            PropVariantClear(&friendlyName);
+        }
+        if (endpoint.friendlyName.empty()) {
+            endpoint.friendlyName = endpoint.id;
+        }
+        endpoint.defaultConsole = endpoint.id == defaultConsoleId;
+        endpoint.defaultCommunications = endpoint.id == defaultCommunicationsId;
+        endpoints->push_back(std::move(endpoint));
+    }
+    return true;
+}
+
 std::wstring ToString(AudioSessionState state) {
     switch (state) {
     case AudioSessionStateActive:
@@ -99,9 +193,16 @@ std::wstring SessionManager::ProcessPath(DWORD processId) {
 }
 
 bool SessionManager::Refresh(std::wstring* errorMessage) {
+    return RefreshForEndpoint(L"", errorMessage);
+}
+
+bool SessionManager::RefreshForEndpoint(
+    const std::wstring& endpointId,
+    std::wstring* errorMessage) {
     sessions_.clear();
     sessionManager_.Reset();
     device_.Reset();
+    endpointId_.clear();
 
     Microsoft::WRL::ComPtr<IMMDeviceEnumerator> enumerator;
     HRESULT hr = CoCreateInstance(
@@ -114,11 +215,36 @@ bool SessionManager::Refresh(std::wstring* errorMessage) {
         return false;
     }
 
-    hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device_);
+    hr = endpointId.empty()
+        ? enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device_)
+        : enumerator->GetDevice(endpointId.c_str(), &device_);
     if (FAILED(hr)) {
-        SetError(errorMessage, L"GetDefaultAudioEndpoint", hr);
+        SetError(errorMessage, endpointId.empty()
+            ? L"GetDefaultAudioEndpoint" : L"IMMDeviceEnumerator::GetDevice", hr);
         return false;
     }
+
+    DWORD deviceState = 0;
+    hr = device_->GetState(&deviceState);
+    if (FAILED(hr)) {
+        SetError(errorMessage, L"IMMDevice::GetState", hr);
+        return false;
+    }
+    if ((deviceState & DEVICE_STATE_ACTIVE) == 0) {
+        if (errorMessage != nullptr) {
+            *errorMessage = L"The selected playback endpoint is not active";
+        }
+        return false;
+    }
+    LPWSTR resolvedEndpointId = nullptr;
+    hr = device_->GetId(&resolvedEndpointId);
+    if (FAILED(hr) || resolvedEndpointId == nullptr) {
+        SetError(errorMessage, L"IMMDevice::GetId", FAILED(hr) ? hr : E_FAIL);
+        CoTaskMemFree(resolvedEndpointId);
+        return false;
+    }
+    endpointId_ = resolvedEndpointId;
+    CoTaskMemFree(resolvedEndpointId);
 
     hr = device_->Activate(
         __uuidof(IAudioSessionManager2),

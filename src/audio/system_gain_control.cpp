@@ -21,6 +21,7 @@ constexpr ULONGLONG kControlTimeoutMs = 1500;
 constexpr LONG kMeasurementHasSample = 0x1;
 constexpr LONG kMeasurementSilent = 0x2;
 constexpr LONG kMeasurementMomentaryValid = 0x4;
+constexpr LONG kMeasurementRmsWindowValid = 0x8;
 
 LONG EncodeFloat(float value) noexcept {
     return std::bit_cast<LONG>(value);
@@ -740,6 +741,7 @@ bool SystemGainControl::ReadEndpointMeasurement(
                 next.sequence = static_cast<std::uint64_t>(after / 2);
                 next.hasSample = (flags & kMeasurementHasSample) != 0;
                 next.silent = (flags & kMeasurementSilent) != 0;
+                next.rmsWindowValid = (flags & kMeasurementRmsWindowValid) != 0;
                 next.momentaryLufsValid =
                     (flags & kMeasurementMomentaryValid) != 0;
                 *measurement = next;
@@ -788,6 +790,9 @@ void SystemGainControl::PublishEndpointMeasurement(
     }
     if (measurement.silent) {
         flags |= kMeasurementSilent;
+    }
+    if (measurement.rmsWindowValid) {
+        flags |= kMeasurementRmsWindowValid;
     }
     if (measurement.momentaryLufsValid) {
         flags |= kMeasurementMomentaryValid;

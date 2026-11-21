@@ -40,6 +40,7 @@ target_link_libraries(meeting_normalizer PRIVATE
     mmdevapi
     runtimeobject
     avrt
+    propsys
 )
 
 add_executable(meeting_tone_source
@@ -132,11 +133,13 @@ if(MSVC)
 endif()
 
 target_link_libraries(meeting_normalizer_gui PRIVATE
+    meeting_audio_system_gain
     ole32
     uuid
     mmdevapi
     runtimeobject
     avrt
+    propsys
     shell32
     comctl32
     comdlg32
@@ -244,6 +247,18 @@ if(BUILD_TESTING)
     endif()
 
     add_test(NAME system_gain_control_tests COMMAND system_gain_control_tests)
+
+    add_executable(system_gain_meter_tests
+        tests/system_gain_meter_tests.cpp
+    )
+
+    target_link_libraries(system_gain_meter_tests PRIVATE meeting_audio_system_gain)
+
+    if(MSVC)
+        target_compile_options(system_gain_meter_tests PRIVATE /W4 /permissive- /EHsc)
+    endif()
+
+    add_test(NAME system_gain_meter_tests COMMAND system_gain_meter_tests)
 
     add_executable(system_gain_apo_tests
         tests/system_gain_apo_tests.cpp
