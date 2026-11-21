@@ -1,6 +1,7 @@
 #include "meeting_audio/apo_component_preflight.h"
 #include "meeting_audio/apo_install_journal.h"
 #include "meeting_audio/apo_install_journal_executor.h"
+#include "meeting_audio/win32_apo_install_journal_device_store.h"
 
 #include <Windows.h>
 
@@ -299,6 +300,20 @@ int RunTests() {
     auto journal = MakeJournal();
     auto current = MakeDeviceSnapshot(journal.originalFx);
     std::wstring error;
+
+    meeting_audio::Win32ApoInstallJournalDeviceStore wrongEndpointStore(
+        L"{0.0.0.00000000}.{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}");
+    const bool wrongEndpointPackageAccepted = wrongEndpointStore.VerifyPackage(
+        journal, current, &error);
+    const bool wrongEndpointWriteAccepted = wrongEndpointStore.ApplyIfExpected(
+        journal, current, journal.operations.front(), &error);
+    meeting_audio::ApoInstallJournalDeviceSnapshot emptySnapshot;
+    meeting_audio::Win32ApoInstallJournalDeviceStore emptyEndpointStore(L"");
+    const bool emptyEndpointCaptured = emptyEndpointStore.Capture(&emptySnapshot, &error);
+    failures += !Expect(!wrongEndpointPackageAccepted &&
+        !wrongEndpointWriteAccepted && !emptyEndpointCaptured,
+        "the Win32 store rejects mismatched endpoint identities before device access");
+
     failures += !Expect(ValidateApoInstallJournal(journal, &error),
         "a complete prepared journal validates");
     failures += !Expect(PlanApoInstallJournalRecovery(journal, 0, current).action ==
