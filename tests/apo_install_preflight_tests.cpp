@@ -47,11 +47,36 @@ meeting_audio::ApoEndpointFxSnapshot EmptySnapshot() {
 }  // namespace
 
 int main() {
+    using meeting_audio::ApoGlobalRegistrationSnapshot;
+    using meeting_audio::ApoGlobalRegistrationStatus;
     using meeting_audio::ApoInstallPreflightStatus;
+    using meeting_audio::ClassifyApoGlobalRegistrationSnapshot;
     using meeting_audio::ClassifyApoEndpointFxSnapshot;
     constexpr wchar_t kLegacyEfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7";
     constexpr wchar_t kCompositeEfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},15";
     int failures = 0;
+
+    ApoGlobalRegistrationSnapshot globalRegistration;
+    failures += !Expect(ClassifyApoGlobalRegistrationSnapshot(globalRegistration) ==
+        ApoGlobalRegistrationStatus::NotRegistered,
+        "an empty machine-wide registration is reported as not registered");
+    globalRegistration.audioEngineKeyExists = true;
+    failures += !Expect(ClassifyApoGlobalRegistrationSnapshot(globalRegistration) ==
+        ApoGlobalRegistrationStatus::RegistrationIncomplete,
+        "a partial machine-wide registration is rejected");
+    globalRegistration.comClassKeyExists = true;
+    globalRegistration.inprocServerKeyExists = true;
+    globalRegistration.inprocServerPathPresent = true;
+    globalRegistration.inprocServerFileExists = true;
+    globalRegistration.threadingModelBoth = true;
+    globalRegistration.audioEngineFriendlyNameMatches = true;
+    globalRegistration.audioEngineInterfacePresent = true;
+    failures += !Expect(ClassifyApoGlobalRegistrationSnapshot(globalRegistration) ==
+        ApoGlobalRegistrationStatus::Registered,
+        "a complete COM and audio-engine registration is accepted");
+    failures += !Expect(ClassifyApoGlobalRegistrationSnapshot(globalRegistration) ==
+        ApoGlobalRegistrationStatus::Registered,
+        "registration completeness is classified separately from load policy");
 
     auto snapshot = EmptySnapshot();
     failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
@@ -87,6 +112,21 @@ int main() {
     failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
         ApoInstallPreflightStatus::ProductApoReferenceFound,
         "the product CLSID is reported separately from third-party effects");
+
+    snapshot.values.push_back(MakeStringValue(kLegacyEfx, REG_SZ,
+        {L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"}));
+    failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
+        ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation,
+        "an unvalidated APO alongside the product keeps compensation locked");
+
+    snapshot = EmptySnapshot();
+    snapshot.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,
+        {L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}"}));
+    snapshot.values.push_back(MakeStringValue(kLegacyEfx, REG_SZ,
+        {L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}"}));
+    failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
+        ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation,
+        "multiple product APO references require layout validation");
 
     snapshot = EmptySnapshot();
     snapshot.values.push_back(MakeStringValue(kLegacyEfx, REG_SZ,
