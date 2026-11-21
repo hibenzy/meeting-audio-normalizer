@@ -1,0 +1,91 @@
+param(
+    [string]$BuildRoot = (Join-Path $PSScriptRoot '..\build-vs'),
+    [string]$OutputRoot = '',
+    [string]$InfVerifPath = '',
+    [string]$Inf2CatPath = ''
+)
+
+$ErrorActionPreference = 'Stop'
+$repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$packageSource = Join-Path $repoRoot 'packaging\system_gain_apo'
+$buildRootFull = (Resolve-Path -LiteralPath $BuildRoot).Path
+$null = & (Join-Path $PSScriptRoot 'verify_apo_component_package.ps1') -PackageSource $packageSource
+
+$kitsRoot = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Windows Kits\10'
+if ([string]::IsNullOrWhiteSpace($InfVerifPath)) {
+    $infVerif = Get-ChildItem -LiteralPath (Join-Path $kitsRoot 'Tools') -Filter InfVerif.exe -File -Recurse -ErrorAction SilentlyContinue |
+        Sort-Object FullName -Descending | Select-Object -First 1
+    if ($null -ne $infVerif) { $InfVerifPath = $infVerif.FullName }
+}
+if ([string]::IsNullOrWhiteSpace($Inf2CatPath)) {
+    $inf2Cat = Get-ChildItem -LiteralPath (Join-Path $kitsRoot 'bin') -Filter Inf2Cat.exe -File -Recurse -ErrorAction SilentlyContinue |
+        Sort-Object FullName -Descending | Select-Object -First 1
+    if ($null -ne $inf2Cat) { $Inf2CatPath = $inf2Cat.FullName }
+}
+if (-not (Test-Path -LiteralPath $InfVerifPath -PathType Leaf) -or
+    -not (Test-Path -LiteralPath $Inf2CatPath -PathType Leaf)) {
+    throw "WDK InfVerif.exe and Inf2Cat.exe are required under '$kitsRoot'. No package output was created."
+}
+
+$cmake = (Get-Command cmake.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+if ([string]::IsNullOrWhiteSpace($cmake)) {
+    $cachePath = Join-Path $buildRootFull 'CMakeCache.txt'
+    if (Test-Path -LiteralPath $cachePath -PathType Leaf) {
+        $cmakeEntry = Select-String -LiteralPath $cachePath -Pattern '^CMAKE_COMMAND:INTERNAL=(.+)$' | Select-Object -First 1
+        if ($null -ne $cmakeEntry) { $cmake = $cmakeEntry.Matches[0].Groups[1].Value }
+    }
+}
+if ([string]::IsNullOrWhiteSpace($cmake) -or -not (Test-Path -LiteralPath $cmake -PathType Leaf)) {
+    throw 'CMake is unavailable. Configure the supplied build directory with CMake first.'
+}
+
+$null = & $cmake --build $buildRootFull --config Release --target meeting_audio_system_apo --parallel
+if ($LASTEXITCODE -ne 0) { throw 'Building meeting_audio_system_apo failed.' }
+$apoDll = Join-Path $buildRootFull 'Release\MeetingAudioNormalizerSystemGainAPO.dll'
+if (-not (Test-Path -LiteralPath $apoDll -PathType Leaf)) { throw "APO DLL was not produced: $apoDll" }
+
+if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
+    $OutputRoot = Join-Path $buildRootFull ('apo-component-packages\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+}
+$outputFull = [System.IO.Path]::GetFullPath($OutputRoot)
+if (Test-Path -LiteralPath $outputFull) { throw "Refusing to overwrite package output: $outputFull" }
+
+$profiles = @(
+    @{ Name = 'windows-10-x64'; ApoInf = 'SystemGainApo_Win10.inf'; Os = '10_VB_X64'; RuleVersion = '10.0.17763' },
+    @{ Name = 'windows-11-x64'; ApoInf = 'SystemGainApo_Win11.inf'; Os = '10_CO_X64,10_NI_X64,10_GE_X64'; RuleVersion = '10.0.22000' }
+)
+New-Item -ItemType Directory -Path $outputFull -Force | Out-Null
+foreach ($profile in $profiles) {
+    $packageDirectory = Join-Path $outputFull $profile.Name
+    New-Item -ItemType Directory -Path $packageDirectory | Out-Null
+    Copy-Item -LiteralPath (Join-Path $packageSource 'AudioDeviceExtension.inf') -Destination $packageDirectory
+    Copy-Item -LiteralPath (Join-Path $packageSource $profile.ApoInf) -Destination (Join-Path $packageDirectory 'MeetingAudioNormalizerSystemGainAPO.inf')
+    Copy-Item -LiteralPath $apoDll -Destination $packageDirectory
+    $infPaths = @(
+        (Join-Path $packageDirectory 'AudioDeviceExtension.inf'),
+        (Join-Path $packageDirectory 'MeetingAudioNormalizerSystemGainAPO.inf')
+    )
+    $infOutput = @(& $InfVerifPath /w /rulever $profile.RuleVersion @infPaths 2>&1 | ForEach-Object { [string]$_ })
+    $infExitCode = $LASTEXITCODE
+    if ($infExitCode -ne 0) {
+        $knownWin10Rule = '^ERROR\(2661\).*AudioEngine\\AudioProcessingObjects\\'
+        $knownErrors = @($infOutput | Where-Object { $_ -match $knownWin10Rule })
+        $unexpectedErrors = @($infOutput | Where-Object { $_ -match '^ERROR' -and $_ -notmatch $knownWin10Rule })
+        if ($profile.Name -ne 'windows-10-x64' -or $infExitCode -ne 1627 -or
+            $knownErrors.Count -ne 1 -or $unexpectedErrors.Count -ne 0) {
+            throw "InfVerif failed for $($profile.Name) with exit code $infExitCode. Package sources remain under '$outputFull'."
+        }
+        $infOutput | ForEach-Object { Write-Warning $_ }
+        Write-Warning 'This Windows 10 package is TEST_ONLY: the known InfVerif rule 2661 prevents claiming submission readiness.'
+    }
+    & $Inf2CatPath "/driver:$packageDirectory" "/os:$($profile.Os)" /verbose
+    if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed for $($profile.Name). Package sources remain under '$outputFull'." }
+    $hashRows = @(Get-ChildItem -LiteralPath $packageDirectory -File | ForEach-Object {
+        $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+        [pscustomobject]@{ Profile = $profile.Name; File = $_.Name; Sha256 = $hash }
+    })
+    $hashRows | Export-Csv -LiteralPath (Join-Path $packageDirectory 'SHA256SUMS.csv') -NoTypeInformation -Encoding UTF8
+}
+
+Write-Output "Unsigned componentized APO package catalogs generated under: $outputFull"
+Write-Warning 'No package was installed, signed, or validated in AudioDG. This output is not a release package.'

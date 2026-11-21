@@ -1,0 +1,65 @@
+[Version]
+Signature = "$WINDOWS NT$"
+Class = AudioProcessingObject
+ClassGuid = {5989fce8-9cd0-467d-8a6a-5419e31529d4}
+Provider = %ProviderName%
+DriverVer = 11/21/2026,1.0.0.0
+CatalogFile = MeetingAudioNormalizerSystemGainAPO.cat
+PnpLockDown = 1
+
+[Manufacturer]
+%MfgName% = ApoComponents,NTamd64.10.0...22000
+
+[ApoComponents.NTamd64.10.0...22000]
+%Apo.ComponentDesc% = ApoComponent_Install,SWC\VEN_MAN&CID_SYSTEM_GAIN_APO
+
+[ApoComponent_Install]
+CopyFiles = Apo_CopyFiles
+AddReg = Apo_AddReg
+
+[ApoComponent_Install.Services]
+AddService = ,2
+
+[Apo_CopyFiles]
+MeetingAudioNormalizerSystemGainAPO.dll
+
+[Apo_AddReg]
+HKR,Classes\CLSID\%SYSTEM_GAIN_APO_CLSID%,,,%Apo.FriendlyName%
+HKR,Classes\CLSID\%SYSTEM_GAIN_APO_CLSID%\InProcServer32,,0x00020000,%13%\MeetingAudioNormalizerSystemGainAPO.dll
+HKR,Classes\CLSID\%SYSTEM_GAIN_APO_CLSID%\InProcServer32,ThreadingModel,,Both
+HKR,AudioEngine\AudioProcessingObjects\%SYSTEM_GAIN_APO_CLSID%,FriendlyName,,%Apo.FriendlyName%
+HKR,AudioEngine\AudioProcessingObjects\%SYSTEM_GAIN_APO_CLSID%,Copyright,,%Copyright%
+HKR,AudioEngine\AudioProcessingObjects\%SYSTEM_GAIN_APO_CLSID%,MajorVersion,0x00010001,1
+HKR,AudioEngine\AudioProcessingObjects\%SYSTEM_GAIN_APO_CLSID%,MinorVersion,0x00010001,0
+HKR,AudioEngine\AudioProcessingObjects\%SYSTEM_GAIN_APO_CLSID%,Flags,0x00010001,0x0000000F
+HKR,AudioEngine\AudioProcessingObjects\%SYSTEM_GAIN_APO_CLSID%,MinInputConnections,0x00010001,1
+HKR,AudioEngine\AudioProcessingObjects\%SYSTEM_GAIN_APO_CLSID%,MaxInputConnections,0x00010001,1
+HKR,AudioEngine\AudioProcessingObjects\%SYSTEM_GAIN_APO_CLSID%,MinOutputConnections,0x00010001,1
+HKR,AudioEngine\AudioProcessingObjects\%SYSTEM_GAIN_APO_CLSID%,MaxOutputConnections,0x00010001,1
+HKR,AudioEngine\AudioProcessingObjects\%SYSTEM_GAIN_APO_CLSID%,MaxInstances,0x00010001,16
+HKR,AudioEngine\AudioProcessingObjects\%SYSTEM_GAIN_APO_CLSID%,NumAPOInterfaces,0x00010001,1
+HKR,AudioEngine\AudioProcessingObjects\%SYSTEM_GAIN_APO_CLSID%,APOInterface0,,"{FD7F2B29-24D0-4B5C-B177-592C39F9CA10}"
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles.amd64]
+MeetingAudioNormalizerSystemGainAPO.dll = 1
+
+[DestinationDirs]
+Apo_CopyFiles = 13
+
+[SignatureAttributes]
+MeetingAudioNormalizerSystemGainAPO.dll = SignatureAttributes.PETrust
+
+[SignatureAttributes.PETrust]
+PETrust = true
+
+[Strings]
+ProviderName = "Meeting Audio Normalizer"
+MfgName = "Meeting Audio Normalizer"
+DiskName = "Meeting Audio Normalizer system gain APO package"
+Apo.ComponentDesc = "Meeting Audio Normalizer system gain APO"
+Apo.FriendlyName = "Meeting Audio Normalizer system gain"
+Copyright = "Meeting Audio Normalizer"
+SYSTEM_GAIN_APO_CLSID = "{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}"

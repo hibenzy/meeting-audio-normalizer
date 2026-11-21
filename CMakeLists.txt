@@ -273,6 +273,13 @@ if(BUILD_TESTING)
 
     add_test(NAME apo_install_preflight_tests COMMAND apo_install_preflight_tests)
 
+    find_program(POWERSHELL_EXECUTABLE NAMES pwsh powershell)
+    if(POWERSHELL_EXECUTABLE)
+        add_test(NAME apo_component_package_source_tests
+            COMMAND "${POWERSHELL_EXECUTABLE}" -NoProfile -ExecutionPolicy Bypass
+                -File "${CMAKE_CURRENT_SOURCE_DIR}/tools/verify_apo_component_package.ps1")
+    endif()
+
     add_executable(system_gain_apo_tests
         tests/system_gain_apo_tests.cpp
     )

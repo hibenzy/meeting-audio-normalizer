@@ -1,0 +1,55 @@
+[Version]
+Signature = "$WINDOWS NT$"
+Class = Extension
+ClassGuid = {e2f84ce7-8efa-411c-aa69-97454ca4cb57}
+Provider = %ProviderName%
+ExtensionId = {58ca9a72-4a5a-4a5a-af0e-47f580a7e729}
+DriverVer = 11/21/2026,1.0.0.0
+CatalogFile = MeetingAudioNormalizerAudioExtension.cat
+PnpLockDown = 1
+
+[Manufacturer]
+%MfgName% = DeviceExtensions,NTamd64.10.0...19041
+
+[DeviceExtensions.NTamd64.10.0...19041]
+%Device.ExtensionDesc% = DeviceExtension_Install,HDAUDIO\FUNC_01
+%Device.ExtensionDesc% = DeviceExtension_Install,INTELAUDIO\FUNC_01
+%Device.BluetoothA2dpExtensionDesc% = BluetoothExtension_Install,BTHENUM\{0000110B-0000-1000-8000-00805F9B34FB}
+
+[DeviceExtension_Install]
+
+[DeviceExtension_Install.Components]
+AddComponent = SystemGainApo,,SystemGainApo_Component
+
+[DeviceExtension_Install.Interfaces]
+AddInterface = %KSCATEGORY_AUDIO%,,DeviceExtensions.I.APO
+AddInterface = %KSCATEGORY_TOPOLOGY%,,DeviceExtensions.I.APO
+
+[BluetoothExtension_Install]
+
+[BluetoothExtension_Install.Components]
+AddComponent = SystemGainApo,,SystemGainApo_Component
+
+[BluetoothExtension_Install.Interfaces]
+AddInterface = %KSCATEGORY_AUDIO%,,DeviceExtensions.I.APO
+
+[SystemGainApo_Component]
+ComponentIDs = VEN_MAN&CID_SYSTEM_GAIN_APO
+Description = %Apo.ComponentDesc%
+
+[DeviceExtensions.I.APO]
+AddReg = APO.I.Association0.AddReg
+
+[APO.I.Association0.AddReg]
+HKR,FX\0,%PKEY_FX_Association%,,%KSNODETYPE_ANY%
+
+[Strings]
+ProviderName = "Meeting Audio Normalizer"
+MfgName = "Meeting Audio Normalizer"
+Device.ExtensionDesc = "Meeting Audio Normalizer generic audio device extension"
+Device.BluetoothA2dpExtensionDesc = "Meeting Audio Normalizer Bluetooth A2DP audio device extension"
+Apo.ComponentDesc = "Meeting Audio Normalizer system gain APO"
+KSCATEGORY_AUDIO = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_TOPOLOGY = "{DDA54A40-1E4C-11D1-A050-405705C10000}"
+PKEY_FX_Association = "{D04E05A6-594B-4fb6-A80D-01AF5EED7D1D},0"
+KSNODETYPE_ANY = "{00000000-0000-0000-0000-000000000000}"
