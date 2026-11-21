@@ -21,6 +21,12 @@ enum class ApoInstallPreflightStatus {
     InvalidFxProperties,
 };
 
+enum class ApoGlobalRegistrationStatus {
+    NotRegistered,
+    RegistrationIncomplete,
+    Registered,
+};
+
 struct ApoFxRegistryValue {
     std::wstring name;
     DWORD type = REG_NONE;
@@ -40,6 +46,18 @@ struct ApoInstallPreflightResult {
     std::vector<std::wstring> referencedClsids;
 };
 
+struct ApoGlobalRegistrationSnapshot {
+    bool comClassKeyExists = false;
+    bool inprocServerKeyExists = false;
+    bool inprocServerPathPresent = false;
+    bool inprocServerFileExists = false;
+    bool threadingModelBoth = false;
+    bool audioEngineKeyExists = false;
+    bool audioEngineFriendlyNameMatches = false;
+    bool audioEngineInterfacePresent = false;
+    bool unsignedApoLoadEnabled = false;
+};
+
 // Reads the selected render endpoint's FxProperties values without modifying them.
 bool CaptureApoEndpointFxSnapshot(std::wstring_view endpointId,
     ApoEndpointFxSnapshot* snapshot, std::wstring* errorMessage);
@@ -49,6 +67,15 @@ bool CaptureApoEndpointFxSnapshot(std::wstring_view endpointId,
 ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
     const ApoEndpointFxSnapshot& snapshot);
 
+// Reads this product APO's machine-wide COM/audio-engine registration and the
+// existing protected-audio policy without changing either one.
+bool CaptureApoGlobalRegistrationSnapshot(
+    ApoGlobalRegistrationSnapshot* snapshot, std::wstring* errorMessage);
+
+ApoGlobalRegistrationStatus ClassifyApoGlobalRegistrationSnapshot(
+    const ApoGlobalRegistrationSnapshot& snapshot) noexcept;
+
 const wchar_t* ToString(ApoInstallPreflightStatus status) noexcept;
+const wchar_t* ToString(ApoGlobalRegistrationStatus status) noexcept;
 
 }  // namespace meeting_audio

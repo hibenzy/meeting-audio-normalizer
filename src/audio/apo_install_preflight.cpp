@@ -21,6 +21,14 @@ constexpr wchar_t kLegacyEfxValueName[] =
     L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7";
 constexpr wchar_t kCompositeEfxValueName[] =
     L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},15";
+constexpr wchar_t kProductApoFriendlyName[] =
+    L"Meeting Audio Normalizer system gain";
+constexpr wchar_t kProductComRegistryPath[] =
+    L"SOFTWARE\\Classes\\CLSID\\";
+constexpr wchar_t kProductAudioEngineRegistryPath[] =
+    L"SOFTWARE\\Classes\\AudioEngine\\AudioProcessingObjects\\";
+constexpr wchar_t kAudioPolicyRegistryPath[] =
+    L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Audio";
 
 class RegistryKey final {
 public:
@@ -203,6 +211,88 @@ bool ReadAllValues(HKEY key, std::vector<ApoFxRegistryValue>* values,
     return true;
 }
 
+bool OpenOptionalKey(HKEY root, const std::wstring& path, RegistryKey* key,
+    bool* exists, std::wstring* errorMessage) {
+    if (key == nullptr || exists == nullptr) return false;
+    *exists = false;
+    const LSTATUS status = RegOpenKeyExW(root, path.c_str(), 0,
+        KEY_READ | KEY_WOW64_64KEY, key->put());
+    if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) {
+        return true;
+    }
+    if (status != ERROR_SUCCESS) {
+        if (errorMessage != nullptr) *errorMessage = FormatWin32Error(status);
+        return false;
+    }
+    *exists = true;
+    return true;
+}
+
+bool ReadRegistryString(HKEY key, const wchar_t* valueName, bool expand,
+    std::wstring* value, bool* present, std::wstring* errorMessage) {
+    if (key == nullptr || value == nullptr || present == nullptr) return false;
+    value->clear();
+    *present = false;
+    DWORD type = REG_NONE;
+    DWORD byteCount = 0;
+    LSTATUS status = RegQueryValueExW(key, valueName, nullptr, &type, nullptr,
+        &byteCount);
+    if (status == ERROR_FILE_NOT_FOUND) return true;
+    if (status != ERROR_SUCCESS) {
+        if (errorMessage != nullptr) *errorMessage = FormatWin32Error(status);
+        return false;
+    }
+    if ((type != REG_SZ && type != REG_EXPAND_SZ) ||
+        byteCount < sizeof(wchar_t) || byteCount % sizeof(wchar_t) != 0) {
+        return true;
+    }
+    std::vector<wchar_t> buffer(byteCount / sizeof(wchar_t));
+    status = RegQueryValueExW(key, valueName, nullptr, &type,
+        reinterpret_cast<BYTE*>(buffer.data()), &byteCount);
+    if (status != ERROR_SUCCESS) {
+        if (errorMessage != nullptr) *errorMessage = FormatWin32Error(status);
+        return false;
+    }
+    if (buffer.back() != L'\0') return true;
+    const auto end = std::find(buffer.begin(), buffer.end(), L'\0');
+    if (std::any_of(end, buffer.end(), [](wchar_t character) {
+            return character != L'\0';
+        })) {
+        return true;
+    }
+    value->assign(buffer.begin(), end);
+    if (type == REG_EXPAND_SZ && expand) {
+        const DWORD required = ExpandEnvironmentStringsW(value->c_str(), nullptr, 0);
+        if (required == 0) return true;
+        std::vector<wchar_t> expanded(required);
+        const DWORD written = ExpandEnvironmentStringsW(value->c_str(),
+            expanded.data(), required);
+        if (written == 0 || written > required) return true;
+        value->assign(expanded.data());
+    }
+    *present = true;
+    return true;
+}
+
+bool ReadRegistryDword(HKEY key, const wchar_t* valueName, DWORD* value,
+    bool* present, std::wstring* errorMessage) {
+    if (key == nullptr || value == nullptr || present == nullptr) return false;
+    *value = 0;
+    *present = false;
+    DWORD type = REG_NONE;
+    DWORD byteCount = sizeof(DWORD);
+    const LSTATUS status = RegQueryValueExW(key, valueName, nullptr, &type,
+        reinterpret_cast<BYTE*>(value), &byteCount);
+    if (status == ERROR_FILE_NOT_FOUND) return true;
+    if (status != ERROR_SUCCESS) {
+        if (errorMessage != nullptr) *errorMessage = FormatWin32Error(status);
+        return false;
+    }
+    *present = type == REG_DWORD && byteCount == sizeof(DWORD);
+    if (!*present) *value = 0;
+    return true;
+}
+
 }  // namespace
 
 bool CaptureApoEndpointFxSnapshot(std::wstring_view endpointId,
@@ -281,13 +371,31 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
     }
 
     const std::wstring productClsid = UpperInvariant(ClsidString(CLSID_SystemGainApo));
-    const auto referencesProduct = [&productClsid](const std::vector<std::wstring>& clsids) {
-        return std::any_of(clsids.begin(), clsids.end(),
-            [&productClsid](const std::wstring& clsid) { return UpperInvariant(clsid) == productClsid; });
-    };
-    if (referencesProduct(legacyClsids) || referencesProduct(compositeClsids)) {
+    const std::size_t productReferenceCount = static_cast<std::size_t>(
+        std::count_if(result.referencedClsids.begin(), result.referencedClsids.end(),
+            [&productClsid](const std::wstring& clsid) {
+                return UpperInvariant(clsid) == productClsid;
+            }));
+    const bool hasUnvalidatedReference = std::any_of(
+        result.referencedClsids.begin(), result.referencedClsids.end(),
+        [&productClsid](const std::wstring& clsid) {
+            return UpperInvariant(clsid) != productClsid;
+        });
+    if (hasUnvalidatedReference) {
+        result.status = ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation;
+        result.reason = L"The endpoint effect chain contains an APO alongside this product whose coexistence has not been validated.";
+        return result;
+    }
+
+    if (productReferenceCount == 1) {
         result.status = ApoInstallPreflightStatus::ProductApoReferenceFound;
         result.reason = L"The endpoint effect chain references this product APO; verify package ownership and runtime state before changing it.";
+        return result;
+    }
+
+    if (productReferenceCount > 1) {
+        result.status = ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation;
+        result.reason = L"The product APO is referenced more than once; verify the effect-chain layout before enabling compensation.";
         return result;
     }
 
@@ -302,6 +410,115 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
     return result;
 }
 
+bool CaptureApoGlobalRegistrationSnapshot(
+    ApoGlobalRegistrationSnapshot* snapshot, std::wstring* errorMessage) {
+    if (snapshot == nullptr) {
+        if (errorMessage != nullptr) *errorMessage = L"Snapshot output is null.";
+        return false;
+    }
+    *snapshot = {};
+    const std::wstring clsid = ClsidString(CLSID_SystemGainApo);
+    if (clsid.empty()) {
+        if (errorMessage != nullptr) *errorMessage = L"The product APO CLSID could not be formatted.";
+        return false;
+    }
+
+    RegistryKey classKey;
+    if (!OpenOptionalKey(HKEY_LOCAL_MACHINE,
+            std::wstring(kProductComRegistryPath) + clsid,
+            &classKey, &snapshot->comClassKeyExists, errorMessage)) {
+        return false;
+    }
+    std::wstring inprocPath;
+    bool inprocPathPresent = false;
+    bool threadModelPresent = false;
+    std::wstring threadModel;
+    if (snapshot->comClassKeyExists) {
+        RegistryKey inprocKey;
+        if (!OpenOptionalKey(HKEY_LOCAL_MACHINE,
+                std::wstring(kProductComRegistryPath) + clsid + L"\\InProcServer32",
+                &inprocKey, &snapshot->inprocServerKeyExists, errorMessage)) {
+            return false;
+        }
+        if (snapshot->inprocServerKeyExists) {
+            if (!ReadRegistryString(inprocKey.get(), nullptr, true,
+                    &inprocPath, &inprocPathPresent, errorMessage) ||
+                !ReadRegistryString(inprocKey.get(), L"ThreadingModel", false,
+                    &threadModel, &threadModelPresent, errorMessage)) {
+                return false;
+            }
+        }
+    }
+    snapshot->inprocServerPathPresent = snapshot->inprocServerKeyExists &&
+        inprocPathPresent;
+    snapshot->threadingModelBoth = threadModelPresent &&
+        CompareStringOrdinal(threadModel.data(), static_cast<int>(threadModel.size()),
+            L"Both", -1, TRUE) == CSTR_EQUAL;
+    if (snapshot->inprocServerPathPresent) {
+        const DWORD attributes = GetFileAttributesW(inprocPath.c_str());
+        snapshot->inprocServerFileExists = attributes != INVALID_FILE_ATTRIBUTES &&
+            (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    }
+
+    RegistryKey audioEngineKey;
+    if (!OpenOptionalKey(HKEY_LOCAL_MACHINE,
+            std::wstring(kProductAudioEngineRegistryPath) + clsid,
+            &audioEngineKey, &snapshot->audioEngineKeyExists, errorMessage)) {
+        return false;
+    }
+    if (snapshot->audioEngineKeyExists) {
+        std::wstring friendlyName;
+        std::wstring apoInterface;
+        bool friendlyNamePresent = false;
+        bool apoInterfacePresent = false;
+        if (!ReadRegistryString(audioEngineKey.get(), L"FriendlyName", false,
+                &friendlyName, &friendlyNamePresent, errorMessage) ||
+            !ReadRegistryString(audioEngineKey.get(), L"APOInterface0", false,
+                &apoInterface, &apoInterfacePresent, errorMessage)) {
+            return false;
+        }
+        snapshot->audioEngineFriendlyNameMatches = friendlyNamePresent &&
+            friendlyName == kProductApoFriendlyName;
+        snapshot->audioEngineInterfacePresent = apoInterfacePresent &&
+            !apoInterface.empty();
+    }
+
+    RegistryKey audioPolicyKey;
+    bool audioPolicyExists = false;
+    if (!OpenOptionalKey(HKEY_LOCAL_MACHINE, kAudioPolicyRegistryPath,
+            &audioPolicyKey, &audioPolicyExists, errorMessage)) {
+        return false;
+    }
+    if (audioPolicyExists) {
+        DWORD disableProtectedAudioDg = 0;
+        bool policyValuePresent = false;
+        if (!ReadRegistryDword(audioPolicyKey.get(), L"DisableProtectedAudioDG",
+                &disableProtectedAudioDg, &policyValuePresent, errorMessage)) {
+            return false;
+        }
+        snapshot->unsignedApoLoadEnabled = policyValuePresent &&
+            disableProtectedAudioDg == 1;
+    }
+    return true;
+}
+
+ApoGlobalRegistrationStatus ClassifyApoGlobalRegistrationSnapshot(
+    const ApoGlobalRegistrationSnapshot& snapshot) noexcept {
+    const bool anyRegistration = snapshot.comClassKeyExists ||
+        snapshot.inprocServerKeyExists || snapshot.inprocServerPathPresent ||
+        snapshot.audioEngineKeyExists;
+    if (!anyRegistration) return ApoGlobalRegistrationStatus::NotRegistered;
+    if (snapshot.comClassKeyExists && snapshot.inprocServerKeyExists &&
+        snapshot.inprocServerPathPresent &&
+        snapshot.inprocServerFileExists && snapshot.threadingModelBoth &&
+        snapshot.audioEngineKeyExists &&
+        snapshot.audioEngineFriendlyNameMatches &&
+        snapshot.audioEngineInterfacePresent) {
+        return ApoGlobalRegistrationStatus::Registered;
+    }
+    return ApoGlobalRegistrationStatus::RegistrationIncomplete;
+}
+
 const wchar_t* ToString(ApoInstallPreflightStatus status) noexcept {
     switch (status) {
         case ApoInstallPreflightStatus::ReadyForPackage: return L"READY_FOR_PACKAGE";
@@ -310,6 +527,15 @@ const wchar_t* ToString(ApoInstallPreflightStatus status) noexcept {
         case ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation: return L"EFFECT_CHAIN_UNVERIFIED";
         case ApoInstallPreflightStatus::FxPropertiesMissing: return L"FX_PROPERTIES_MISSING";
         case ApoInstallPreflightStatus::InvalidFxProperties: return L"INVALID_FX_PROPERTIES";
+    }
+    return L"UNKNOWN";
+}
+
+const wchar_t* ToString(ApoGlobalRegistrationStatus status) noexcept {
+    switch (status) {
+        case ApoGlobalRegistrationStatus::NotRegistered: return L"NOT_REGISTERED";
+        case ApoGlobalRegistrationStatus::RegistrationIncomplete: return L"REGISTRATION_INCOMPLETE";
+        case ApoGlobalRegistrationStatus::Registered: return L"REGISTERED";
     }
     return L"UNKNOWN";
 }

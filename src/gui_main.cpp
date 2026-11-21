@@ -97,13 +97,15 @@ bool NeedsSeparateOutputEndpointRow(int logicalClientWidth) {
 bool NeedsSeparateApoStatusRow(int logicalClientWidth) {
     const int right = std::max(kWindowMargin + 1,
         logicalClientWidth - kWindowMargin);
-    return right - 400 < 200;
+    return right - 400 < 340;
 }
 
 using meeting_audio::AudioSessionInfo;
 using meeting_audio::AudioEndpointInfo;
 using meeting_audio::AudioStats;
 using meeting_audio::ApoEndpointFxSnapshot;
+using meeting_audio::ApoGlobalRegistrationSnapshot;
+using meeting_audio::ApoGlobalRegistrationStatus;
 using meeting_audio::ApoInstallPreflightResult;
 using meeting_audio::ApoInstallPreflightStatus;
 using meeting_audio::CaptureApoEndpointFxSnapshot;
@@ -391,9 +393,12 @@ private:
     std::vector<Target> targets_;
     std::vector<AudioEndpointInfo> outputEndpoints_;
     ApoInstallPreflightResult apoPreflight_{};
+    ApoGlobalRegistrationSnapshot globalApoRegistration_{};
     std::wstring apoPreflightEndpointId_;
     std::wstring apoPreflightReadError_;
+    std::wstring globalApoRegistrationReadError_;
     bool apoPreflightCaptured_ = false;
+    bool globalApoRegistrationCaptured_ = false;
     std::thread worker_;
     std::thread probeWorker_;
     std::atomic_bool stopRequested_{false};
@@ -1300,14 +1305,28 @@ void GuiApp::RefreshOutputEndpoints(bool preserveSelection) {
 }
 
 bool GuiApp::ApoPreflightAllowsCompensation() const {
-    if (!apoPreflightCaptured_ || !apoPreflightReadError_.empty()) {
+    if (!apoPreflightCaptured_ || !apoPreflightReadError_.empty() ||
+        !globalApoRegistrationCaptured_ ||
+        !globalApoRegistrationReadError_.empty() ||
+        !globalApoRegistration_.unsignedApoLoadEnabled ||
+        ClassifyApoGlobalRegistrationSnapshot(globalApoRegistration_) !=
+            ApoGlobalRegistrationStatus::Registered) {
         return false;
     }
-    return apoPreflight_.status == ApoInstallPreflightStatus::ReadyForPackage ||
-        apoPreflight_.status == ApoInstallPreflightStatus::ProductApoReferenceFound;
+    return apoPreflight_.status ==
+        ApoInstallPreflightStatus::ProductApoReferenceFound;
 }
 
 void GuiApp::RefreshApoPreflightStatus(bool force) {
+    if (force || !globalApoRegistrationCaptured_) {
+        globalApoRegistrationReadError_.clear();
+        globalApoRegistrationCaptured_ = true;
+        if (!CaptureApoGlobalRegistrationSnapshot(
+                &globalApoRegistration_, &globalApoRegistrationReadError_)) {
+            globalApoRegistration_ = {};
+        }
+    }
+
     std::wstring endpointId;
     const int selection = static_cast<int>(SendMessageW(
         outputEndpointCombo_, CB_GETCURSEL, 0, 0));
@@ -1358,31 +1377,51 @@ void GuiApp::RefreshApoPreflightStatus(bool force) {
         return;
     }
 
-    std::wstring status;
+    std::wstring endpointStatus;
     if (!apoPreflightReadError_.empty()) {
-        status = L"APO 预检：无法读取设备效果链，补偿已禁用。";
+        endpointStatus = L"端点：无法读取效果链；补偿锁定。";
     } else {
         switch (apoPreflight_.status) {
             case ApoInstallPreflightStatus::ReadyForPackage:
-                status = L"APO 预检：无现存 EFX 项；待安装和回调验证。";
+                endpointStatus = L"端点：EFX 无已知 APO；本产品尚未安装。";
                 break;
             case ApoInstallPreflightStatus::ProductApoReferenceFound:
-                status = L"APO 预检：本程序 APO 已登记；待回调验证。";
+                endpointStatus = L"端点：本产品 APO 已在效果链中。";
                 break;
             case ApoInstallPreflightStatus::LegacyR6ReferenceNeedsRecovery:
-                status = L"APO 预检：旧 R6 引用待恢复；补偿锁定。";
+                endpointStatus = L"端点：旧版 R6 引用待恢复；补偿锁定。";
                 break;
             case ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation:
-                status = L"APO 预检：现有效果链未验证；补偿锁定。";
+                endpointStatus = L"端点：现有效果链待验证；补偿锁定。";
                 break;
             case ApoInstallPreflightStatus::FxPropertiesMissing:
-                status = L"APO 预检：设备状态未知；补偿锁定。";
+                endpointStatus = L"端点：FxProperties 缺失；补偿锁定。";
                 break;
             case ApoInstallPreflightStatus::InvalidFxProperties:
-                status = L"APO 预检：效果链数据无效；补偿锁定。";
+                endpointStatus = L"端点：效果链数据无效；补偿锁定。";
                 break;
         }
     }
+
+    std::wstring registrationStatus;
+    if (!globalApoRegistrationReadError_.empty()) {
+        registrationStatus = L"全局注册：读取失败；补偿锁定。";
+    } else {
+        switch (ClassifyApoGlobalRegistrationSnapshot(globalApoRegistration_)) {
+            case ApoGlobalRegistrationStatus::NotRegistered:
+                registrationStatus = L"全局注册：尚未注册；等待 APO 安装包。";
+                break;
+            case ApoGlobalRegistrationStatus::RegistrationIncomplete:
+                registrationStatus = L"全局注册：不完整；补偿锁定。";
+                break;
+            case ApoGlobalRegistrationStatus::Registered:
+                registrationStatus = globalApoRegistration_.unsignedApoLoadEnabled
+                    ? L"全局注册：正常；等待端点回调。"
+                    : L"全局注册：受保护加载条件未确认；补偿锁定。";
+                break;
+        }
+    }
+    const std::wstring status = endpointStatus + L"\r\n" + registrationStatus;
     SetWindowTextW(apoDeviceStatusLabel_, status.c_str());
 }
 
