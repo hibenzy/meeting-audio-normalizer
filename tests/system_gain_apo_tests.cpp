@@ -260,9 +260,10 @@ private:
 };
 
 bool TestAggregation(DllGetClassObjectFunction getClassObject,
-                     DllCanUnloadNowFunction canUnloadNow) {
+                     DllCanUnloadNowFunction canUnloadNow,
+                     REFCLSID classId) {
     IClassFactory* factory = nullptr;
-    if (FAILED(getClassObject(meeting_audio::CLSID_SystemGainApo,
+    if (FAILED(getClassObject(classId,
             __uuidof(IClassFactory), reinterpret_cast<void**>(&factory))) ||
         factory == nullptr) {
         return false;
@@ -294,7 +295,7 @@ bool TestAggregation(DllGetClassObjectFunction getClassObject,
                 APO_REG_PROPERTIES* properties = nullptr;
                 const HRESULT registration = apo->GetRegistrationProperties(&properties);
                 passed = passed && SUCCEEDED(registration) && properties != nullptr &&
-                    properties->clsid == meeting_audio::CLSID_SystemGainApo;
+                    properties->clsid == classId;
                 if (properties != nullptr) CoTaskMemFree(properties);
 
                 constexpr wchar_t kAggregateEndpointId[] =
@@ -303,7 +304,7 @@ bool TestAggregation(DllGetClassObjectFunction getClassObject,
                 auto* devices = new TestAudioDeviceCollection(device);
                 APOInitSystemEffects initialization{};
                 initialization.APOInit.cbSize = sizeof(initialization);
-                initialization.APOInit.clsid = meeting_audio::CLSID_SystemGainApo;
+                initialization.APOInit.clsid = classId;
                 initialization.pDeviceCollection = devices;
                 const HRESULT initResult = apo->Initialize(sizeof(initialization),
                     reinterpret_cast<BYTE*>(&initialization));
@@ -357,7 +358,10 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
 
-    if (!TestAggregation(getClassObject, canUnloadNow)) {
+    if (!TestAggregation(getClassObject, canUnloadNow,
+            meeting_audio::CLSID_SystemGainApo) ||
+        !TestAggregation(getClassObject, canUnloadNow,
+            meeting_audio::CLSID_SystemGainApoComponentized)) {
         std::cerr << "APO COM aggregation identity or lifetime is invalid\n";
         FreeLibrary(module);
         return 1;

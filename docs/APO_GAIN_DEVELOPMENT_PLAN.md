@@ -1,6 +1,6 @@
 # 会话音量到顶后的 APO 增益与播放设备选择
 
-**状态**　实施中。M0 设备基线数据已采集，但安装就绪判定为 `INCONCLUSIVE`：Realtek 端点仍有无法解析的旧 R6 APO CompositeFX 引用。M1 离线控制与 APO 组件已完成；M2 的只读端点预检、安全门，以及按播放/捕获设备展示和保存播放设备选择的 UI 切片已实现。设备级安装/恢复管理器、签名驱动包和本项目 APO 实机验收尚未完成；当前选择器只保存设备偏好，不修改系统或端点。方案日期为 2026-11-21。开发起点为 GitHub `v1.0.0`（`d901ae4`），工作分支为 `codex/apo-device-gain-plan`。本文中的增益、时间和测量容差都是首轮验收的建议值。
+**状态**　实施中。M0 设备基线数据已采集，但安装就绪判定为 `INCONCLUSIVE`：Realtek 端点仍有无法解析的旧 R6 APO CompositeFX 引用。M1 离线控制与 APO 组件已完成；M2 的只读端点预检、组件化 APO PnP 预检、安全门，以及按播放/捕获设备展示和保存播放设备选择的 UI 切片已实现。当前候选包只覆盖 HDAUDIO、INTELAUDIO 和 Bluetooth A2DP 设备系列，尚未证明每个厂商驱动组合均兼容。设备级安装/恢复管理器、签名驱动包和本项目 APO 实机验收尚未完成；当前选择器只保存设备偏好，不修改系统或端点。方案日期为 2026-11-21。开发起点为 GitHub `v1.0.0`（`d901ae4`），工作分支为 `codex/apo-device-gain-plan`。本文中的增益、时间和测量容差都是首轮验收的建议值。
 
 ## 1. 用户应看到的行为
 
@@ -64,7 +64,7 @@ GUI 与 APO 复用 R6 的按端点共享状态。每次控制会话取得新的�
 | 复选框与“应用” | 勾选表示请求在该端点安装，取消勾选表示请求移除。再次打开时回显已安装设备，应用前列出增删清单。允许多个设备保持安装，活动增益只跟随本次选定且已验证的一个端点 |
 | 状态与故障排除 | 分别显示“可安装 / 实验性 / 不支持”“已安装·待验证 / 需重启 / 恢复待处理”和实时的“处理中 / 正在补偿 / 限幅 / 已旁路”。故障排除可查看失败阶段、重测或恢复该设备。普通启动仅刷新状态 |
 
-**当前已实现的选择器范围。** “APO 设备...”窗口从 MMDevice 同时枚举播放与捕获端点，显示设备类型、友好名、默认角色和端点效果链预检状态；捕获端点只读，禁用、未连接、旧 R6 或其他未验证效果链的播放端点不能新增选择。多选结果按完整 endpoint ID 写入版本 11 的设置文件；重新枚举不到的已保存端点以可清除的条目保留。当前“保存选择”只保存目标偏好，既不安装/卸载 APO，也不写注册表；运行时还要求当前播放端点已选中，且原有全局注册、端点预检与回调门禁全部通过。签名包和设备级安装/恢复事务仍是后续工作。
+**当前已实现的选择器范围。** “APO 设备...”窗口从 MMDevice 同时枚举播放与捕获端点，显示设备类型、友好名、默认角色和端点效果链预检状态；捕获端点只读，禁用、未连接、旧 R6 或其他未验证效果链的播放端点不能新增选择。多选结果按完整 endpoint ID 写入版本 11 的设置文件；重新枚举不到的已保存端点以可清除的条目保留。当前“保存选择”只保存目标偏好，既不安装/卸载 APO，也不写注册表；运行时要求当前播放端点已选中、端点效果链包含本产品 APO，并通过组件化设备预检或旧式全局兼容路径及回调门禁。签名包和设备级安装/恢复事务仍是后续工作。
 
 **APO 兼容边界。** Equalizer APO 的设备选择流程可作为旧式全局 COM/AudioEngine 注册加所选端点 EFX 链接入的行为参照；该流程不等同于现代组件化 APO 驱动包。微软文档要求组件化 APO 是对应音频设备的 PnP 子设备，且一个全局 APO 不能供多个不同驱动共用。因此，本项目不能只凭端点枚举或设备名称就宣称通用安装：正式支持应按操作系统和经过验证的驱动硬件 ID/CHID 提供包；未匹配到兼容包的端点应灰显。仍采用 Equalizer APO 式端点链写入时，必须将它明确列为兼容性路径，并单独核验签名、加载策略、原有链快照和恢复能力。[微软组件化 APO 部署说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/implementing-audio-processing-objects) · [Equalizer APO 设备效果链实现参照](https://github.com/mirror/equalizerapo/blob/master/DeviceAPOInfo.cpp)
 
@@ -122,3 +122,9 @@ Windows 10 x64 与 Windows 11 x64 分别验收。Windows 10 用 `SoftwareCompone
 2026-11-22 完成 M2 离线恢复事务规划切片：新增三份端点 `FxProperties` 快照的纯规划函数，逐值判断原始值、产品记录写入值与当前值；仅当产品拥有的当前值仍与记录写入一致时，才生成 compare-before-write 恢复项。第三方新增值保留；产品拥有值被外部改写、端点身份不一致或快照无效时拒绝整份计划；由本事务创建的键只标记为“值恢复后且确认键为空才可删除”。应用阶段必须重新核对键状态与每个当前值。本切片只有快照和合成用例，不包含注册表应用器、持久日志、安装/卸载或设备操作。Visual Studio x64 Debug/Release 构建通过，CTest 两种配置各 `11/11`，Release CLI `self-test` 通过。实际 M2 安装仍受未解析的旧 R6 Realtek CompositeFX 链、产品 COM 注册不完整及正式 INF/签名包缺失阻挡；未操作音频设备或注册表。
 
 2026-11-22 按微软组件化 APO 部署模型补入 Win10 `SoftwareComponent`、Win11 `AudioProcessingObject` 及 HDAUDIO/INTELAUDIO/Bluetooth A2DP 候选扩展 INF，并新增包源静态检查和 WDK 包构建脚本。组件使用设备相对 `HKR` COM/AudioEngine 注册；不再把机器级全局 COM 注册作为正式组件包的部署依据。通用 USB、Bluetooth HFP、虚拟输出及每个硬件/驱动组合仍未验证；泛化扩展包的实际 PnP 影响面、端点隔离、设备事务和 GUI/安装器接入仍待实现。构建脚本只向忽略的 `build-vs` 生成无签名候选包，不执行安装或安全策略变更。`InfVerif` 与 `Inf2Cat` 对 Win10/Win11 两套候选均通过并生成 CAT；Visual Studio Debug/Release 构建通过，CTest 两种配置各 `12/12`，Release CLI `self-test` 通过。候选目录为 `build-vs/apo-component-packages/20261122-033849/`，CAT 未签名。当前运行时门禁仍依赖旧式全局注册，尚未接入组件包状态和持久安装事务；正式签名和实机验收未完成。
+
+2026-11-22 完成 M2 组件化 APO 只读预检接入：通过 MMDevice endpoint GUID 查找当前 `AudioEndpoint` PnP 节点，再沿父链关联 HDAUDIO、INTELAUDIO 或 Bluetooth A2DP 音频设备，只接受该父链下唯一且已启动的产品组件。预检核对 Windows 10 build 19041+ 的 `SoftwareComponent`、Windows 11 build 22000+ 的 `AudioProcessingObject`、产品硬件 ID 与驱动版本；不写注册表、不安装驱动。主窗口正增益门禁现在允许符合组件包预检的设备路径，并保留既有全局注册作为旧式兼容回退；两者都仍要求所选端点 FxProperties 恰有一个本产品 EFX 引用、设备被用户选择且运行时回调/计量门禁有效。为遵守 HKR 隔离注册的 CLSID 独立性，组件包改用独立于旧式全局 APO 的 CLSID；扩展 INF 将该 CLSID 作为 `REG_MULTI_SZ` 写入 Composite EFX。组件状态只证明 PnP 结构、启动状态和部分包元数据，不证明 AudioDG 已加载或实际增益；`DriverInfPath` 当前只检查非空，尚未完成已发布 INF 的哈希/签名/事务来源认证。
+
+Release GUI 的只读检查关联到当前 Realtek 默认端点及受支持音频父链，显示本项目组件尚未安装；端点效果链仍因旧 R6 引用待恢复而锁定补偿。设备选择器列出 18 个播放端点和 13 个捕获端点，说明保存只记录设备选择，本轮取消关闭且未保存任何改动。Visual Studio x64 Debug/Release 构建通过，CTest 两种配置各 `12/12`，Release CLI `self-test` 通过。没有安装 APO、写设备注册表或启动实际增益；旧 R6 FxProperties 恢复、事务管理器、驱动包签名与 AudioDG/声学验收仍待完成。
+
+随后按微软样例修正包绑定：扩展 INF 通过 `PKEY_CompositeFX_EndpointEffectClsid` 将新的组件化 CLSID 写入 Composite EFX `REG_MULTI_SZ`；APO DLL 的类工厂、`GetRegistrationProperties` 和 `Initialize` 按请求的 CLSID 区分旧式全局与组件化实例。旧 CLSID 继续用于全局兼容路径，端点预检将两者识别为本产品，但多个产品引用仍会锁定。包源静态检查通过；WDK `InfVerif` 和 `Inf2Cat` 对 Win10/Win11 候选均无错误或警告并生成无签名 CAT，输出位于 `build-vs/apo-component-packages/20261122-042502/`。修正后的 Visual Studio Debug/Release 构建和 CTest 各 `12/12` 通过，Release CLI `self-test` 通过。微软文档指出组件化 APO 需使用独立 CLSID，并以 Composite EFX 多字符串记录效果列表。[组件化 APO 注册与 CLSID 要求](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/implementing-audio-processing-objects) · [Composite EFX 属性定义](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/pkey-compositefx-endpointeffectclsid)

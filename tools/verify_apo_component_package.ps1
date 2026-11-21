@@ -7,7 +7,7 @@ $source = (Resolve-Path -LiteralPath $PackageSource).Path
 $extensionPath = Join-Path $source 'AudioDeviceExtension.inf'
 $win10Path = Join-Path $source 'SystemGainApo_Win10.inf'
 $win11Path = Join-Path $source 'SystemGainApo_Win11.inf'
-$expectedClsid = '{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}'
+$expectedClsid = '{5942E524-E2ED-4EAB-A5B7-9B2587240838}'
 $expectedComponentId = 'VEN_MAN&CID_SYSTEM_GAIN_APO'
 $expectedApoInterface = '{FD7F2B29-24D0-4B5C-B177-592C39F9CA10}'
 
@@ -32,6 +32,8 @@ Assert-Contains $extension '(?m)^%Device\.BluetoothA2dpExtensionDesc%\s*=\s*Blue
 Assert-Contains $extension '(?m)^AddComponent\s*=\s*SystemGainApo,,SystemGainApo_Component\s*$' 'The extension must add the product APO child component.'
 Assert-Contains $extension '(?m)^ComponentIDs\s*=\s*VEN_MAN&CID_SYSTEM_GAIN_APO\s*$' 'The extension component ID does not match the APO package.'
 Assert-Contains $extension '(?m)^HKR,FX\\0,%PKEY_FX_Association%,,%KSNODETYPE_ANY%\s*$' 'The extension must create the endpoint effects association.'
+Assert-Contains $extension '(?m)^HKR,FX\\0,%PKEY_CompositeFX_EndpointEffectClsid%,0x00010000,%SYSTEM_GAIN_APO_CLSID%\s*$' 'The extension must add the componentized APO to the Composite EFX list as REG_MULTI_SZ.'
+Assert-Contains $extension ([regex]::Escape($expectedClsid)) 'The extension endpoint effect must use the componentized APO CLSID.'
 if ($extension -match '(?i)Realtek|VEN_10EC|SUBSYS_') {
     throw 'The generic extension source must not contain vendor- or model-specific IDs.'
 }
@@ -54,6 +56,6 @@ foreach ($profile in @(
 $headerPath = Join-Path $source '..\..\include\meeting_audio\system_gain_apo.h'
 $headerPath = [System.IO.Path]::GetFullPath($headerPath)
 $header = Get-Content -LiteralPath $headerPath -Raw
-Assert-Contains $header '0x7bfb47e5,\s*0x40c2,\s*0x4798,\s*\{0x9d,\s*0xb5,\s*0xa8,\s*0xca,\s*0xb8,\s*0xbd,\s*0x74,\s*0x6b\}' 'The package CLSID does not match CLSID_SystemGainApo in the APO source.'
+Assert-Contains $header 'CLSID_SystemGainApoComponentized\s*=\s*\{\s*0x5942e524,\s*0xe2ed,\s*0x4eab,\s*\{0xa5,\s*0xb7,\s*0x9b,\s*0x25,\s*0x87,\s*0x24,\s*0x08,\s*0x38\}' 'The package CLSID does not match CLSID_SystemGainApoComponentized in the APO source.'
 
 Write-Output 'APO component package source checks passed; device/runtime compatibility is not implied.'

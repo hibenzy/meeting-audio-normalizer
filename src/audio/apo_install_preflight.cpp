@@ -456,26 +456,34 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
         return result;
     }
 
-    const std::wstring productClsid = UpperInvariant(ClsidString(CLSID_SystemGainApo));
-    const auto countProductReferences = [&productClsid](
+    const std::vector<std::wstring> productClsids = {
+        UpperInvariant(ClsidString(CLSID_SystemGainApo)),
+        UpperInvariant(ClsidString(CLSID_SystemGainApoComponentized)),
+    };
+    const auto isProductClsid = [&productClsids](const std::wstring& clsid) {
+        const std::wstring normalized = UpperInvariant(clsid);
+        return std::find(productClsids.begin(), productClsids.end(), normalized) !=
+            productClsids.end();
+    };
+    const auto countProductReferences = [&isProductClsid](
         const std::vector<std::wstring>& clsids) {
         return static_cast<std::size_t>(
             std::count_if(clsids.begin(), clsids.end(),
-                [&productClsid](const std::wstring& clsid) {
-                    return UpperInvariant(clsid) == productClsid;
+                [&isProductClsid](const std::wstring& clsid) {
+                    return isProductClsid(clsid);
                 }));
     };
     const std::size_t productReferenceCount = countProductReferences(
         result.referencedClsids);
     const std::size_t endpointProductReferenceCount = static_cast<std::size_t>(
         std::count_if(endpointEffectClsids.begin(), endpointEffectClsids.end(),
-            [&productClsid](const std::wstring& clsid) {
-                return UpperInvariant(clsid) == productClsid;
+            [&isProductClsid](const std::wstring& clsid) {
+                return isProductClsid(clsid);
             }));
     const bool hasUnvalidatedReference = std::any_of(
         result.referencedClsids.begin(), result.referencedClsids.end(),
-        [&productClsid](const std::wstring& clsid) {
-            return UpperInvariant(clsid) != productClsid;
+        [&isProductClsid](const std::wstring& clsid) {
+            return !isProductClsid(clsid);
         });
     if (hasUnvalidatedReference) {
         result.status = ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation;

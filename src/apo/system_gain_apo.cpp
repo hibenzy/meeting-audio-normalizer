@@ -128,8 +128,8 @@ class SystemGainApo final : public IAudioProcessingObject,
                             public IAudioProcessingObjectConfiguration,
                             public IAudioSystemEffects2 {
 public:
-    explicit SystemGainApo(IUnknown* outer)
-        : innerUnknown_(this), controllingUnknown_(outer != nullptr
+    SystemGainApo(IUnknown* outer, REFCLSID classId)
+        : classId_(classId), innerUnknown_(this), controllingUnknown_(outer != nullptr
             ? outer : static_cast<IUnknown*>(&innerUnknown_)) {
         g_liveObjects.fetch_add(1, std::memory_order_relaxed);
     }
@@ -226,7 +226,7 @@ public:
             return E_OUTOFMEMORY;
         }
         std::memset(registration, 0, allocationSize);
-        registration->clsid = meeting_audio::CLSID_SystemGainApo;
+        registration->clsid = classId_;
         registration->Flags = static_cast<APO_FLAG>(
             APO_FLAG_DEFAULT | APO_FLAG_INPLACE);
         wcscpy_s(registration->szFriendlyName,
@@ -262,7 +262,7 @@ public:
                 dataSize, init->cbSize);
             return E_INVALIDARG;
         }
-        if (init->clsid != meeting_audio::CLSID_SystemGainApo) {
+        if (init->clsid != classId_) {
             TraceSystemGainApoInitialization("InvalidClassId",
                 APOERR_INVALID_APO_CLSID, dataSize, init->cbSize);
             return APOERR_INVALID_APO_CLSID;
@@ -594,6 +594,7 @@ private:
         SystemGainApo* owner_;
     };
 
+    CLSID classId_;
     InnerUnknown innerUnknown_;
     IUnknown* controllingUnknown_;
     volatile LONG references_ = 1;
@@ -610,7 +611,7 @@ private:
 
 class SystemGainClassFactory final : public IClassFactory {
 public:
-    SystemGainClassFactory() {
+    explicit SystemGainClassFactory(REFCLSID classId) : classId_(classId) {
         g_liveObjects.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -661,7 +662,7 @@ public:
             return CLASS_E_NOAGGREGATION;
         }
 
-        auto* instance = new (std::nothrow) SystemGainApo(outer);
+        auto* instance = new (std::nothrow) SystemGainApo(outer, classId_);
         if (instance == nullptr) {
             TraceSystemGainApoActivation("ClassFactoryCreateInstanceOutOfMemory",
                 E_OUTOFMEMORY);
@@ -685,6 +686,7 @@ public:
     }
 
 private:
+    CLSID classId_;
     volatile LONG references_ = 1;
 };
 
@@ -701,13 +703,14 @@ STDAPI DllGetClassObject(REFCLSID classId, REFIID interfaceId, void** object) {
         return E_POINTER;
     }
     *object = nullptr;
-    if (classId != meeting_audio::CLSID_SystemGainApo) {
+    if (classId != meeting_audio::CLSID_SystemGainApo &&
+        classId != meeting_audio::CLSID_SystemGainApoComponentized) {
         TraceSystemGainApoActivation("DllGetClassObjectClassNotAvailable",
             CLASS_E_CLASSNOTAVAILABLE);
         return CLASS_E_CLASSNOTAVAILABLE;
     }
 
-    auto* factory = new (std::nothrow) SystemGainClassFactory();
+    auto* factory = new (std::nothrow) SystemGainClassFactory(classId);
     if (factory == nullptr) {
         TraceSystemGainApoActivation("DllGetClassObjectOutOfMemory",
             E_OUTOFMEMORY);

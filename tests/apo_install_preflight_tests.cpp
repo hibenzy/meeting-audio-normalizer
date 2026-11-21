@@ -1,3 +1,4 @@
+#include "meeting_audio/apo_component_preflight.h"
 #include "meeting_audio/apo_install_preflight.h"
 #include "meeting_audio/system_gain_apo.h"
 
@@ -51,6 +52,10 @@ int main() {
     using meeting_audio::ApoGlobalRegistrationStatus;
     using meeting_audio::ApoInstallPreflightStatus;
     using meeting_audio::ApoEndpointFxRestorePlanStatus;
+    using meeting_audio::ApoComponentDeviceSnapshot;
+    using meeting_audio::ApoComponentPreflightStatus;
+    using meeting_audio::ApoEndpointComponentSnapshot;
+    using meeting_audio::ClassifyApoEndpointComponentSnapshot;
     using meeting_audio::ClassifyApoGlobalRegistrationSnapshot;
     using meeting_audio::ClassifyApoEndpointFxSnapshot;
     using meeting_audio::IsApoEndpointSelectionChangeAllowed;
@@ -60,6 +65,81 @@ int main() {
     constexpr wchar_t kLegacyEfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7";
     constexpr wchar_t kCompositeEfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},15";
     int failures = 0;
+
+    const auto MakeComponentSnapshot = [] {
+        ApoEndpointComponentSnapshot componentSnapshot;
+        componentSnapshot.endpointId =
+            L"{0.0.0.00000000}.{01234567-89AB-CDEF-0123-456789ABCDEF}";
+        componentSnapshot.endpointGuid = L"{01234567-89AB-CDEF-0123-456789ABCDEF}";
+        componentSnapshot.osBuild = 19044;
+        componentSnapshot.endpointPresent = true;
+        componentSnapshot.supportedAudioParentFound = true;
+
+        ApoComponentDeviceSnapshot component;
+        component.instanceId = L"SWD\\SYSTEMGAINAPO\\0000";
+        component.parentInstanceId = L"HDAUDIO\\FUNC_01&VEN_10EC&DEV_0662";
+        component.hardwareId = meeting_audio::kSystemGainApoComponentHardwareId;
+        component.deviceClass = L"SoftwareComponent";
+        component.publishedInfPath = L"oem42.inf";
+        component.driverVersion = meeting_audio::kSystemGainApoComponentDriverVersion;
+        component.parentMatchesEndpointPath = true;
+        component.present = true;
+        component.started = true;
+        componentSnapshot.components.push_back(std::move(component));
+        return componentSnapshot;
+    };
+
+    auto componentSnapshot = MakeComponentSnapshot();
+    failures += !Expect(ClassifyApoEndpointComponentSnapshot(componentSnapshot).status ==
+        ApoComponentPreflightStatus::Ready,
+        "a started Win10 SoftwareComponent with matching package metadata is accepted");
+
+    componentSnapshot.osBuild = 22621;
+    componentSnapshot.components[0].deviceClass = L"AudioProcessingObject";
+    failures += !Expect(ClassifyApoEndpointComponentSnapshot(componentSnapshot).status ==
+        ApoComponentPreflightStatus::Ready,
+        "a started Win11 AudioProcessingObject with matching package metadata is accepted");
+
+    componentSnapshot.components[0].deviceClass = L"SoftwareComponent";
+    failures += !Expect(ClassifyApoEndpointComponentSnapshot(componentSnapshot).status ==
+        ApoComponentPreflightStatus::ComponentClassMismatch,
+        "the component class must match the current Windows generation");
+
+    componentSnapshot = MakeComponentSnapshot();
+    componentSnapshot.components[0].driverVersion = L"0.9.0.0";
+    failures += !Expect(ClassifyApoEndpointComponentSnapshot(componentSnapshot).status ==
+        ApoComponentPreflightStatus::PackageMismatch,
+        "a different installed package version is rejected");
+
+    componentSnapshot = MakeComponentSnapshot();
+    componentSnapshot.components.clear();
+    failures += !Expect(ClassifyApoEndpointComponentSnapshot(componentSnapshot).status ==
+        ApoComponentPreflightStatus::NotInstalled,
+        "a supported endpoint without the APO child is reported as not installed");
+
+    componentSnapshot = MakeComponentSnapshot();
+    componentSnapshot.components.push_back(componentSnapshot.components.front());
+    failures += !Expect(ClassifyApoEndpointComponentSnapshot(componentSnapshot).status ==
+        ApoComponentPreflightStatus::Ambiguous,
+        "multiple matching APO children are rejected as ambiguous");
+
+    componentSnapshot = MakeComponentSnapshot();
+    componentSnapshot.supportedAudioParentFound = false;
+    failures += !Expect(ClassifyApoEndpointComponentSnapshot(componentSnapshot).status ==
+        ApoComponentPreflightStatus::UnsupportedAudioFamily,
+        "an endpoint outside the supported audio hardware families is rejected");
+
+    componentSnapshot = MakeComponentSnapshot();
+    componentSnapshot.components[0].started = false;
+    failures += !Expect(ClassifyApoEndpointComponentSnapshot(componentSnapshot).status ==
+        ApoComponentPreflightStatus::ComponentNotStarted,
+        "a matching but stopped APO child keeps compensation locked");
+
+    componentSnapshot = MakeComponentSnapshot();
+    componentSnapshot.components[0].parentMatchesEndpointPath = false;
+    failures += !Expect(ClassifyApoEndpointComponentSnapshot(componentSnapshot).status ==
+        ApoComponentPreflightStatus::ParentMismatch,
+        "an APO child outside the selected endpoint ancestry is rejected");
 
     failures += !Expect(!IsApoEndpointSelectionChangeAllowed(false, false, true),
         "a blocked endpoint cannot be newly selected");
@@ -207,6 +287,13 @@ int main() {
     failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
         ApoInstallPreflightStatus::ProductApoReferenceFound,
         "the product CLSID is reported separately from third-party effects");
+
+    snapshot = EmptySnapshot();
+    snapshot.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,
+        {L"{5942E524-E2ED-4EAB-A5B7-9B2587240838}"}));
+    failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
+        ApoInstallPreflightStatus::ProductApoReferenceFound,
+        "the device-relative componentized APO CLSID is recognized as this product");
 
     snapshot.values.push_back(MakeStringValue(kLegacyEfx, REG_SZ,
         {L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"}));

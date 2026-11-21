@@ -3,7 +3,9 @@
 These sources define separate driver packages for Windows 10 and Windows 11.
 Windows 10 uses `Class=SoftwareComponent`; Windows 11 21H2 and later uses
 `Class=AudioProcessingObject`. Both register the APO with device-relative
-`HKR` keys and use the component ID `SWC\VEN_MAN&CID_SYSTEM_GAIN_APO`.
+`HKR` keys and use the component ID `SWC\VEN_MAN&CID_SYSTEM_GAIN_APO`. The
+extension INF adds the componentized CLSID to the Composite EFX list; that CLSID
+is intentionally distinct from the legacy machine-wide APO CLSID.
 
 `AudioDeviceExtension.inf` adds that component to candidate HDAUDIO,
 INTELAUDIO, and Bluetooth A2DP audio families. Those compatible IDs identify

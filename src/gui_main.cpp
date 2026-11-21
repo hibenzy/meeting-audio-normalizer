@@ -1,4 +1,5 @@
 #include "meeting_audio/feedback_controller.h"
+#include "meeting_audio/apo_component_preflight.h"
 #include "meeting_audio/apo_install_preflight.h"
 #include "meeting_audio/loopback_capture.h"
 #include "meeting_audio/normalization_engine.h"
@@ -106,12 +107,16 @@ using meeting_audio::AudioSessionInfo;
 using meeting_audio::AudioEndpointDirection;
 using meeting_audio::AudioEndpointInfo;
 using meeting_audio::AudioStats;
+using meeting_audio::ApoComponentPreflightStatus;
+using meeting_audio::ApoEndpointComponentSnapshot;
 using meeting_audio::ApoEndpointFxSnapshot;
 using meeting_audio::ApoGlobalRegistrationSnapshot;
 using meeting_audio::ApoGlobalRegistrationStatus;
 using meeting_audio::ApoInstallPreflightResult;
 using meeting_audio::ApoInstallPreflightStatus;
 using meeting_audio::CaptureApoEndpointFxSnapshot;
+using meeting_audio::CaptureApoEndpointComponentSnapshot;
+using meeting_audio::ClassifyApoEndpointComponentSnapshot;
 using meeting_audio::ClassifyApoEndpointFxSnapshot;
 using meeting_audio::FeedbackControllerConfig;
 using meeting_audio::LoopbackCapture;
@@ -418,12 +423,15 @@ private:
     std::vector<Target> targets_;
     std::vector<AudioEndpointInfo> outputEndpoints_;
     std::vector<std::wstring> apoSelectedRenderEndpointIds_;
+    ApoEndpointComponentSnapshot apoComponentPreflight_{};
     ApoInstallPreflightResult apoPreflight_{};
     ApoGlobalRegistrationSnapshot globalApoRegistration_{};
     std::wstring apoPreflightEndpointId_;
     std::wstring apoPreflightReadError_;
+    std::wstring apoComponentPreflightReadError_;
     std::wstring globalApoRegistrationReadError_;
     bool apoPreflightCaptured_ = false;
+    bool apoComponentPreflightCaptured_ = false;
     bool globalApoRegistrationCaptured_ = false;
     std::thread worker_;
     std::thread probeWorker_;
@@ -1586,12 +1594,17 @@ void GuiApp::RefreshOutputEndpoints(bool preserveSelection) {
 }
 
 bool GuiApp::ApoPreflightAllowsCompensation() const {
+    const bool componentPathReady = apoComponentPreflightCaptured_ &&
+        apoComponentPreflightReadError_.empty() &&
+        ClassifyApoEndpointComponentSnapshot(apoComponentPreflight_).status ==
+            ApoComponentPreflightStatus::Ready;
+    const bool legacyGlobalPathReady = globalApoRegistrationCaptured_ &&
+        globalApoRegistrationReadError_.empty() &&
+        globalApoRegistration_.unsignedApoLoadEnabled &&
+        ClassifyApoGlobalRegistrationSnapshot(globalApoRegistration_) ==
+            ApoGlobalRegistrationStatus::Registered;
     if (!apoPreflightCaptured_ || !apoPreflightReadError_.empty() ||
-        !globalApoRegistrationCaptured_ ||
-        !globalApoRegistrationReadError_.empty() ||
-        !globalApoRegistration_.unsignedApoLoadEnabled ||
-        ClassifyApoGlobalRegistrationSnapshot(globalApoRegistration_) !=
-            ApoGlobalRegistrationStatus::Registered) {
+        (!componentPathReady && !legacyGlobalPathReady)) {
         return false;
     }
     if (std::find(apoSelectedRenderEndpointIds_.begin(),
@@ -1630,10 +1643,13 @@ void GuiApp::RefreshApoPreflightStatus(bool force) {
         apoPreflightEndpointId_ = endpointId;
         apoPreflightReadError_.clear();
         apoPreflightCaptured_ = true;
+        apoComponentPreflightReadError_.clear();
+        apoComponentPreflightCaptured_ = true;
         if (endpointId.empty()) {
             apoPreflight_ = {};
             apoPreflight_.status = ApoInstallPreflightStatus::FxPropertiesMissing;
             apoPreflight_.reason = L"No active render endpoint is selected.";
+            apoComponentPreflight_ = {};
         } else {
             ApoEndpointFxSnapshot snapshot;
             if (!CaptureApoEndpointFxSnapshot(endpointId, &snapshot, &apoPreflightReadError_)) {
@@ -1642,6 +1658,10 @@ void GuiApp::RefreshApoPreflightStatus(bool force) {
                 apoPreflight_.reason = L"The selected endpoint's FxProperties could not be read.";
             } else {
                 apoPreflight_ = ClassifyApoEndpointFxSnapshot(snapshot);
+            }
+            if (!CaptureApoEndpointComponentSnapshot(endpointId,
+                    &apoComponentPreflight_, &apoComponentPreflightReadError_)) {
+                apoComponentPreflight_ = {};
             }
         }
     }
@@ -1689,23 +1709,59 @@ void GuiApp::RefreshApoPreflightStatus(bool force) {
         }
     }
 
-    std::wstring registrationStatus;
-    if (!globalApoRegistrationReadError_.empty()) {
-        registrationStatus = L"全局注册：读取失败；补偿锁定。";
+    std::wstring componentStatus;
+    if (!apoComponentPreflightReadError_.empty()) {
+        componentStatus = L"设备组件：PnP 预检读取失败。";
     } else {
-        switch (ClassifyApoGlobalRegistrationSnapshot(globalApoRegistration_)) {
-            case ApoGlobalRegistrationStatus::NotRegistered:
-                registrationStatus = L"全局注册：尚未注册；等待 APO 安装包。";
+        switch (ClassifyApoEndpointComponentSnapshot(apoComponentPreflight_).status) {
+            case ApoComponentPreflightStatus::Ready:
+                componentStatus = L"设备组件：已匹配并启动；仍需效果链和回调验证。";
                 break;
-            case ApoGlobalRegistrationStatus::RegistrationIncomplete:
-                registrationStatus = L"全局注册：不完整；补偿锁定。";
+            case ApoComponentPreflightStatus::InvalidEndpoint:
+                componentStatus = L"设备组件：播放端点 ID 无效。";
                 break;
-            case ApoGlobalRegistrationStatus::Registered:
-                registrationStatus = globalApoRegistration_.unsignedApoLoadEnabled
-                    ? L"全局注册：正常；等待端点回调。"
-                    : L"全局注册：受保护加载条件未确认；补偿锁定。";
+            case ApoComponentPreflightStatus::EndpointNotFound:
+                componentStatus = L"设备组件：PnP 中未找到该播放端点。";
+                break;
+            case ApoComponentPreflightStatus::UnsupportedWindowsVersion:
+                componentStatus = L"设备组件：当前 Windows 版本不在包支持范围。";
+                break;
+            case ApoComponentPreflightStatus::UnsupportedAudioFamily:
+                componentStatus = L"设备组件：当前音频设备系列不在包支持范围。";
+                break;
+            case ApoComponentPreflightStatus::NotInstalled:
+                componentStatus = L"设备组件：尚未安装；只读预检未修改设备。";
+                break;
+            case ApoComponentPreflightStatus::Ambiguous:
+                componentStatus = L"设备组件：发现多个匹配项；补偿锁定。";
+                break;
+            case ApoComponentPreflightStatus::ParentMismatch:
+                componentStatus = L"设备组件：与所选设备父链不匹配；补偿锁定。";
+                break;
+            case ApoComponentPreflightStatus::ComponentNotStarted:
+                componentStatus = L"设备组件：已安装但未启动；补偿锁定。";
+                break;
+            case ApoComponentPreflightStatus::ComponentClassMismatch:
+                componentStatus = L"设备组件：组件类与 Windows 版本不匹配。";
+                break;
+            case ApoComponentPreflightStatus::PackageMismatch:
+                componentStatus = L"设备组件：包版本或硬件 ID 不匹配。";
                 break;
         }
+    }
+    const bool legacyGlobalPathReady = globalApoRegistrationCaptured_ &&
+        globalApoRegistrationReadError_.empty() &&
+        globalApoRegistration_.unsignedApoLoadEnabled &&
+        ClassifyApoGlobalRegistrationSnapshot(globalApoRegistration_) ==
+            ApoGlobalRegistrationStatus::Registered;
+    if (!legacyGlobalPathReady &&
+        ClassifyApoEndpointComponentSnapshot(apoComponentPreflight_).status !=
+            ApoComponentPreflightStatus::Ready) {
+        componentStatus += L" 补偿锁定。";
+    } else if (legacyGlobalPathReady &&
+        ClassifyApoEndpointComponentSnapshot(apoComponentPreflight_).status !=
+            ApoComponentPreflightStatus::Ready) {
+        componentStatus += L" 旧版全局注册路径可用。";
     }
     if (std::find(apoSelectedRenderEndpointIds_.begin(),
             apoSelectedRenderEndpointIds_.end(), apoPreflightEndpointId_) ==
@@ -1714,7 +1770,7 @@ void GuiApp::RefreshApoPreflightStatus(bool force) {
     } else {
         endpointStatus += L"（设备已选择）";
     }
-    const std::wstring status = endpointStatus + L"\r\n" + registrationStatus;
+    const std::wstring status = endpointStatus + L"\r\n" + componentStatus;
     SetWindowTextW(apoDeviceStatusLabel_, status.c_str());
 }
 

@@ -67,6 +67,7 @@ target_link_libraries(meeting_tone_source PRIVATE
 )
 
 add_library(meeting_audio_system_gain STATIC
+    src/audio/apo_component_preflight.cpp
     src/audio/apo_install_preflight.cpp
     src/audio/system_gain_control.cpp
     src/audio/system_gain_meter.cpp
@@ -74,10 +75,10 @@ add_library(meeting_audio_system_gain STATIC
 )
 
 target_include_directories(meeting_audio_system_gain PUBLIC include)
-target_link_libraries(meeting_audio_system_gain PUBLIC advapi32)
+target_link_libraries(meeting_audio_system_gain PUBLIC advapi32 cfgmgr32 setupapi)
 
 if(MSVC)
-    target_compile_options(meeting_audio_system_gain PRIVATE /W4 /permissive- /EHsc)
+    target_compile_options(meeting_audio_system_gain PRIVATE /W4 /permissive- /EHsc /utf-8)
 endif()
 
 add_library(meeting_audio_system_apo SHARED
