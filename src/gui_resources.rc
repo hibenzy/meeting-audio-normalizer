@@ -22,3 +22,19 @@ BEGIN
     DEFPUSHBUTTON   "确定", IDOK, 174, 114, 54, 20
     PUSHBUTTON      "取消", IDCANCEL, 234, 114, 54, 20
 END
+
+IDD_APO_DEVICE_SELECTOR DIALOGEX 0, 0, 480, 330
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "APO 设备选择器"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT           "勾选允许启用本程序 APO 增益的播放设备；录音设备仅供查看。",
+                    -1, 8, 8, 464, 18
+    CONTROL         "", IDC_APO_DEVICE_LIST, "SysListView32",
+                    WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SHOWSELALWAYS,
+                    8, 30, 464, 250
+    LTEXT           "保存只记录设备选择；当前版本没有设备安装包，不会更改系统或设备。",
+                    -1, 8, 286, 340, 32
+    DEFPUSHBUTTON   "保存选择", IDOK, 360, 296, 54, 22
+    PUSHBUTTON      "取消", IDCANCEL, 420, 296, 52, 22
+END

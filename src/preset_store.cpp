@@ -60,7 +60,7 @@ bool SavePreset(const std::wstring& path, const Preset& preset, std::wstring* er
         SetError(errorMessage, L"无法写入设置文件");
         return false;
     }
-    output << "version=10\n"
+    output << "version=11\n"
            << "system_volume_percent=" << preset.systemVolumePercent << "\n"
            << "session_volume_percent=" << preset.sessionVolumePercent << "\n"
            << "target_dbfs=" << preset.targetDbfs << "\n"
@@ -83,6 +83,11 @@ bool SavePreset(const std::wstring& path, const Preset& preset, std::wstring* er
            << "window_width=" << preset.windowWidth << "\n"
            << "window_height=" << preset.windowHeight << "\n"
            << "window_maximized=" << (preset.windowMaximized ? 1 : 0) << "\n";
+    for (const auto& endpointId : preset.apoSelectedRenderEndpointIds) {
+        if (!endpointId.empty()) {
+            output << "apo_selected_render_endpoint_id=" << ToUtf8(endpointId) << "\n";
+        }
+    }
     if (!output) {
         SetError(errorMessage, L"写入设置文件失败");
         return false;
@@ -149,6 +154,10 @@ bool LoadPreset(const std::wstring& path, Preset* preset, std::wstring* errorMes
             }
         } else if (key == L"output_endpoint_id") {
             loaded.outputEndpointId = value;
+        } else if (key == L"apo_selected_render_endpoint_id") {
+            if (!value.empty()) {
+                loaded.apoSelectedRenderEndpointIds.push_back(value);
+            }
         } else if (key == L"voice_band_enabled") {
             int enabled = 0;
             if (!ParseInt(value, &enabled) || (enabled != 0 && enabled != 1)) {

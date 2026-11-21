@@ -23,13 +23,25 @@ struct AudioSessionInfo {
     bool muted = false;
 };
 
+enum class AudioEndpointDirection {
+    Playback,
+    Capture,
+};
+
 struct AudioEndpointInfo {
     std::wstring id;
     std::wstring friendlyName;
+    std::wstring formFactor;
+    std::wstring containerId;
+    AudioEndpointDirection direction = AudioEndpointDirection::Playback;
     DWORD state = 0;
     bool defaultConsole = false;
     bool defaultCommunications = false;
 };
+
+bool EnumerateAudioEndpoints(
+    std::vector<AudioEndpointInfo>* endpoints,
+    std::wstring* errorMessage);
 
 bool EnumerateRenderEndpoints(
     std::vector<AudioEndpointInfo>* endpoints,

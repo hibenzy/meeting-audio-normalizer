@@ -31,6 +31,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -79,6 +80,7 @@ constexpr UINT ID_VOICE_BAND_SETTINGS = 1024;
 constexpr UINT ID_OUTPUT_ENDPOINT = 1025;
 constexpr UINT ID_APO_COMPENSATION = 1026;
 constexpr UINT ID_APO_GAIN_LIMIT = 1027;
+constexpr UINT ID_APO_DEVICE_SELECTOR = 1028;
 constexpr UINT ID_TRAY_OPEN = 2001;
 constexpr UINT ID_TRAY_START = 2002;
 constexpr UINT ID_TRAY_STOP = 2003;
@@ -101,6 +103,7 @@ bool NeedsSeparateApoStatusRow(int logicalClientWidth) {
 }
 
 using meeting_audio::AudioSessionInfo;
+using meeting_audio::AudioEndpointDirection;
 using meeting_audio::AudioEndpointInfo;
 using meeting_audio::AudioStats;
 using meeting_audio::ApoEndpointFxSnapshot;
@@ -123,6 +126,24 @@ using meeting_audio::SystemGainEndpointMeasurement;
 using meeting_audio::SystemGainSnapshot;
 using meeting_audio::TargetMetric;
 using meeting_audio::VoiceBandSettings;
+
+struct ApoDeviceSelectorRow {
+    AudioEndpointInfo endpoint;
+    ApoInstallPreflightStatus preflightStatus =
+        ApoInstallPreflightStatus::InvalidFxProperties;
+    std::wstring status;
+    bool selectable = false;
+    bool missingEndpoint = false;
+};
+
+struct ApoDeviceSelectorContext {
+    std::vector<ApoDeviceSelectorRow> rows;
+    std::vector<std::wstring> selections;
+    bool initializing = true;
+};
+
+INT_PTR CALLBACK ApoDeviceSelectorDialogProc(
+    HWND dialog, UINT message, WPARAM wParam, LPARAM lParam);
 
 struct Target {
     DWORD processId = 0;
@@ -284,6 +305,7 @@ private:
     void StopNormalization();
     void ProbeSelectedTarget();
     void StopProbe();
+    void ShowApoDeviceSelector();
     void WorkerMain(DWORD processId, std::wstring imagePath,
                     RuntimeNormalizationSettings settings);
     void ProbeMain(DWORD processId, RuntimeNormalizationSettings settings);
@@ -327,6 +349,7 @@ private:
     HWND targetAppNameLabel_ = nullptr;
     HWND outputEndpointNameLabel_ = nullptr;
     HWND apoDeviceStatusLabel_ = nullptr;
+    HWND apoDeviceSelectorButton_ = nullptr;
     HWND apoCompensationCheck_ = nullptr;
     HWND controlModeLabel_ = nullptr;
     HWND targetSlider_ = nullptr;
@@ -392,6 +415,7 @@ private:
     NOTIFYICONDATAW trayIcon_{};
     std::vector<Target> targets_;
     std::vector<AudioEndpointInfo> outputEndpoints_;
+    std::vector<std::wstring> apoSelectedRenderEndpointIds_;
     ApoInstallPreflightResult apoPreflight_{};
     ApoGlobalRegistrationSnapshot globalApoRegistration_{};
     std::wstring apoPreflightEndpointId_;
@@ -413,6 +437,217 @@ private:
     std::wstring quickGuideText_;
     bool quickGuideVisible_ = false;
 };
+
+INT_PTR CALLBACK ApoDeviceSelectorDialogProc(
+    HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
+    auto* context = reinterpret_cast<ApoDeviceSelectorContext*>(
+        GetWindowLongPtrW(dialog, DWLP_USER));
+    if (message == WM_INITDIALOG) {
+        context = reinterpret_cast<ApoDeviceSelectorContext*>(lParam);
+        SetWindowLongPtrW(dialog, DWLP_USER,
+            reinterpret_cast<LONG_PTR>(context));
+        HWND list = GetDlgItem(dialog, IDC_APO_DEVICE_LIST);
+        if (context == nullptr || list == nullptr) {
+            EndDialog(dialog, IDCANCEL);
+            return TRUE;
+        }
+
+        ListView_SetExtendedListViewStyle(list,
+            LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+
+        const wchar_t* headers[] = {L"连接器", L"设备", L"状态"};
+        RECT listRect{};
+        GetClientRect(list, &listRect);
+        const int tableWidth = std::max(300,
+            static_cast<int>(listRect.right - listRect.left) -
+                GetSystemMetrics(SM_CXVSCROLL) - 8);
+        const int widths[] = {
+            std::min(132, tableWidth / 4),
+            tableWidth * 2 / 5,
+            tableWidth - std::min(132, tableWidth / 4) - tableWidth * 2 / 5};
+        for (int index = 0; index < 3; ++index) {
+            LVCOLUMNW column{};
+            column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
+            column.fmt = LVCFMT_LEFT;
+            column.pszText = const_cast<LPWSTR>(headers[index]);
+            column.cx = widths[index];
+            ListView_InsertColumn(list, index, &column);
+        }
+
+        auto addHeader = [&](const std::wstring& title,
+                             const std::wstring& details) {
+            LVITEMW item{};
+            item.mask = LVIF_TEXT | LVIF_PARAM;
+            item.iItem = ListView_GetItemCount(list);
+            item.lParam = static_cast<LPARAM>(-1);
+            item.pszText = const_cast<LPWSTR>(title.c_str());
+            const int itemIndex = ListView_InsertItem(list, &item);
+            if (itemIndex >= 0) {
+                ListView_SetItemText(list, itemIndex, 2,
+                    const_cast<LPWSTR>(details.c_str()));
+                ListView_SetItemState(list, itemIndex,
+                    INDEXTOSTATEIMAGEMASK(0), LVIS_STATEIMAGEMASK);
+            }
+        };
+        auto addRows = [&](AudioEndpointDirection direction, bool missing) {
+            for (std::size_t rowIndex = 0; rowIndex < context->rows.size(); ++rowIndex) {
+                const auto& row = context->rows[rowIndex];
+                if (row.endpoint.direction != direction ||
+                    row.missingEndpoint != missing) {
+                    continue;
+                }
+                std::wstring connector = row.endpoint.formFactor;
+                if (connector.empty()) {
+                    connector = row.endpoint.direction == AudioEndpointDirection::Capture
+                        ? L"未知输入" : L"未知输出";
+                }
+                LVITEMW item{};
+                item.mask = LVIF_TEXT | LVIF_PARAM;
+                item.iItem = ListView_GetItemCount(list);
+                item.lParam = static_cast<LPARAM>(rowIndex);
+                item.pszText = connector.data();
+                const int itemIndex = ListView_InsertItem(list, &item);
+                if (itemIndex < 0) {
+                    continue;
+                }
+                std::wstring deviceName = row.endpoint.friendlyName;
+                if (row.endpoint.defaultConsole) {
+                    deviceName += row.endpoint.direction == AudioEndpointDirection::Capture
+                        ? L"（默认录音）" : L"（默认）";
+                }
+                if (row.endpoint.defaultCommunications) {
+                    deviceName += row.endpoint.direction == AudioEndpointDirection::Capture
+                        ? L"（默认通信输入）" : L"（默认通信）";
+                }
+                ListView_SetItemText(list, itemIndex, 1, deviceName.data());
+                ListView_SetItemText(list, itemIndex, 2,
+                    const_cast<LPWSTR>(row.status.c_str()));
+
+                const bool selected = std::find(context->selections.begin(),
+                    context->selections.end(), row.endpoint.id) !=
+                    context->selections.end();
+                if (row.endpoint.direction == AudioEndpointDirection::Capture) {
+                    ListView_SetItemState(list, itemIndex,
+                        INDEXTOSTATEIMAGEMASK(0), LVIS_STATEIMAGEMASK);
+                } else {
+                    ListView_SetCheckState(list, itemIndex, selected);
+                }
+            }
+        };
+        const auto countRows = [&](AudioEndpointDirection direction, bool missing) {
+            return std::count_if(context->rows.begin(), context->rows.end(),
+                [&](const ApoDeviceSelectorRow& row) {
+                    return row.endpoint.direction == direction &&
+                        row.missingEndpoint == missing;
+                });
+        };
+        const auto playbackCount = countRows(
+            AudioEndpointDirection::Playback, false);
+        addHeader(L"播放设备", std::format(L"{} 个", playbackCount));
+        addRows(AudioEndpointDirection::Playback, false);
+        const auto captureCount = countRows(
+            AudioEndpointDirection::Capture, false);
+        addHeader(L"捕获设备", std::format(L"只读 · {} 个", captureCount));
+        addRows(AudioEndpointDirection::Capture, false);
+        const auto missingCount = countRows(AudioEndpointDirection::Playback, true);
+        if (missingCount > 0) {
+            addHeader(L"未枚举设备",
+                std::format(L"已保存选择：{} 个", missingCount));
+            addRows(AudioEndpointDirection::Playback, true);
+        }
+        context->initializing = false;
+        return TRUE;
+    }
+
+    if (context == nullptr) {
+        return FALSE;
+    }
+    if (message == WM_NOTIFY) {
+        auto* header = reinterpret_cast<NMHDR*>(lParam);
+        if (header != nullptr && header->idFrom == IDC_APO_DEVICE_LIST) {
+            if (header->code == LVN_ITEMCHANGING && !context->initializing) {
+                const auto* change = reinterpret_cast<const NMLISTVIEW*>(lParam);
+                if ((change->uChanged & LVIF_STATE) != 0 &&
+                    ((change->uOldState ^ change->uNewState) &
+                        LVIS_STATEIMAGEMASK) != 0) {
+                    LVITEMW item{};
+                    item.mask = LVIF_PARAM;
+                    item.iItem = change->iItem;
+                    if (!ListView_GetItem(header->hwndFrom, &item) ||
+                        item.lParam < 0 || static_cast<std::size_t>(item.lParam) >=
+                            context->rows.size()) {
+                        return TRUE;
+                    }
+                    const auto& row = context->rows[
+                        static_cast<std::size_t>(item.lParam)];
+                    const UINT newStateImage =
+                        (change->uNewState & LVIS_STATEIMAGEMASK) >> 12;
+                    if (row.endpoint.direction == AudioEndpointDirection::Capture ||
+                        (newStateImage == 2 && !row.selectable)) {
+                        return TRUE;
+                    }
+                }
+            } else if (header->code == NM_CUSTOMDRAW) {
+                auto* draw = reinterpret_cast<NMLVCUSTOMDRAW*>(lParam);
+                if (draw->nmcd.dwDrawStage == CDDS_PREPAINT) {
+                    return CDRF_NOTIFYITEMDRAW;
+                }
+                if (draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                    if (draw->nmcd.lItemlParam < 0) {
+                        draw->clrTextBk = GetSysColor(COLOR_3DFACE);
+                        return CDRF_NEWFONT;
+                    }
+                    const auto rowIndex = static_cast<std::size_t>(
+                        draw->nmcd.lItemlParam);
+                    if (rowIndex < context->rows.size() &&
+                        !context->rows[rowIndex].selectable) {
+                        draw->clrText = GetSysColor(COLOR_GRAYTEXT);
+                        return CDRF_NEWFONT;
+                    }
+                }
+            }
+        }
+        return FALSE;
+    }
+    if (message == WM_COMMAND) {
+        switch (LOWORD(wParam)) {
+        case IDOK: {
+            HWND list = GetDlgItem(dialog, IDC_APO_DEVICE_LIST);
+            context->selections.clear();
+            for (int itemIndex = 0;
+                 itemIndex < ListView_GetItemCount(list);
+                 ++itemIndex) {
+                LVITEMW item{};
+                item.mask = LVIF_PARAM;
+                item.iItem = itemIndex;
+                if (!ListView_GetItem(list, &item) || item.lParam < 0 ||
+                    static_cast<std::size_t>(item.lParam) >= context->rows.size()) {
+                    continue;
+                }
+                const auto& row = context->rows[static_cast<std::size_t>(item.lParam)];
+                if (row.endpoint.direction == AudioEndpointDirection::Playback &&
+                    ListView_GetCheckState(list, itemIndex)) {
+                    context->selections.push_back(row.endpoint.id);
+                }
+            }
+            std::sort(context->selections.begin(), context->selections.end());
+            context->selections.erase(std::unique(context->selections.begin(),
+                context->selections.end()), context->selections.end());
+            EndDialog(dialog, IDOK);
+            return TRUE;
+        }
+        case IDCANCEL:
+            EndDialog(dialog, IDCANCEL);
+            return TRUE;
+        default:
+            break;
+        }
+    } else if (message == WM_CLOSE) {
+        EndDialog(dialog, IDCANCEL);
+        return TRUE;
+    }
+    return FALSE;
+}
 
 std::wstring FileName(const std::wstring& path) {
     const auto slash = path.find_last_of(L"\\/");
@@ -535,7 +770,8 @@ bool SamePath(const std::wstring& left, const std::wstring& right) {
 }
 
 bool GuiApp::Create() {
-    INITCOMMONCONTROLSEX controls{sizeof(INITCOMMONCONTROLSEX), ICC_PROGRESS_CLASS | ICC_BAR_CLASSES};
+    INITCOMMONCONTROLSEX controls{sizeof(INITCOMMONCONTROLSEX),
+        ICC_PROGRESS_CLASS | ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES};
     InitCommonControlsEx(&controls);
 
     WNDCLASSEXW windowClass{};
@@ -767,8 +1003,12 @@ void GuiApp::CreateControls() {
     targetValueLabel_ = label(L"-20.0 dBFS", 710, 86, 65, 22);
 
     advancedButton_ = CreateWindowW(L"BUTTON", L"显示高级设置",
-        WS_CHILD | WS_VISIBLE, Scale(282), Scale(116), Scale(108), Scale(28),
+        WS_CHILD | WS_VISIBLE, Scale(652), Scale(12), Scale(108), Scale(28),
         window_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_ADVANCED)), instance_, nullptr);
+    apoDeviceSelectorButton_ = CreateWindowW(L"BUTTON", L"APO 设备...",
+        WS_CHILD | WS_VISIBLE, Scale(282), Scale(116), Scale(108), Scale(28),
+        window_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_APO_DEVICE_SELECTOR)),
+        instance_, nullptr);
     apoCompensationCheck_ = CreateWindowW(L"BUTTON",
         L"会话到顶后补偿（该设备的所有声音）",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
@@ -870,6 +1110,7 @@ void GuiApp::ApplyFontsToControls() {
                          correctionSpeedSlider_, maxCorrectionSlider_, controlIntervalSlider_, apoGainLimitSlider_,
                          startButton_, probeButton_, stopButton_, applySettingsButton_, advancedButton_,
                          voiceBandSettingsButton_, apoCompensationCheck_,
+                         apoDeviceSelectorButton_,
                          saveSettingsButton_, restoreSettingsButton_, refreshButton_,
                          diagnosticsButton_,
                          autoStartCheck_, titleLabel_, targetAppNameLabel_, outputEndpointNameLabel_,
@@ -968,8 +1209,9 @@ void GuiApp::LayoutControls() {
             (apoStatusBelowToggle ? 26 : 0),
         apoStatusBelowToggle ? explanationWidth : right - 400,
         36, true);
-    place(advancedButton_, 282,
-        (narrowLayout ? 150 : 116) + outputRowOffset, 108, 28, true);
+    place(advancedButton_, right - 108, 12, 108, 28, true);
+    place(apoDeviceSelectorButton_, 282,
+        (narrowLayout ? 150 : 118) + outputRowOffset, 108, 28, true);
 
     const bool showAdvanced = advancedVisible_;
     const bool compactAdvanced = showAdvanced && clientHeight < 900;
@@ -1313,6 +1555,11 @@ bool GuiApp::ApoPreflightAllowsCompensation() const {
             ApoGlobalRegistrationStatus::Registered) {
         return false;
     }
+    if (std::find(apoSelectedRenderEndpointIds_.begin(),
+            apoSelectedRenderEndpointIds_.end(), apoPreflightEndpointId_) ==
+        apoSelectedRenderEndpointIds_.end()) {
+        return false;
+    }
     return apoPreflight_.status ==
         ApoInstallPreflightStatus::ProductApoReferenceFound;
 }
@@ -1421,8 +1668,136 @@ void GuiApp::RefreshApoPreflightStatus(bool force) {
                 break;
         }
     }
+    if (std::find(apoSelectedRenderEndpointIds_.begin(),
+            apoSelectedRenderEndpointIds_.end(), apoPreflightEndpointId_) ==
+        apoSelectedRenderEndpointIds_.end()) {
+        endpointStatus += L"（设备未选择）";
+    } else {
+        endpointStatus += L"（设备已选择）";
+    }
     const std::wstring status = endpointStatus + L"\r\n" + registrationStatus;
     SetWindowTextW(apoDeviceStatusLabel_, status.c_str());
+}
+
+void GuiApp::ShowApoDeviceSelector() {
+    if (running_ || probeRunning_) {
+        SetStatus(L"请先停止均衡或检测，再更改 APO 设备选择。");
+        return;
+    }
+
+    std::vector<AudioEndpointInfo> endpoints;
+    std::wstring error;
+    if (!meeting_audio::EnumerateAudioEndpoints(&endpoints, &error)) {
+        SetStatus(L"读取音频设备失败：" + error);
+        return;
+    }
+
+    ApoDeviceSelectorContext context;
+    context.selections = apoSelectedRenderEndpointIds_;
+    std::unordered_set<std::wstring> enumeratedEndpointIds;
+    context.rows.reserve(endpoints.size() + context.selections.size());
+    for (auto& endpoint : endpoints) {
+        enumeratedEndpointIds.insert(endpoint.id);
+        ApoDeviceSelectorRow row;
+        row.endpoint = std::move(endpoint);
+        if (row.endpoint.direction == AudioEndpointDirection::Capture) {
+            row.status = L"录音端点只读；当前功能仅处理播放设备";
+        } else if ((row.endpoint.state & DEVICE_STATE_ACTIVE) == 0) {
+            if ((row.endpoint.state & DEVICE_STATE_DISABLED) != 0) {
+                row.status = L"设备已禁用";
+            } else if ((row.endpoint.state & DEVICE_STATE_NOTPRESENT) != 0) {
+                row.status = L"设备未检测到";
+            } else if ((row.endpoint.state & DEVICE_STATE_UNPLUGGED) != 0) {
+                row.status = L"设备未连接";
+            } else {
+                row.status = L"设备当前不可用";
+            }
+        } else {
+            ApoEndpointFxSnapshot snapshot;
+            std::wstring preflightError;
+            if (!CaptureApoEndpointFxSnapshot(
+                    row.endpoint.id, &snapshot, &preflightError)) {
+                row.status = L"无法读取效果链；选择受限";
+            } else {
+                const auto preflight = ClassifyApoEndpointFxSnapshot(snapshot);
+                row.preflightStatus = preflight.status;
+                switch (preflight.status) {
+                case ApoInstallPreflightStatus::ReadyForPackage:
+                    row.selectable = true;
+                    row.status = L"效果链无已知 APO；等待匹配的设备安装包";
+                    break;
+                case ApoInstallPreflightStatus::ProductApoReferenceFound:
+                    row.selectable = true;
+                    row.status = L"已发现本产品 APO 链接；仍需运行时回调验证";
+                    break;
+                case ApoInstallPreflightStatus::LegacyR6ReferenceNeedsRecovery:
+                    row.status = L"发现旧版 R6 APO；恢复核验前不可选择";
+                    break;
+                case ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation:
+                    row.status = L"已有其他 APO；效果链核验前不可选择";
+                    break;
+                case ApoInstallPreflightStatus::FxPropertiesMissing:
+                    row.status = L"效果链属性缺失；不可选择";
+                    break;
+                case ApoInstallPreflightStatus::InvalidFxProperties:
+                    row.status = L"效果链数据无效；不可选择";
+                    break;
+                }
+            }
+        }
+        context.rows.push_back(std::move(row));
+    }
+
+    for (const auto& selectedId : context.selections) {
+        if (enumeratedEndpointIds.contains(selectedId)) {
+            continue;
+        }
+        ApoDeviceSelectorRow row;
+        row.endpoint.id = selectedId;
+        row.endpoint.friendlyName = L"以前保存的播放设备";
+        row.endpoint.formFactor = L"未知类型";
+        row.endpoint.direction = AudioEndpointDirection::Playback;
+        row.status = L"当前未枚举；取消勾选可清除保存的选择";
+        row.missingEndpoint = true;
+        context.rows.push_back(std::move(row));
+    }
+
+    const INT_PTR result = DialogBoxParamW(
+        instance_,
+        MAKEINTRESOURCEW(IDD_APO_DEVICE_SELECTOR),
+        window_,
+        ApoDeviceSelectorDialogProc,
+        reinterpret_cast<LPARAM>(&context));
+    if (result == -1) {
+        SetStatus(L"无法打开 APO 设备选择器。");
+        return;
+    }
+    if (result != IDOK) {
+        return;
+    }
+
+    const auto path = SettingsFilePath();
+    meeting_audio::Preset settings;
+    if (std::filesystem::exists(path)) {
+        if (!meeting_audio::LoadPreset(path.c_str(), &settings, &error)) {
+            SetStatus(L"保存 APO 设备选择失败：" + error);
+            return;
+        }
+    } else if (!ReadSettingsFromControls(&settings)) {
+        return;
+    }
+    settings.apoSelectedRenderEndpointIds = context.selections;
+    if (!meeting_audio::SavePreset(path.c_str(), settings, &error)) {
+        SetStatus(L"保存 APO 设备选择失败：" + error);
+        return;
+    }
+
+    apoSelectedRenderEndpointIds_ = std::move(context.selections);
+    RefreshApoPreflightStatus(true);
+    ApplyRuntimeSliderChanges();
+    SetStatus(std::format(
+        L"已保存 {} 个播放设备的 APO 选择；当前版本不会安装或更改设备。",
+        apoSelectedRenderEndpointIds_.size()));
 }
 
 void GuiApp::RefreshTargets(bool announce) {
@@ -1701,6 +2076,9 @@ void GuiApp::SetControlState(bool running) {
         !busy && !targets_.empty() && !outputEndpoints_.empty());
     if (probeButton_ != nullptr) EnableWindow(probeButton_, !busy && !targets_.empty());
     if (advancedButton_ != nullptr) EnableWindow(advancedButton_, true);
+    if (apoDeviceSelectorButton_ != nullptr) {
+        EnableWindow(apoDeviceSelectorButton_, !busy);
+    }
     if (stopButton_ != nullptr) EnableWindow(stopButton_, running);
     if (sessionCombo_ != nullptr) EnableWindow(sessionCombo_, !busy);
     if (outputEndpointCombo_ != nullptr) EnableWindow(outputEndpointCombo_, !busy);
@@ -1931,6 +2309,7 @@ bool GuiApp::ReadSettingsFromControls(meeting_audio::Preset* settings) {
         apoGainLimitSlider_, TBM_GETPOS, 0, 0));
     settings->apoCompensationEnabled = ApoPreflightAllowsCompensation() &&
         SendMessageW(apoCompensationCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    settings->apoSelectedRenderEndpointIds = apoSelectedRenderEndpointIds_;
     const int outputSelection = static_cast<int>(SendMessageW(
         outputEndpointCombo_, CB_GETCURSEL, 0, 0));
     if (outputSelection >= 0) {
@@ -2022,6 +2401,7 @@ void GuiApp::SaveSettingsSnapshot() {
 
 void GuiApp::ApplySettingsToControls(const meeting_audio::Preset& settings) {
     voiceBandSettings_ = settings.voiceBand;
+    apoSelectedRenderEndpointIds_ = settings.apoSelectedRenderEndpointIds;
     const int uiScaleIndex = std::clamp((settings.uiScalePercent - 80) / 10, 0, 7);
     SendMessageW(uiScaleCombo_, CB_SETCURSEL, uiScaleIndex, 0);
     SetUiScale(settings.uiScalePercent);
@@ -2119,6 +2499,7 @@ void GuiApp::RestoreSettingsFile() {
     }
     ApplySettingsToControls(settings);
     RefreshTargets();
+    RefreshApoPreflightStatus(true);
     ApplyRuntimeSliderChanges();
     SetStatus(L"设置已恢复到界面；如需写入 Windows 音量，请点击“应用设置”。");
 }
@@ -3663,6 +4044,7 @@ LRESULT GuiApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         case ID_SAVE_SETTINGS: SaveSettingsFile(); break;
         case ID_RESTORE_SETTINGS: RestoreSettingsFile(); break;
         case ID_ADVANCED: SetAdvancedVisibility(!advancedVisible_); break;
+        case ID_APO_DEVICE_SELECTOR: ShowApoDeviceSelector(); break;
         case ID_VOICE_BAND_SETTINGS: ShowVoiceBandSettingsDialog(); break;
         case ID_DIAGNOSTICS:
             diagnosticsVisible_ = !diagnosticsVisible_;

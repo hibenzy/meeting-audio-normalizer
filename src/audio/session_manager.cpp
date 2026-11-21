@@ -21,6 +21,10 @@ const GUID kVolumeEventContext = {
     {0xa6, 0xf2, 0x2e, 0x0b, 0x66, 0x3c, 0x7c, 0x25}
 };
 
+constexpr PROPERTYKEY kAudioEndpointFormFactorKey = {
+    {0x1da5d803, 0xd492, 0x4edd, {0x8c, 0x23, 0xe0, 0xc0, 0xff, 0xee, 0x7f, 0x0e}},
+    0};
+
 std::wstring HResultMessage(HRESULT hr) {
     const auto code = static_cast<unsigned long>(hr);
     wchar_t* buffer = nullptr;
@@ -61,19 +65,38 @@ void SetError(std::wstring* errorMessage, const wchar_t* operation, HRESULT hr) 
     }
 }
 
-}  // namespace
+std::wstring EndpointFormFactorName(UINT value) {
+    switch (static_cast<EndpointFormFactor>(value)) {
+    case RemoteNetworkDevice:
+        return L"网络设备";
+    case Speakers:
+        return L"扬声器";
+    case LineLevel:
+        return L"线路";
+    case Headphones:
+        return L"耳机";
+    case Microphone:
+        return L"麦克风";
+    case Headset:
+        return L"耳麦";
+    case Handset:
+        return L"听筒";
+    case UnknownDigitalPassthrough:
+        return L"数字音频";
+    case SPDIF:
+        return L"S/PDIF";
+    case DigitalAudioDisplayDevice:
+        return L"HDMI/DisplayPort";
+    case UnknownFormFactor:
+    default:
+        return L"未知类型";
+    }
+}
 
-bool EnumerateRenderEndpoints(
+bool EnumerateEndpointsForFlow(
+    EDataFlow flow,
     std::vector<AudioEndpointInfo>* endpoints,
     std::wstring* errorMessage) {
-    if (endpoints == nullptr) {
-        if (errorMessage != nullptr) {
-            *errorMessage = L"An endpoint output list is required";
-        }
-        return false;
-    }
-    endpoints->clear();
-
     Microsoft::WRL::ComPtr<IMMDeviceEnumerator> enumerator;
     HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
         CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
@@ -85,7 +108,7 @@ bool EnumerateRenderEndpoints(
     auto ReadDefaultId = [&](ERole role) {
         std::wstring id;
         Microsoft::WRL::ComPtr<IMMDevice> device;
-        if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, role, &device)) &&
+        if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(flow, role, &device)) &&
             device != nullptr) {
             LPWSTR value = nullptr;
             if (SUCCEEDED(device->GetId(&value)) && value != nullptr) {
@@ -99,8 +122,7 @@ bool EnumerateRenderEndpoints(
     const std::wstring defaultCommunicationsId = ReadDefaultId(eCommunications);
 
     Microsoft::WRL::ComPtr<IMMDeviceCollection> collection;
-    hr = enumerator->EnumAudioEndpoints(
-        eRender, DEVICE_STATEMASK_ALL, &collection);
+    hr = enumerator->EnumAudioEndpoints(flow, DEVICE_STATEMASK_ALL, &collection);
     if (FAILED(hr)) {
         SetError(errorMessage, L"IMMDeviceEnumerator::EnumAudioEndpoints", hr);
         return false;
@@ -113,6 +135,7 @@ bool EnumerateRenderEndpoints(
         return false;
     }
 
+    endpoints->clear();
     endpoints->reserve(count);
     for (UINT index = 0; index < count; ++index) {
         Microsoft::WRL::ComPtr<IMMDevice> device;
@@ -121,6 +144,9 @@ bool EnumerateRenderEndpoints(
         }
 
         AudioEndpointInfo endpoint;
+        endpoint.direction = flow == eRender
+            ? AudioEndpointDirection::Playback
+            : AudioEndpointDirection::Capture;
         LPWSTR endpointId = nullptr;
         if (FAILED(device->GetId(&endpointId)) || endpointId == nullptr) {
             CoTaskMemFree(endpointId);
@@ -135,23 +161,86 @@ bool EnumerateRenderEndpoints(
         Microsoft::WRL::ComPtr<IPropertyStore> properties;
         if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, &properties)) &&
             properties != nullptr) {
-            PROPVARIANT friendlyName;
-            PropVariantInit(&friendlyName);
+            PROPVARIANT property;
+            PropVariantInit(&property);
             if (SUCCEEDED(properties->GetValue(
-                    PKEY_Device_FriendlyName, &friendlyName)) &&
-                friendlyName.vt == VT_LPWSTR && friendlyName.pwszVal != nullptr) {
-                endpoint.friendlyName = friendlyName.pwszVal;
+                    PKEY_Device_FriendlyName, &property)) &&
+                property.vt == VT_LPWSTR && property.pwszVal != nullptr) {
+                endpoint.friendlyName = property.pwszVal;
             }
-            PropVariantClear(&friendlyName);
+            PropVariantClear(&property);
+
+            PropVariantInit(&property);
+            if (SUCCEEDED(properties->GetValue(
+                    kAudioEndpointFormFactorKey, &property)) &&
+                property.vt == VT_UI4) {
+                endpoint.formFactor = EndpointFormFactorName(property.ulVal);
+            }
+            PropVariantClear(&property);
+
+            PropVariantInit(&property);
+            if (SUCCEEDED(properties->GetValue(
+                    PKEY_Device_ContainerId, &property)) &&
+                property.vt == VT_CLSID && property.puuid != nullptr) {
+                wchar_t containerId[40]{};
+                if (StringFromGUID2(*property.puuid, containerId,
+                        static_cast<int>(std::size(containerId))) > 0) {
+                    endpoint.containerId = containerId;
+                }
+            }
+            PropVariantClear(&property);
         }
         if (endpoint.friendlyName.empty()) {
-            endpoint.friendlyName = endpoint.id;
+            endpoint.friendlyName = L"未知音频设备";
+        }
+        if (endpoint.formFactor.empty()) {
+            endpoint.formFactor = flow == eRender ? L"未知输出" : L"未知输入";
         }
         endpoint.defaultConsole = endpoint.id == defaultConsoleId;
         endpoint.defaultCommunications = endpoint.id == defaultCommunicationsId;
         endpoints->push_back(std::move(endpoint));
     }
     return true;
+}
+
+}  // namespace
+
+bool EnumerateAudioEndpoints(
+    std::vector<AudioEndpointInfo>* endpoints,
+    std::wstring* errorMessage) {
+    if (endpoints == nullptr) {
+        if (errorMessage != nullptr) {
+            *errorMessage = L"An endpoint output list is required";
+        }
+        return false;
+    }
+    endpoints->clear();
+    std::vector<AudioEndpointInfo> playbackEndpoints;
+    std::vector<AudioEndpointInfo> captureEndpoints;
+    if (!EnumerateEndpointsForFlow(eRender, &playbackEndpoints, errorMessage) ||
+        !EnumerateEndpointsForFlow(eCapture, &captureEndpoints, errorMessage)) {
+        return false;
+    }
+    endpoints->reserve(playbackEndpoints.size() + captureEndpoints.size());
+    endpoints->insert(endpoints->end(),
+        std::make_move_iterator(playbackEndpoints.begin()),
+        std::make_move_iterator(playbackEndpoints.end()));
+    endpoints->insert(endpoints->end(),
+        std::make_move_iterator(captureEndpoints.begin()),
+        std::make_move_iterator(captureEndpoints.end()));
+    return true;
+}
+
+bool EnumerateRenderEndpoints(
+    std::vector<AudioEndpointInfo>* endpoints,
+    std::wstring* errorMessage) {
+    if (endpoints == nullptr) {
+        if (errorMessage != nullptr) {
+            *errorMessage = L"An endpoint output list is required";
+        }
+        return false;
+    }
+    return EnumerateEndpointsForFlow(eRender, endpoints, errorMessage);
 }
 
 std::wstring ToString(AudioSessionState state) {

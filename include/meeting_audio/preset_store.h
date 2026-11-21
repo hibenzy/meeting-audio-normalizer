@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include "meeting_audio/feedback_controller.h"
 #include "meeting_audio/level_analyzer.h"
@@ -21,6 +22,7 @@ struct Preset {
     bool apoCompensationEnabled = false;
     float maxApoGainDb = 6.0f;
     std::wstring outputEndpointId;
+    std::vector<std::wstring> apoSelectedRenderEndpointIds;
     VoiceBandSettings voiceBand;
     std::wstring processPath;
     int windowX = 0;

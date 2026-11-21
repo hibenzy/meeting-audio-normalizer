@@ -31,7 +31,7 @@ target_compile_definitions(meeting_normalizer PRIVATE
 )
 
 if(MSVC)
-    target_compile_options(meeting_normalizer PRIVATE /W4 /permissive- /EHsc)
+    target_compile_options(meeting_normalizer PRIVATE /W4 /permissive- /EHsc /utf-8)
 endif()
 
 target_link_libraries(meeting_normalizer PRIVATE

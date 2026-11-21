@@ -37,6 +37,9 @@ int main() {
     expected.apoCompensationEnabled = true;
     expected.maxApoGainDb = 8.0f;
     expected.outputEndpointId = L"{0.0.0.00000000}.{test-endpoint-id}";
+    expected.apoSelectedRenderEndpointIds = {
+        L"{0.0.0.00000000}.{playback-one}",
+        L"{0.0.0.00000000}.{playback-two}"};
     expected.voiceBand = {true, 800, 5000};
     expected.processPath = L"C:\\Program Files\\Meeting App\\meeting.exe";
     expected.windowX = 120;
@@ -63,6 +66,7 @@ int main() {
     assert(actual.apoCompensationEnabled == expected.apoCompensationEnabled);
     assert(std::abs(actual.maxApoGainDb - expected.maxApoGainDb) < 0.001f);
     assert(actual.outputEndpointId == expected.outputEndpointId);
+    assert(actual.apoSelectedRenderEndpointIds == expected.apoSelectedRenderEndpointIds);
     assert(actual.voiceBand.enabled == expected.voiceBand.enabled);
     assert(actual.voiceBand.lowHz == expected.voiceBand.lowHz);
     assert(actual.voiceBand.highHz == expected.voiceBand.highHz);
@@ -91,6 +95,7 @@ int main() {
     assert(!legacyPreset.apoCompensationEnabled);
     assert(std::abs(legacyPreset.maxApoGainDb - 6.0f) < 0.001f);
     assert(legacyPreset.outputEndpointId.empty());
+    assert(legacyPreset.apoSelectedRenderEndpointIds.empty());
     assert(std::abs(legacyPreset.silenceGateDbfs - (-72.0f)) < 0.001f);
     assert(legacyPreset.uiScalePercent == 100);
     assert(!legacyPreset.voiceBand.enabled);
