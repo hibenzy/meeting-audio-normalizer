@@ -1,0 +1,3415 @@
+#include "meeting_audio/feedback_controller.h"
+#include "meeting_audio/loopback_capture.h"
+#include "meeting_audio/normalization_engine.h"
+#include "meeting_audio/process_tracker.h"
+#include "meeting_audio/preset_store.h"
+#include "meeting_audio/session_manager.h"
+#include "meeting_audio/version.h"
+#include "gui_resources.h"
+
+#include <Windows.h>
+#include <commdlg.h>
+#include <commctrl.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <format>
+#include <iterator>
+#include <memory>
+#include <limits>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace {
+
+constexpr UINT WM_APP_TRAY = WM_APP + 1;
+constexpr UINT WM_APP_STATE = WM_APP + 2;
+constexpr UINT TIMER_REFRESH = 1;
+constexpr UINT TIMER_QUICK_GUIDE = 2;
+constexpr wchar_t kWindowClassName[] = L"MeetingAudioNormalizerWindow";
+constexpr wchar_t kSingleInstanceMutexName[] = L"Local\\MeetingAudioNormalizer.SingleInstance";
+constexpr wchar_t kSettingsFileName[] = L"MeetingAudioNormalizer.settings";
+constexpr wchar_t kQuickGuideFileName[] = L"使用说明.txt";
+constexpr wchar_t kQuickGuidePromptText[] =
+    L"快速开始：选择会议应用；播放声音时检测并设置目标，再开始均衡。完整步骤见程序目录的“使用说明.txt”。";
+constexpr int kWindowWidth = 780;
+constexpr int kWindowHeight = 660;
+constexpr int kExpandedWindowHeight = 1020;
+constexpr int kCompactWindowHeight = 680;
+constexpr int kWindowMargin = 20;
+constexpr int kValueLabelWidth = 65;
+constexpr int kVisualizationLeft = 20;
+constexpr int kVisualizationRight = 760;
+constexpr UINT ID_REFRESH = 1001;
+constexpr UINT ID_START = 1002;
+constexpr UINT ID_STOP = 1003;
+constexpr UINT ID_TARGET = 1004;
+constexpr UINT ID_SESSION = 1005;
+constexpr UINT ID_STATUS = 1006;
+constexpr UINT ID_PROBE = 1009;
+constexpr UINT ID_SELECTION_INFO = 1010;
+constexpr UINT ID_SYSTEM_VOLUME = 1011;
+constexpr UINT ID_SESSION_VOLUME = 1012;
+constexpr UINT ID_APPLY_SETTINGS = 1013;
+constexpr UINT ID_SAVE_SETTINGS = 1014;
+constexpr UINT ID_RESTORE_SETTINGS = 1015;
+constexpr UINT ID_METRIC = 1016;
+constexpr UINT ID_CORRECTION_SPEED = 1017;
+constexpr UINT ID_MAX_CORRECTION = 1018;
+constexpr UINT ID_CONTROL_INTERVAL = 1019;
+constexpr UINT ID_ADVANCED = 1020;
+constexpr UINT ID_DIAGNOSTICS = 1021;
+constexpr UINT ID_AUTOSTART = 1022;
+constexpr UINT ID_UI_SCALE = 1023;
+constexpr UINT ID_VOICE_BAND_SETTINGS = 1024;
+constexpr UINT ID_TRAY_OPEN = 2001;
+constexpr UINT ID_TRAY_START = 2002;
+constexpr UINT ID_TRAY_STOP = 2003;
+constexpr UINT ID_TRAY_EXIT = 2004;
+constexpr UINT ID_TRAY_ABOUT = 2005;
+constexpr UINT ID_TRAY_GUIDE = 2006;
+
+using meeting_audio::AudioSessionInfo;
+using meeting_audio::AudioStats;
+using meeting_audio::FeedbackControllerConfig;
+using meeting_audio::LoopbackCapture;
+using meeting_audio::NormalizationEngine;
+using meeting_audio::ProcessRecord;
+using meeting_audio::ProcessTracker;
+using meeting_audio::SessionManager;
+using meeting_audio::SessionVolumeObservation;
+using meeting_audio::TargetMetric;
+using meeting_audio::VoiceBandSettings;
+
+struct Target {
+    DWORD processId = 0;
+    std::wstring processName;
+    std::wstring displayName;
+    std::wstring processPath;
+    std::wstring label;
+    std::size_t sessionCount = 0;
+    std::size_t activeSessionCount = 0;
+    float volumePercent = 0.0f;
+    bool hasActiveVolume = false;
+};
+
+struct RuntimeNormalizationSettings {
+    TargetMetric targetMetric = TargetMetric::RmsDbfs;
+    float targetLevel = -20.0f;
+    float silenceGateDbfs = -72.0f;
+    float correctionSpeedDbPerSecond = 9.0f;
+    float maxCorrectionMagnitudeDb = 36.0f;
+    int controlIntervalMs = 200;
+    VoiceBandSettings voiceBand;
+};
+
+struct UiSnapshot {
+    bool running = false;
+    bool stopping = false;
+    float rmsDbfs = -96.0f;
+    float volumePercent = 0.0f;
+    float correctionDb = 0.0f;
+    float momentaryLufs = -96.0f;
+    float shortTermLufs = -96.0f;
+    bool momentaryLufsValid = false;
+    bool shortTermLufsValid = false;
+    bool probeResultReady = false;
+    TargetMetric probeMetric = TargetMetric::RmsDbfs;
+    float probeRmsDbfs = -96.0f;
+    float probeLufs = -96.0f;
+    bool probeLufsValid = false;
+    std::wstring state = L"等待选择会议应用";
+    std::wstring error;
+};
+
+class AudioStatsAccumulator {
+public:
+    void Reset() {
+        frames_ = 0;
+        sumSquares_ = 0.0;
+        peak_ = 0.0f;
+        hasNonSilentAudio_ = false;
+        momentaryLufs_ = -96.0f;
+        shortTermLufs_ = -96.0f;
+        momentaryLufsValid_ = false;
+        shortTermLufsValid_ = false;
+    }
+
+    void Add(const AudioStats& stats) {
+        if (stats.frames == 0) {
+            return;
+        }
+        if (stats.momentaryLufsValid) {
+            momentaryLufs_ = stats.momentaryLufs;
+            momentaryLufsValid_ = true;
+        }
+        if (stats.shortTermLufsValid) {
+            shortTermLufs_ = stats.shortTermLufs;
+            shortTermLufsValid_ = true;
+        }
+
+        frames_ += stats.frames;
+        if (!stats.silent) {
+            const float rms = std::pow(10.0f, stats.rmsDbfs / 20.0f);
+            sumSquares_ += static_cast<double>(rms) * rms * stats.frames;
+            peak_ = std::max(peak_, std::pow(10.0f, stats.peakDbfs / 20.0f));
+            hasNonSilentAudio_ = true;
+        }
+    }
+
+    AudioStats Finish() const {
+        AudioStats result;
+        result.frames = frames_ > std::numeric_limits<std::uint32_t>::max()
+            ? std::numeric_limits<std::uint32_t>::max()
+            : static_cast<std::uint32_t>(frames_);
+        result.momentaryLufs = momentaryLufs_;
+        result.shortTermLufs = shortTermLufs_;
+        result.momentaryLufsValid = momentaryLufsValid_;
+        result.shortTermLufsValid = shortTermLufsValid_;
+        if (frames_ == 0 || !hasNonSilentAudio_) {
+            return result;
+        }
+
+        const float rms = static_cast<float>(std::sqrt(sumSquares_ / frames_));
+        result.rmsDbfs = meeting_audio::LevelAnalyzer::LinearToDb(rms);
+        result.peakDbfs = meeting_audio::LevelAnalyzer::LinearToDb(peak_);
+        result.silent = false;
+        return result;
+    }
+
+private:
+    std::uint64_t frames_ = 0;
+    double sumSquares_ = 0.0;
+    float peak_ = 0.0f;
+    bool hasNonSilentAudio_ = false;
+    float momentaryLufs_ = -96.0f;
+    float shortTermLufs_ = -96.0f;
+    bool momentaryLufsValid_ = false;
+    bool shortTermLufsValid_ = false;
+};
+
+class GuiApp {
+public:
+    explicit GuiApp(HINSTANCE instance, bool startHidden)
+        : instance_(instance), startHidden_(startHidden) {}
+    ~GuiApp() {
+        StopNormalization();
+        StopProbe();
+    }
+
+    bool Create();
+    int Run();
+
+private:
+    static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
+    LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
+    void CreateControls();
+    void LayoutControls();
+    int Scale(int value) const;
+    int Logical(int value) const;
+    void UpdateDpi();
+    bool GetWindowWorkArea(RECT* workArea) const;
+    void ConstrainWindowPosition(WINDOWPOS* position) const;
+    void RecreateFonts();
+    void ApplyFontsToControls();
+    int MaximumUiScalePercent(bool advanced) const;
+    void SetUiScale(int percent);
+    void RefreshTargets(bool announce = true);
+    void UpdateSelectedTargetInfo();
+    void UpdateDiagnostics();
+    void UpdateUi();
+    void SetStatus(const std::wstring& status);
+    void AddTrayIcon();
+    void UpdateTrayStatus(const UiSnapshot& snapshot);
+    void RemoveTrayIcon();
+    void ShowWindowFromTray();
+    void ShowTrayMenu();
+    void ShowQuickGuide();
+    void ShowQuickGuidePrompt();
+    bool LoadOrCreateQuickGuide();
+    bool IsAutoStartEnabled() const;
+    bool SetAutoStartEnabled(bool enabled) const;
+    void EnsureAdvancedLayoutSpace();
+    void StartNormalization();
+    void StopNormalization();
+    void ProbeSelectedTarget();
+    void StopProbe();
+    void WorkerMain(DWORD processId, std::wstring imagePath,
+                    RuntimeNormalizationSettings settings);
+    void ProbeMain(DWORD processId, RuntimeNormalizationSettings settings);
+    void ShowVoiceBandSettingsDialog();
+    static INT_PTR CALLBACK VoiceBandSettingsDialogProc(
+        HWND dialog, UINT message, WPARAM wParam, LPARAM lParam);
+    void ApplySettings();
+    void ApplyVolumeSliderChanges(HWND changedSlider);
+    void ApplyRuntimeSliderChanges();
+    void SaveSettingsFile();
+    void RestoreSettingsFile();
+    void SaveSettingsSnapshot();
+    void CaptureWindowPlacement(meeting_audio::Preset* settings);
+    void RestoreWindowPlacement(const meeting_audio::Preset& settings);
+    void ShowAbout();
+    bool LoadOrCreateSettings();
+    bool ReadSettingsFromControls(meeting_audio::Preset* settings);
+    void ApplySettingsToControls(const meeting_audio::Preset& settings);
+    bool ReadTargetDbfs(float* targetDbfs);
+    bool ReadCorrectionSettings(
+        float* correctionSpeedDbPerSecond,
+        float* maxCorrectionMagnitudeDb,
+        int* controlIntervalMs);
+    TargetMetric ReadTargetMetric() const;
+    bool ReadRuntimeNormalizationSettings(RuntimeNormalizationSettings* settings);
+    RuntimeNormalizationSettings GetRuntimeNormalizationSettings();
+    void UpdateTargetMetricControls();
+    bool ReadPercent(HWND slider, const wchar_t* name, int* percent);
+    void UpdateSliderLabels();
+    void DrawVisualization(HDC hdc);
+    void UpdateSettingFields();
+    void SetControlState(bool running);
+    void SetAdvancedVisibility(bool visible);
+    void ApplyProbeResult(UiSnapshot* snapshot);
+
+    HINSTANCE instance_ = nullptr;
+    HWND window_ = nullptr;
+    HWND sessionCombo_ = nullptr;
+    HWND titleLabel_ = nullptr;
+    HWND targetAppNameLabel_ = nullptr;
+    HWND controlModeLabel_ = nullptr;
+    HWND targetSlider_ = nullptr;
+    HWND targetMetricCombo_ = nullptr;
+    HWND targetLevelNameLabel_ = nullptr;
+    HWND targetValueLabel_ = nullptr;
+    HWND refreshButton_ = nullptr;
+    HWND correctionSpeedSlider_ = nullptr;
+    HWND correctionSpeedValueLabel_ = nullptr;
+    HWND maxCorrectionSlider_ = nullptr;
+    HWND maxCorrectionValueLabel_ = nullptr;
+    HWND controlIntervalSlider_ = nullptr;
+    HWND controlIntervalValueLabel_ = nullptr;
+    HWND systemVolumeNameLabel_ = nullptr;
+    HWND sessionVolumeNameLabel_ = nullptr;
+    HWND correctionSpeedNameLabel_ = nullptr;
+    HWND maxCorrectionNameLabel_ = nullptr;
+    HWND controlIntervalNameLabel_ = nullptr;
+    HWND explanationLabel1_ = nullptr;
+    HWND explanationLabel2_ = nullptr;
+    HWND explanationLabel3_ = nullptr;
+    HWND explanationLabel4_ = nullptr;
+    HWND advancedButton_ = nullptr;
+    HWND voiceBandSettingsButton_ = nullptr;
+    HWND systemVolumeSlider_ = nullptr;
+    HWND systemVolumeValueLabel_ = nullptr;
+    HWND sessionVolumeSlider_ = nullptr;
+    HWND sessionVolumeValueLabel_ = nullptr;
+    HWND startButton_ = nullptr;
+    HWND stopButton_ = nullptr;
+    HWND probeButton_ = nullptr;
+    HWND selectionInfoLabel_ = nullptr;
+    HWND statusLabel_ = nullptr;
+    HWND diagnosticsButton_ = nullptr;
+    HWND diagnosticsLabel_ = nullptr;
+    HWND autoStartCheck_ = nullptr;
+    HWND uiScaleNameLabel_ = nullptr;
+    HWND uiScaleCombo_ = nullptr;
+    HWND applySettingsButton_ = nullptr;
+    HWND saveSettingsButton_ = nullptr;
+    HWND restoreSettingsButton_ = nullptr;
+    HFONT font_ = nullptr;
+    HFONT compactFont_ = nullptr;
+    UINT dpi_ = USER_DEFAULT_SCREEN_DPI;
+    int uiScalePercent_ = 100;
+    VoiceBandSettings voiceBandSettings_{};
+    TargetMetric activeTargetMetric_ = TargetMetric::RmsDbfs;
+    int rmsTargetSliderPosition_ = -200;
+    int lufsTargetSliderPosition_ = -180;
+    bool targetMetricControlsReady_ = false;
+    bool advancedVisible_ = false;
+    bool diagnosticsVisible_ = false;
+    bool startHidden_ = false;
+    std::wstring preferredProcessPath_;
+    int visualizationLeft_ = kVisualizationLeft;
+    int visualizationRight_ = kVisualizationRight;
+    int visualizationTop_ = 350;
+    int visualizationBottom_ = 650;
+    NOTIFYICONDATAW trayIcon_{};
+    std::vector<Target> targets_;
+    std::thread worker_;
+    std::thread probeWorker_;
+    std::atomic_bool stopRequested_{false};
+    std::atomic_bool running_{false};
+    std::atomic_bool probeRunning_{false};
+    std::atomic_bool stopProbeRequested_{false};
+    std::mutex snapshotMutex_;
+    std::mutex runtimeSettingsMutex_;
+    RuntimeNormalizationSettings runtimeSettings_;
+    UiSnapshot snapshot_;
+    std::wstring startupSettingsStatus_;
+    std::wstring quickGuideText_;
+    bool quickGuideVisible_ = false;
+};
+
+std::wstring FileName(const std::wstring& path) {
+    const auto slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? path : path.substr(slash + 1);
+}
+
+std::filesystem::path SettingsFilePath() {
+    std::wstring modulePath(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, modulePath.data(),
+        static_cast<DWORD>(modulePath.size()));
+    if (length == 0 || length >= modulePath.size()) {
+        return std::filesystem::current_path() / kSettingsFileName;
+    }
+    return std::filesystem::path(modulePath.substr(0, length)).parent_path() /
+        kSettingsFileName;
+}
+
+std::filesystem::path QuickGuideFilePath() {
+    std::wstring modulePath(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, modulePath.data(),
+        static_cast<DWORD>(modulePath.size()));
+    if (length == 0 || length >= modulePath.size()) {
+        return std::filesystem::current_path() / kQuickGuideFileName;
+    }
+    return std::filesystem::path(modulePath.substr(0, length)).parent_path() /
+        kQuickGuideFileName;
+}
+
+std::wstring DefaultQuickGuideText() {
+    return L"在应用工作状态下（有声音时），将系统音量调整合适。\r\n"
+           L"依次点“刷新”、“检测3秒并设置目标”、“开始均衡”。\r\n"
+           L"之后也可以更改“目标控制音量”调整。\r\n"
+           L"停止均衡后，可以重新执行上述操作。";
+}
+
+std::string WideToUtf8(const std::wstring& value) {
+    if (value.empty()) {
+        return {};
+    }
+    const int size = WideCharToMultiByte(
+        CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()),
+        nullptr, 0, nullptr, nullptr);
+    if (size <= 0) {
+        return {};
+    }
+    std::string result(size, '\0');
+    if (WideCharToMultiByte(
+            CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()),
+            result.data(), size, nullptr, nullptr) <= 0) {
+        return {};
+    }
+    return result;
+}
+
+std::wstring Utf8ToWide(std::string value) {
+    if (value.size() >= 3 &&
+        static_cast<unsigned char>(value[0]) == 0xEF &&
+        static_cast<unsigned char>(value[1]) == 0xBB &&
+        static_cast<unsigned char>(value[2]) == 0xBF) {
+        value.erase(0, 3);
+    }
+    if (value.empty()) {
+        return {};
+    }
+    const int size = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()),
+        nullptr, 0);
+    if (size <= 0) {
+        return {};
+    }
+    std::wstring result(size, L'\0');
+    if (MultiByteToWideChar(
+            CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()),
+            result.data(), size) <= 0) {
+        return {};
+    }
+    return result;
+}
+
+bool LooksLikeMeetingApp(const std::wstring& path) {
+    std::wstring lower = path;
+    std::transform(lower.begin(), lower.end(), lower.begin(), towlower);
+    return lower.find(L"zoom") != std::wstring::npos ||
+        lower.find(L"teams") != std::wstring::npos ||
+        lower.find(L"webex") != std::wstring::npos ||
+        lower.find(L"tmobile") != std::wstring::npos ||
+        lower.find(L"feishu") != std::wstring::npos ||
+        lower.find(L"lark") != std::wstring::npos;
+}
+
+std::wstring FriendlyProcessName(const std::wstring& path) {
+    std::wstring name = FileName(path);
+    const auto extension = name.find_last_of(L'.');
+    if (extension != std::wstring::npos) {
+        name.erase(extension);
+    }
+    std::wstring lower = name;
+    std::transform(lower.begin(), lower.end(), lower.begin(), towlower);
+    if (lower.find(L"zoom") != std::wstring::npos) return L"Zoom";
+    if (lower.find(L"teams") != std::wstring::npos) return L"Teams";
+    if (lower.find(L"webex") != std::wstring::npos) return L"Webex";
+    if (lower.find(L"chrome") != std::wstring::npos) return L"Chrome";
+    if (lower.find(L"msedge") != std::wstring::npos || lower == L"edge") return L"Edge";
+    if (lower.find(L"vlc") != std::wstring::npos) return L"VLC";
+    return name.empty() ? L"未知应用" : name;
+}
+
+bool SamePath(const std::wstring& left, const std::wstring& right) {
+    if (left.empty() || right.empty()) {
+        return false;
+    }
+    if (left.size() != right.size()) {
+        return false;
+    }
+    return std::equal(left.begin(), left.end(), right.begin(),
+        [](wchar_t a, wchar_t b) {
+            return towlower(a) == towlower(b);
+        });
+}
+
+bool GuiApp::Create() {
+    INITCOMMONCONTROLSEX controls{sizeof(INITCOMMONCONTROLSEX), ICC_PROGRESS_CLASS | ICC_BAR_CLASSES};
+    InitCommonControlsEx(&controls);
+
+    WNDCLASSEXW windowClass{};
+    windowClass.cbSize = sizeof(windowClass);
+    windowClass.hInstance = instance_;
+    windowClass.lpfnWndProc = WindowProc;
+    windowClass.lpszClassName = kWindowClassName;
+    windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    windowClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    windowClass.hIcon = LoadIconW(
+        instance_,
+        MAKEINTRESOURCEW(IDI_MEETING_AUDIO_NORMALIZER));
+    windowClass.hIconSm = windowClass.hIcon;
+    if (windowClass.hIcon == nullptr) {
+        windowClass.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+        windowClass.hIconSm = windowClass.hIcon;
+    }
+    if (!RegisterClassExW(&windowClass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return false;
+    }
+
+    const UINT systemDpi = GetDpiForSystem();
+    if (systemDpi != 0) {
+        dpi_ = systemDpi;
+    }
+    const auto windowTitle = std::format(L"Meeting Audio Normalizer v{}", meeting_audio::kVersionWide);
+    window_ = CreateWindowExW(
+        0, windowClass.lpszClassName, windowTitle.c_str(),
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN |
+            WS_MAXIMIZEBOX | WS_THICKFRAME,
+        CW_USEDEFAULT, CW_USEDEFAULT, Scale(kWindowWidth), Scale(kWindowHeight),
+        nullptr, nullptr, instance_, this);
+    if (window_ == nullptr) {
+        return false;
+    }
+
+    UpdateDpi();
+    CreateControls();
+    LoadOrCreateSettings();
+    AddTrayIcon();
+    RefreshTargets();
+    if (!startupSettingsStatus_.empty()) {
+        SetStatus(startupSettingsStatus_);
+    }
+    UpdateTargetMetricControls();
+    UpdateSliderLabels();
+    SetTimer(window_, TIMER_REFRESH, 1000, nullptr);
+    ShowQuickGuidePrompt();
+    ShowWindow(window_, startHidden_ ? SW_HIDE : SW_SHOW);
+    if (!startHidden_) {
+        UpdateWindow(window_);
+    }
+    return true;
+}
+
+int GuiApp::Scale(int value) const {
+    return MulDiv(value, static_cast<int>(dpi_) * uiScalePercent_,
+        USER_DEFAULT_SCREEN_DPI * 100);
+}
+
+int GuiApp::Logical(int value) const {
+    return MulDiv(value, USER_DEFAULT_SCREEN_DPI * 100,
+        static_cast<int>(dpi_) * uiScalePercent_);
+}
+
+int GuiApp::MaximumUiScalePercent(bool advanced) const {
+    RECT workArea{};
+    RECT windowRect{};
+    RECT client{};
+    if (!GetWindowWorkArea(&workArea) || !GetWindowRect(window_, &windowRect) ||
+        !GetClientRect(window_, &client)) {
+        return 100;
+    }
+    const int nonClientHeight = std::max(0,
+        static_cast<int>(windowRect.bottom - windowRect.top) -
+        static_cast<int>(client.bottom - client.top));
+    const int availableClientHeight = std::max(1,
+        static_cast<int>(workArea.bottom - workArea.top) - nonClientHeight);
+    const int clientWidth = static_cast<int>(client.right - client.left);
+    for (int percent = 150; percent >= 80; percent -= 10) {
+        const int logicalWidth = MulDiv(clientWidth, USER_DEFAULT_SCREEN_DPI * 100,
+            static_cast<int>(dpi_) * percent);
+        const bool narrowLayout = logicalWidth < 762;
+        const int requiredHeight = !advanced ? 360
+            : (narrowLayout
+                ? (diagnosticsVisible_ ? 610 : 562)
+                : (diagnosticsVisible_ ? 578 : 530)) +
+                (quickGuideVisible_ ? 24 : 0);
+        const int logicalHeight = MulDiv(availableClientHeight,
+            USER_DEFAULT_SCREEN_DPI * 100, static_cast<int>(dpi_) * percent);
+        if (logicalHeight >= requiredHeight) {
+            return percent;
+        }
+    }
+    return 80;
+}
+
+void GuiApp::SetUiScale(int percent) {
+    const int validatedPercent = std::min(
+        std::clamp(percent, 80, 150), MaximumUiScalePercent(advancedVisible_));
+    if (uiScalePercent_ == validatedPercent) {
+        return;
+    }
+    uiScalePercent_ = validatedPercent;
+    RecreateFonts();
+    ApplyFontsToControls();
+    LayoutControls();
+    InvalidateRect(window_, nullptr, TRUE);
+}
+
+bool GuiApp::GetWindowWorkArea(RECT* workArea) const {
+    if (window_ == nullptr || workArea == nullptr) {
+        return false;
+    }
+    const HMONITOR monitor = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO monitorInfo{sizeof(MONITORINFO)};
+    if (monitor == nullptr || !GetMonitorInfoW(monitor, &monitorInfo)) {
+        return false;
+    }
+    *workArea = monitorInfo.rcWork;
+    return true;
+}
+
+void GuiApp::ConstrainWindowPosition(WINDOWPOS* position) const {
+    if (window_ == nullptr || position == nullptr || IsZoomed(window_) || IsIconic(window_)) {
+        return;
+    }
+
+    RECT current{};
+    if (!GetWindowRect(window_, &current)) {
+        return;
+    }
+    const bool moving = (position->flags & SWP_NOMOVE) == 0;
+    const bool sizing = (position->flags & SWP_NOSIZE) == 0;
+    int x = moving ? position->x : current.left;
+    int y = moving ? position->y : current.top;
+    int width = sizing ? position->cx : current.right - current.left;
+    int height = sizing ? position->cy : current.bottom - current.top;
+    RECT proposed{x, y, x + width, y + height};
+    const HMONITOR monitor = MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO monitorInfo{sizeof(MONITORINFO)};
+    if (monitor == nullptr || !GetMonitorInfoW(monitor, &monitorInfo)) {
+        return;
+    }
+
+    const RECT& workArea = monitorInfo.rcWork;
+    const int workWidth = workArea.right - workArea.left;
+    const int workHeight = workArea.bottom - workArea.top;
+    width = std::min(width, workWidth);
+    height = std::min(height, workHeight);
+    x = std::clamp(x, static_cast<int>(workArea.left),
+        std::max(static_cast<int>(workArea.left), static_cast<int>(workArea.right) - width));
+    y = std::clamp(y, static_cast<int>(workArea.top),
+        std::max(static_cast<int>(workArea.top), static_cast<int>(workArea.bottom) - height));
+
+    if (position->x != x || position->y != y) {
+        position->x = x;
+        position->y = y;
+        position->flags &= ~SWP_NOMOVE;
+    }
+    if (position->cx != width || position->cy != height) {
+        position->cx = width;
+        position->cy = height;
+        position->flags &= ~SWP_NOSIZE;
+    }
+}
+
+void GuiApp::UpdateDpi() {
+    if (window_ == nullptr) {
+        return;
+    }
+    const UINT dpi = GetDpiForWindow(window_);
+    if (dpi != 0) {
+        dpi_ = dpi;
+    }
+}
+
+void GuiApp::CreateControls() {
+    RecreateFonts();
+    auto label = [&](const wchar_t* text, int x, int y, int width, int height) {
+        HWND control = CreateWindowW(L"STATIC", text, WS_CHILD | WS_VISIBLE,
+            Scale(x), Scale(y), Scale(width), Scale(height), window_, nullptr, instance_, nullptr);
+        SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
+        return control;
+    };
+    titleLabel_ = label(L"会议音量均衡", 20, 14, 280, 26);
+    targetAppNameLabel_ = label(L"目标应用", 20, 52, 70, 22);
+    sessionCombo_ = CreateWindowW(L"COMBOBOX", nullptr,
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | CBS_DROPDOWNLIST,
+        Scale(100), Scale(48), Scale(585), Scale(160), window_,
+        reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_SESSION)), instance_, nullptr);
+
+    auto slider = [&](int id, int minimum, int maximum, int position,
+                      int x, int y, int width) {
+        HWND control = CreateWindowW(
+            TRACKBAR_CLASSW, nullptr,
+            WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_AUTOTICKS,
+            Scale(x), Scale(y), Scale(width), Scale(32), window_,
+            reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)), instance_, nullptr);
+        SendMessageW(control, TBM_SETRANGE, TRUE, MAKELONG(minimum, maximum));
+        SendMessageW(control, TBM_SETPOS, TRUE, position);
+        SendMessageW(control, TBM_SETTICFREQ, 10, 0);
+        return control;
+    };
+
+    controlModeLabel_ = label(L"控制模式", 20, 86, 70, 22);
+    targetMetricCombo_ = CreateWindowW(L"COMBOBOX", nullptr,
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | CBS_DROPDOWNLIST,
+        Scale(100), Scale(82), Scale(175), Scale(120), window_,
+        reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_METRIC)), instance_, nullptr);
+    SendMessageW(targetMetricCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"RMS dBFS（快速）"));
+    SendMessageW(targetMetricCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Momentary LUFS（听感）"));
+    SendMessageW(targetMetricCombo_, CB_SETCURSEL, 0, 0);
+    targetLevelNameLabel_ = label(L"目标控制音量", 285, 86, 110, 22);
+    targetSlider_ = slider(ID_TARGET, -960, 0, -200, 400, 78, 300);
+    SendMessageW(targetSlider_, TBM_SETTICFREQ, 100, 0);
+    targetValueLabel_ = label(L"-20.0 dBFS", 710, 86, 65, 22);
+
+    advancedButton_ = CreateWindowW(L"BUTTON", L"显示高级设置",
+        WS_CHILD | WS_VISIBLE, Scale(282), Scale(116), Scale(108), Scale(28),
+        window_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_ADVANCED)), instance_, nullptr);
+
+    systemVolumeNameLabel_ = label(L"系统音量", 20, 154, 110, 22);
+    systemVolumeSlider_ = slider(ID_SYSTEM_VOLUME, 0, 100, 100, 140, 146, 560);
+    systemVolumeValueLabel_ = label(L"100%", 710, 154, 65, 22);
+
+    sessionVolumeNameLabel_ = label(L"目标会话音量", 20, 192, 110, 22);
+    sessionVolumeSlider_ = slider(ID_SESSION_VOLUME, 0, 100, 50, 140, 184, 560);
+    sessionVolumeValueLabel_ = label(L"50%", 710, 192, 65, 22);
+
+    correctionSpeedNameLabel_ = label(L"调整速度", 20, 230, 110, 22);
+    correctionSpeedSlider_ = slider(ID_CORRECTION_SPEED, 5, 200, 90, 140, 222, 560);
+    correctionSpeedValueLabel_ = label(L"9.0 dB/s", 710, 230, 65, 22);
+    maxCorrectionNameLabel_ = label(L"最大调整量", 20, 268, 110, 22);
+    maxCorrectionSlider_ = slider(ID_MAX_CORRECTION, 1, 36, 36, 140, 260, 560);
+    maxCorrectionValueLabel_ = label(L"±36 dB", 710, 268, 65, 22);
+    controlIntervalNameLabel_ = label(L"检测间隔", 20, 306, 110, 22);
+    controlIntervalSlider_ = slider(ID_CONTROL_INTERVAL, 50, 500, 200, 140, 298, 560);
+    controlIntervalValueLabel_ = label(L"200 ms", 710, 306, 65, 22);
+    explanationLabel1_ = label(L"RMS dBFS 反应快；Momentary LUFS 更接近听感，约需 400 ms。目标控制音量是要达到的音量标准。", 20, 342, 740, 22);
+    explanationLabel2_ = label(L"系统音量影响所有程序；目标会话音量只设置选定程序及其子进程，并作为均衡基线。", 20, 364, 740, 22);
+    explanationLabel3_ = label(L"调整速度 = 每秒最大 dB 变化；最大调整量 = 相对基线的累计上下限。", 20, 386, 740, 22);
+    explanationLabel4_ = label(L"检测间隔 = 两次测量/调整的间隔；每次最大变化 = 速度 × 间隔 ÷ 1000。", 20, 408, 740, 22);
+
+    applySettingsButton_ = CreateWindowW(L"BUTTON", L"应用设置",
+        WS_CHILD | WS_VISIBLE, Scale(145), Scale(116), Scale(82), Scale(28),
+        window_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_APPLY_SETTINGS)), instance_, nullptr);
+    saveSettingsButton_ = CreateWindowW(L"BUTTON", L"保存设置",
+        WS_CHILD | WS_VISIBLE, Scale(232), Scale(116), Scale(82), Scale(28),
+        window_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_SAVE_SETTINGS)), instance_, nullptr);
+    restoreSettingsButton_ = CreateWindowW(L"BUTTON", L"恢复设置",
+        WS_CHILD | WS_VISIBLE, Scale(319), Scale(116), Scale(82), Scale(28),
+        window_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_RESTORE_SETTINGS)), instance_, nullptr);
+    voiceBandSettingsButton_ = CreateWindowW(L"BUTTON", L"检测频段...",
+        WS_CHILD | WS_VISIBLE, Scale(282), Scale(116), Scale(108), Scale(28),
+        window_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_VOICE_BAND_SETTINGS)), instance_, nullptr);
+    startButton_ = CreateWindowW(L"BUTTON", L"开始均衡",
+        WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, Scale(561), Scale(116), Scale(82), Scale(28),
+        window_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_START)), instance_, nullptr);
+    probeButton_ = CreateWindowW(L"BUTTON", L"检测3秒并设置目标",
+        WS_CHILD | WS_VISIBLE, Scale(406), Scale(116), Scale(150), Scale(28),
+        window_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_PROBE)), instance_, nullptr);
+    stopButton_ = CreateWindowW(L"BUTTON", L"停止并恢复",
+        WS_CHILD | WS_VISIBLE, Scale(648), Scale(116), Scale(110), Scale(28),
+        window_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_STOP)), instance_, nullptr);
+    refreshButton_ = CreateWindowW(L"BUTTON", L"刷新",
+        WS_CHILD | WS_VISIBLE, Scale(695), Scale(48), Scale(60), Scale(26),
+        window_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_REFRESH)), instance_, nullptr);
+    selectionInfoLabel_ = label(L"", 20, 470, 740, 42);
+    statusLabel_ = label(L"正在扫描音频会话...", 20, 530, 740, 72);
+    diagnosticsButton_ = CreateWindowW(L"BUTTON", L"显示诊断",
+        WS_CHILD | WS_VISIBLE, Scale(640), Scale(470), Scale(120), Scale(28),
+        window_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_DIAGNOSTICS)), instance_, nullptr);
+    diagnosticsLabel_ = label(L"", 20, 516, 740, 62);
+    autoStartCheck_ = CreateWindowW(L"BUTTON", L"Windows 启动时运行并隐藏到托盘",
+        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+        Scale(20), Scale(436), Scale(280), Scale(28), window_,
+        reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_AUTOSTART)), instance_, nullptr);
+    SendMessageW(autoStartCheck_, BM_SETCHECK,
+        IsAutoStartEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
+    uiScaleNameLabel_ = label(L"界面缩放", 20, 342, 65, 22);
+    uiScaleCombo_ = CreateWindowW(L"COMBOBOX", nullptr,
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | CBS_DROPDOWNLIST,
+        Scale(100), Scale(338), Scale(90), Scale(120), window_,
+        reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_UI_SCALE)), instance_, nullptr);
+    for (int percent = 80; percent <= 150; percent += 10) {
+        SendMessageW(uiScaleCombo_, CB_ADDSTRING, 0,
+            reinterpret_cast<LPARAM>(std::format(L"{}%", percent).c_str()));
+    }
+    SendMessageW(uiScaleCombo_, CB_SETCURSEL, 2, 0);
+    ApplyFontsToControls();
+    LayoutControls();
+    SetAdvancedVisibility(false);
+    SetControlState(false);
+}
+
+void GuiApp::RecreateFonts() {
+    if (font_ != nullptr) DeleteObject(font_);
+    if (compactFont_ != nullptr) DeleteObject(compactFont_);
+    font_ = CreateFontW(-Scale(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    compactFont_ = CreateFontW(-Scale(12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+}
+
+void GuiApp::ApplyFontsToControls() {
+    for (HWND control : {sessionCombo_, targetMetricCombo_, targetSlider_, systemVolumeSlider_, sessionVolumeSlider_,
+                         correctionSpeedSlider_, maxCorrectionSlider_, controlIntervalSlider_,
+                         startButton_, probeButton_, stopButton_, applySettingsButton_, advancedButton_,
+                         voiceBandSettingsButton_,
+                         saveSettingsButton_, restoreSettingsButton_, refreshButton_,
+                         diagnosticsButton_,
+                         autoStartCheck_, titleLabel_, targetAppNameLabel_,
+                         uiScaleNameLabel_, uiScaleCombo_,
+                         controlModeLabel_,
+                         targetLevelNameLabel_, targetValueLabel_,
+                         systemVolumeValueLabel_, sessionVolumeValueLabel_,
+                         correctionSpeedValueLabel_, maxCorrectionValueLabel_, controlIntervalValueLabel_}) {
+        if (control != nullptr) {
+            SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
+        }
+    }
+    for (HWND control : {selectionInfoLabel_, statusLabel_, diagnosticsLabel_}) {
+        if (control != nullptr) {
+            SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(compactFont_), TRUE);
+        }
+    }
+}
+
+void GuiApp::LayoutControls() {
+    if (window_ == nullptr || sessionCombo_ == nullptr) {
+        return;
+    }
+
+    const RECT previousVisualization{
+        visualizationLeft_, visualizationTop_, visualizationRight_, visualizationBottom_};
+    RECT client{};
+    GetClientRect(window_, &client);
+    const int clientWidth = std::max(1, Logical(static_cast<int>(client.right - client.left)));
+    const int clientHeight = std::max(1, Logical(static_cast<int>(client.bottom - client.top)));
+    const int right = std::max(kWindowMargin + 1, clientWidth - kWindowMargin);
+    const int valueX = std::max(0, right - kValueLabelWidth);
+    const bool narrowLayout = clientWidth < 762;
+    const int sliderX = 140;
+    const int sliderWidth = std::max(1, valueX - sliderX - 10);
+    const int refreshWidth = 60;
+    const int refreshX = std::max(100, right - refreshWidth);
+    const int targetSliderX = narrowLayout ? 140 : 400;
+    const int targetSliderWidth = narrowLayout
+        ? std::max(1, std::min(130, valueX - targetSliderX - 10))
+        : std::max(1, valueX - targetSliderX - 10);
+    const UINT moveFlags = SWP_NOZORDER | SWP_NOACTIVATE;
+
+    auto place = [&](HWND control, int x, int y, int width, int height, bool show) {
+        if (control == nullptr) {
+            return;
+        }
+        SetWindowPos(control, nullptr, Scale(x), Scale(y),
+            std::max(1, Scale(width)), std::max(1, Scale(height)), moveFlags);
+        ShowWindow(control, show ? SW_SHOW : SW_HIDE);
+    };
+
+    visualizationLeft_ = Scale(kWindowMargin);
+    visualizationRight_ = Scale(right);
+
+    place(titleLabel_, 20, 14, 280, 26, true);
+    place(targetAppNameLabel_, 20, 52, 70, 22, true);
+    place(sessionCombo_, 100, 48, std::max(80, refreshX - 10 - 100), 160, true);
+    place(controlModeLabel_, kWindowMargin, 86, 70, 22, true);
+    place(targetMetricCombo_, 100, 82, narrowLayout ? 160 : 175, 120, true);
+    place(targetLevelNameLabel_, narrowLayout ? kWindowMargin : 285,
+        narrowLayout ? 116 : 86, 110, 22, true);
+    place(targetSlider_, targetSliderX, narrowLayout ? 108 : 78, targetSliderWidth, 32, true);
+    place(targetValueLabel_, valueX, 86, kValueLabelWidth, 22, true);
+    place(advancedButton_, 282, 116, 108, 28, true);
+
+    const bool showAdvanced = advancedVisible_;
+    const bool compactAdvanced = showAdvanced && clientHeight < 900;
+    place(systemVolumeNameLabel_, kWindowMargin, 154, 110, 22, showAdvanced);
+    place(systemVolumeSlider_, sliderX, 146, sliderWidth, 32, showAdvanced);
+    place(systemVolumeValueLabel_, valueX, 154, kValueLabelWidth, 22, showAdvanced);
+    place(sessionVolumeNameLabel_, kWindowMargin, 192, 110, 22, showAdvanced);
+    place(sessionVolumeSlider_, sliderX, 184, sliderWidth, 32, showAdvanced);
+    place(sessionVolumeValueLabel_, valueX, 192, kValueLabelWidth, 22, showAdvanced);
+    place(correctionSpeedNameLabel_, kWindowMargin, 230, 110, 22, showAdvanced);
+    place(correctionSpeedSlider_, sliderX, 222, sliderWidth, 32, showAdvanced);
+    place(correctionSpeedValueLabel_, valueX, 230, kValueLabelWidth, 22, showAdvanced);
+    place(maxCorrectionNameLabel_, kWindowMargin, 268, 110, 22, showAdvanced);
+    place(maxCorrectionSlider_, sliderX, 260, sliderWidth, 32, showAdvanced);
+    place(maxCorrectionValueLabel_, valueX, 268, kValueLabelWidth, 22, showAdvanced);
+    place(controlIntervalNameLabel_, kWindowMargin, 306, 110, 22, showAdvanced);
+    place(controlIntervalSlider_, sliderX, 298, sliderWidth, 32, showAdvanced);
+    place(controlIntervalValueLabel_, valueX, 306, kValueLabelWidth, 22, showAdvanced);
+
+    const int explanationWidth = right - kWindowMargin;
+    const bool showAdvancedExplanation = showAdvanced && !compactAdvanced;
+    place(explanationLabel1_, kWindowMargin, 342, explanationWidth, 22, showAdvancedExplanation);
+    place(explanationLabel2_, kWindowMargin, 366, explanationWidth, 22, showAdvancedExplanation);
+    place(explanationLabel3_, kWindowMargin, 390, explanationWidth, 22, showAdvancedExplanation);
+    place(explanationLabel4_, kWindowMargin, 414, explanationWidth, 22, showAdvancedExplanation);
+    const int minimumAdvancedClientHeight = narrowLayout ? 610 : 578;
+    const bool showAutoStart = showAdvanced &&
+        clientHeight >= (diagnosticsVisible_ ? minimumAdvancedClientHeight : minimumAdvancedClientHeight - 48);
+    const int preferenceRowY = compactAdvanced ? 342 : 440;
+    const int uiScaleComboWidth = 90;
+    const int uiScaleComboX = std::max(kWindowMargin + 65, right - uiScaleComboWidth);
+    const int uiScaleLabelX = uiScaleComboX - 68;
+    const int autoStartWidth = std::min(280,
+        std::max(0, uiScaleLabelX - kWindowMargin - 10));
+    place(autoStartCheck_, kWindowMargin, preferenceRowY,
+        autoStartWidth, 28, showAutoStart && autoStartWidth >= 250);
+    place(uiScaleNameLabel_, uiScaleLabelX, preferenceRowY, 65, 22, showAdvanced);
+    place(uiScaleCombo_, uiScaleComboX, preferenceRowY - 4,
+        uiScaleComboWidth, 120, showAdvanced);
+
+    const int primaryY = showAdvanced ? (compactAdvanced ? 378 : 472)
+        : (narrowLayout ? 154 : 116);
+    place(applySettingsButton_, kWindowMargin, primaryY, 82, 28, true);
+    place(saveSettingsButton_, kWindowMargin + 87, primaryY, 82, 28, true);
+    place(restoreSettingsButton_, kWindowMargin + 174, primaryY, 82, 28, true);
+    place(voiceBandSettingsButton_, kWindowMargin + 261, primaryY, 108, 28, showAdvanced);
+
+    const int stopX = right - 110;
+    const int startX = stopX - 5 - 82;
+    const int probeX = startX - 5 - 150;
+    const int actionY = narrowLayout ? primaryY + (showAdvanced ? 34 : 32) : primaryY;
+    place(probeButton_, narrowLayout ? kWindowMargin : probeX, actionY, 150, 28, true);
+    place(startButton_, narrowLayout ? 175 : startX, actionY, 82, 28, true);
+    place(stopButton_, narrowLayout ? 262 : stopX, actionY, 110, 28, true);
+    place(refreshButton_, refreshX, 48, refreshWidth, 26, true);
+
+    const int minimumVisualizationTop = actionY + 28 + 12;
+    const int visualizationTopLogical = std::max(minimumVisualizationTop, showAdvanced
+        ? (compactAdvanced ? (narrowLayout ? 450 : 418) : (narrowLayout ? 548 : 512))
+        : (narrowLayout ? 224 : 170));
+    visualizationTop_ = Scale(visualizationTopLogical);
+    const int statusHeight = compactAdvanced && !quickGuideVisible_ ? 48 : 72;
+    const int selectionHeight = compactAdvanced ? 32 : 42;
+    const int statusY = clientHeight - kWindowMargin - statusHeight;
+    const int diagnosticsHeight = diagnosticsVisible_ ? (compactAdvanced ? 48 : 62) : 0;
+    const int diagnosticsGap = compactAdvanced ? 4 : 8;
+    const int selectionGap = compactAdvanced ? 8 : 18;
+    const int selectionY = statusY - selectionGap - selectionHeight -
+        (diagnosticsVisible_ ? diagnosticsHeight + diagnosticsGap : 0);
+    visualizationBottom_ = Scale(std::max(visualizationTopLogical,
+        selectionY - (compactAdvanced ? 12 : 20)));
+    const int diagnosticsButtonWidth = 120;
+    place(selectionInfoLabel_, kWindowMargin, selectionY,
+        explanationWidth - diagnosticsButtonWidth - 10,
+        selectionHeight, true);
+    place(diagnosticsButton_, right - diagnosticsButtonWidth, selectionY,
+        diagnosticsButtonWidth, 28, true);
+
+    // Keep static labels clear of adjacent controls using the actual pixel
+    // rectangles. DPI rounding and constrained work areas can otherwise turn
+    // logical-coordinate gaps into visible overlaps.
+    auto constrainLabelBefore = [&](HWND labelControl, HWND followingControl) {
+        if (labelControl == nullptr || followingControl == nullptr) {
+            return;
+        }
+        RECT labelRect{};
+        RECT followingRect{};
+        POINT clientOrigin{};
+        if (!GetWindowRect(labelControl, &labelRect) ||
+            !GetWindowRect(followingControl, &followingRect) ||
+            !ClientToScreen(window_, &clientOrigin)) {
+            return;
+        }
+        const int labelX = labelRect.left - clientOrigin.x;
+        const int labelY = labelRect.top - clientOrigin.y;
+        const int availableWidth = followingRect.left - clientOrigin.x -
+            labelX - Scale(8);
+        if (availableWidth > 0 && labelRect.right > followingRect.left - Scale(8)) {
+            SetWindowPos(labelControl, nullptr, labelX, labelY, availableWidth,
+                labelRect.bottom - labelRect.top, moveFlags);
+        }
+    };
+    constrainLabelBefore(controlModeLabel_, targetMetricCombo_);
+    constrainLabelBefore(selectionInfoLabel_, diagnosticsButton_);
+
+    place(diagnosticsLabel_, kWindowMargin, selectionY + selectionHeight + diagnosticsGap,
+        explanationWidth, diagnosticsHeight, diagnosticsVisible_);
+    place(statusLabel_, kWindowMargin, statusY, explanationWidth, statusHeight, true);
+
+    const RECT visualizationRect{
+        visualizationLeft_, visualizationTop_, visualizationRight_, visualizationBottom_};
+    // Layout changes can shrink the visualization after a maximize/restore.
+    // Repaint the union so pixels in the old bounds are erased too.
+    const RECT dirtyArea{
+        std::min(previousVisualization.left, visualizationRect.left),
+        std::min(previousVisualization.top, visualizationRect.top),
+        std::max(previousVisualization.right, visualizationRect.right),
+        std::max(previousVisualization.bottom, visualizationRect.bottom)};
+    RedrawWindow(window_, &dirtyArea, nullptr,
+        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+}
+
+void GuiApp::SetAdvancedVisibility(bool visible) {
+    if (visible) {
+        const int maximumScale = MaximumUiScalePercent(true);
+        if (uiScalePercent_ > maximumScale) {
+            SetUiScale(maximumScale);
+            SendMessageW(uiScaleCombo_, CB_SETCURSEL, (maximumScale - 80) / 10, 0);
+            SetStatus(std::format(
+                L"当前显示器的可用高度有限，界面缩放已自动调整为 {}% 以完整显示高级设置和三条指示条。",
+                maximumScale));
+        }
+        RECT workArea{};
+        if (GetWindowWorkArea(&workArea)) {
+            const int workWidth = Logical(workArea.right - workArea.left);
+            const int workHeight = Logical(workArea.bottom - workArea.top);
+            const bool narrow = workWidth < 800;
+            const int requiredHeight = (narrow
+                ? (diagnosticsVisible_ ? 650 : 600)
+                : (diagnosticsVisible_ ? 620 : 570)) + (quickGuideVisible_ ? 24 : 0);
+            if (workHeight < requiredHeight) {
+                SetStatus(L"当前显示器可用空间不足，无法展开高级设置；请提高分辨率或缩小显示缩放。");
+                return;
+            }
+        }
+    }
+
+    advancedVisible_ = visible;
+    SetWindowTextW(advancedButton_, visible ? L"隐藏高级设置" : L"显示高级设置");
+
+    if (visible) {
+        RECT client{};
+        GetClientRect(window_, &client);
+        EnsureAdvancedLayoutSpace();
+    }
+
+    LayoutControls();
+    InvalidateRect(window_, nullptr, TRUE);
+}
+
+void GuiApp::EnsureAdvancedLayoutSpace() {
+    RECT client{};
+    GetClientRect(window_, &client);
+    RECT windowRect{};
+    GetWindowRect(window_, &windowRect);
+    int targetWidth = windowRect.right - windowRect.left;
+    int targetHeight = windowRect.bottom - windowRect.top;
+    if (Logical(static_cast<int>(client.bottom - client.top)) < 920) {
+        targetWidth = std::max(targetWidth, Scale(kWindowWidth));
+        targetHeight = std::max(targetHeight, Scale(kExpandedWindowHeight));
+    }
+
+    const HMONITOR monitor = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO monitorInfo{sizeof(MONITORINFO)};
+    if (monitor == nullptr || !GetMonitorInfoW(monitor, &monitorInfo)) return;
+
+    const int workWidth = monitorInfo.rcWork.right - monitorInfo.rcWork.left;
+    const int workHeight = monitorInfo.rcWork.bottom - monitorInfo.rcWork.top;
+    targetWidth = std::min(targetWidth, workWidth);
+    targetHeight = std::min(targetHeight, workHeight);
+    const int targetX = std::clamp(windowRect.left, monitorInfo.rcWork.left,
+        std::max(monitorInfo.rcWork.left, monitorInfo.rcWork.right - targetWidth));
+    const int targetY = std::clamp(windowRect.top, monitorInfo.rcWork.top,
+        std::max(monitorInfo.rcWork.top, monitorInfo.rcWork.bottom - targetHeight));
+
+    if (targetX != windowRect.left || targetY != windowRect.top ||
+        targetWidth != windowRect.right - windowRect.left ||
+        targetHeight != windowRect.bottom - windowRect.top) {
+        SetWindowPos(window_, nullptr, targetX, targetY, targetWidth, targetHeight,
+            SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+bool GuiApp::IsAutoStartEnabled() const {
+    PWSTR startupFolder = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_Startup, KF_FLAG_DEFAULT, nullptr, &startupFolder))) {
+        return false;
+    }
+    const auto shortcut = std::filesystem::path(startupFolder) / L"Meeting Audio Normalizer.lnk";
+    CoTaskMemFree(startupFolder);
+    const DWORD attributes = GetFileAttributesW(shortcut.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+bool GuiApp::SetAutoStartEnabled(bool enabled) const {
+    PWSTR startupFolder = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_Startup, KF_FLAG_DEFAULT, nullptr, &startupFolder))) {
+        return false;
+    }
+    const auto shortcut = std::filesystem::path(startupFolder) / L"Meeting Audio Normalizer.lnk";
+    CoTaskMemFree(startupFolder);
+    if (!enabled) {
+        if (DeleteFileW(shortcut.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND) return true;
+        return false;
+    }
+
+    IShellLinkW* shellLink = nullptr;
+    HRESULT result = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(&shellLink));
+    if (FAILED(result)) {
+        return false;
+    }
+    std::wstring modulePath(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, modulePath.data(),
+        static_cast<DWORD>(modulePath.size()));
+    if (length == 0 || length >= modulePath.size()) {
+        shellLink->Release();
+        return false;
+    }
+    modulePath.resize(length);
+    result = shellLink->SetPath(modulePath.c_str());
+    if (SUCCEEDED(result)) result = shellLink->SetArguments(L"--startup");
+    if (SUCCEEDED(result)) {
+        const std::filesystem::path workingDirectory =
+            std::filesystem::path(modulePath).parent_path();
+        result = shellLink->SetWorkingDirectory(workingDirectory.c_str());
+    }
+    IPersistFile* persistFile = nullptr;
+    if (SUCCEEDED(result)) result = shellLink->QueryInterface(IID_PPV_ARGS(&persistFile));
+    if (SUCCEEDED(result)) {
+        result = persistFile->Save(shortcut.c_str(), TRUE);
+        persistFile->Release();
+    }
+    shellLink->Release();
+    return SUCCEEDED(result);
+}
+
+void GuiApp::RefreshTargets(bool announce) {
+    if (running_ || probeRunning_) {
+        return;
+    }
+    const auto previousTargets = targets_;
+    SessionManager manager;
+    std::wstring error;
+    if (!manager.Refresh(&error)) {
+        SetStatus(L"无法读取音频会话: " + error);
+        return;
+    }
+
+    targets_.clear();
+    for (const auto& session : manager.sessions()) {
+        if (session.processId == 0 || session.processPath.empty()) {
+            continue;
+        }
+        auto found = std::find_if(targets_.begin(), targets_.end(),
+            [&](const Target& target) { return target.processId == session.processId; });
+        if (found == targets_.end()) {
+            Target target;
+            target.processId = session.processId;
+            target.processPath = session.processPath;
+            target.processName = FileName(session.processPath);
+            target.displayName = FriendlyProcessName(session.processPath);
+            targets_.push_back(std::move(target));
+            found = std::prev(targets_.end());
+        }
+        ++found->sessionCount;
+        if (session.state == AudioSessionStateActive) {
+            ++found->activeSessionCount;
+            found->volumePercent = session.volumeScalar * 100.0f;
+            found->hasActiveVolume = true;
+        } else if (!found->hasActiveVolume) {
+            found->volumePercent = session.volumeScalar * 100.0f;
+        }
+    }
+    std::unordered_map<std::wstring, int> displayNameCounts;
+    for (const auto& target : targets_) {
+        ++displayNameCounts[target.displayName];
+    }
+    for (auto& target : targets_) {
+        const bool ambiguous = displayNameCounts[target.displayName] > 1;
+        target.label = ambiguous
+            ? std::format(L"{} · PID {} · {}会话 · 会话数:{} · 音量:{:.1f}%",
+                target.displayName,
+                target.processId,
+                target.activeSessionCount > 0 ? L"活动" : L"非活动",
+                target.sessionCount,
+                target.volumePercent)
+            : std::format(L"{} · {}会话 · 会话数:{} · 音量:{:.1f}%",
+                target.displayName,
+                target.activeSessionCount > 0 ? L"活动" : L"非活动",
+                target.sessionCount,
+                target.volumePercent);
+    }
+    const auto sameTarget = [](const Target& left, const Target& right) {
+        return left.processId == right.processId &&
+            SamePath(left.processPath, right.processPath) &&
+            left.sessionCount == right.sessionCount &&
+            left.activeSessionCount == right.activeSessionCount;
+    };
+    const bool targetSetChanged = previousTargets.size() != targets_.size() ||
+        std::any_of(previousTargets.begin(), previousTargets.end(), [&](const Target& previous) {
+            const auto current = std::find_if(targets_.begin(), targets_.end(),
+                [&](const Target& candidate) { return candidate.processId == previous.processId; });
+            return current == targets_.end() || !sameTarget(previous, *current);
+        });
+    if (!announce && !targetSetChanged) {
+        return;
+    }
+    std::sort(targets_.begin(), targets_.end(), [](const Target& left, const Target& right) {
+        const bool leftMeeting = LooksLikeMeetingApp(left.processPath);
+        const bool rightMeeting = LooksLikeMeetingApp(right.processPath);
+        if (leftMeeting != rightMeeting) {
+            return leftMeeting > rightMeeting;
+        }
+        if (left.activeSessionCount != right.activeSessionCount) {
+            return left.activeSessionCount > right.activeSessionCount;
+        }
+        return left.label < right.label;
+    });
+    SendMessageW(sessionCombo_, CB_RESETCONTENT, 0, 0);
+    for (const auto& target : targets_) {
+        SendMessageW(sessionCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(target.label.c_str()));
+    }
+    if (!targets_.empty()) {
+        const auto selectedPreferred = std::find_if(
+            targets_.begin(), targets_.end(), [&](const Target& target) {
+                return SamePath(target.processPath, preferredProcessPath_);
+            });
+        const auto selectedTarget = std::find_if(
+            targets_.begin(), targets_.end(), [](const Target& target) {
+                return target.activeSessionCount > 0 &&
+                    LooksLikeMeetingApp(target.processPath);
+            });
+        const auto selectedActive = std::find_if(
+            targets_.begin(), targets_.end(), [](const Target& target) {
+                return target.activeSessionCount > 0;
+            });
+        const auto selectedMeeting = std::find_if(
+            targets_.begin(), targets_.end(), [](const Target& target) {
+                return LooksLikeMeetingApp(target.processPath);
+            });
+        const auto selected = selectedPreferred != targets_.end() ? selectedPreferred :
+            selectedTarget != targets_.end() ? selectedTarget :
+            selectedActive != targets_.end() ? selectedActive :
+            selectedMeeting != targets_.end() ? selectedMeeting : targets_.begin();
+        const int selectedIndex = static_cast<int>(std::distance(targets_.begin(), selected));
+        SendMessageW(sessionCombo_, CB_SETCURSEL, selectedIndex, 0);
+        UpdateSelectedTargetInfo();
+        if (announce || targetSetChanged) {
+            SetStatus(std::format(
+            L"已自动选择 {}（PID {}）。播放正常声音后点击“检测3秒并设置目标”，检测平均值会自动写入目标控制音量。",
+            selected->displayName,
+            selected->processId));
+        }
+    } else {
+        SetWindowTextW(selectionInfoLabel_, L"");
+        if (announce || targetSetChanged) {
+            SetStatus(L"暂未找到可控制的音频会话");
+        }
+    }
+}
+
+void GuiApp::UpdateSelectedTargetInfo() {
+    if (selectionInfoLabel_ == nullptr) {
+        return;
+    }
+    const int selected = static_cast<int>(SendMessageW(sessionCombo_, CB_GETCURSEL, 0, 0));
+    if (selected < 0 || selected >= static_cast<int>(targets_.size())) {
+        SetWindowTextW(selectionInfoLabel_, L"请选择一个进程。两个 Zoom 进程可能分别负责界面和会议音频，请用“检测3秒并设置目标”确认。");
+        return;
+    }
+    const auto& target = targets_[selected];
+    const auto activity = target.activeSessionCount > 0
+        ? L"当前有活动音频会话"
+        : L"当前没有活动音频会话";
+    SetWindowTextW(selectionInfoLabel_, std::format(
+        L"{}（PID {}）\n路径: {}；{}。请在会议播放声音或讲话时点击“检测3秒并设置目标”确认目标。",
+        target.displayName,
+        target.processId,
+        target.processPath,
+        activity).c_str());
+    UpdateSettingFields();
+    UpdateDiagnostics();
+}
+
+void GuiApp::UpdateDiagnostics() {
+    if (diagnosticsLabel_ == nullptr) {
+        return;
+    }
+    const int selected = static_cast<int>(SendMessageW(sessionCombo_, CB_GETCURSEL, 0, 0));
+    if (selected < 0 || selected >= static_cast<int>(targets_.size())) {
+        SetWindowTextW(diagnosticsLabel_, L"暂无目标应用诊断信息。");
+        return;
+    }
+    UiSnapshot snapshot;
+    {
+        std::lock_guard lock(snapshotMutex_);
+        snapshot = snapshot_;
+    }
+    const auto& target = targets_[selected];
+    const std::wstring diagnosticError = snapshot.error.empty()
+        ? L"" : L"；错误: " + snapshot.error;
+    SetWindowTextW(diagnosticsLabel_, std::format(
+        L"PID: {}  |  音频会话: {}（活动 {}）  |  捕获: {}\n"
+        L"RMS: {:.1f} dBFS  |  Momentary LUFS: {}  |  Short-term LUFS: {}\n"
+        L"当前状态: {}{}",
+        target.processId,
+        target.sessionCount,
+        target.activeSessionCount,
+        snapshot.running ? L"运行中" : L"未运行",
+        snapshot.rmsDbfs,
+        snapshot.momentaryLufsValid ? std::format(L"{:.1f}", snapshot.momentaryLufs) : L"--",
+        snapshot.shortTermLufsValid ? std::format(L"{:.1f}", snapshot.shortTermLufs) : L"--",
+        snapshot.state,
+        diagnosticError).c_str());
+}
+
+void GuiApp::UpdateSettingFields() {
+    // The setting sliders represent the values loaded from the settings file
+    // or selected by the user. Refreshing the session list must not replace
+    // them with the currently observed Windows volume values.
+    UpdateSliderLabels();
+}
+
+void GuiApp::SetStatus(const std::wstring& status) {
+    quickGuideVisible_ = false;
+    if (statusLabel_ != nullptr) {
+        SetWindowTextW(statusLabel_, status.c_str());
+    }
+}
+
+void GuiApp::UpdateUi() {
+    UiSnapshot snapshot;
+    bool hasProbeResult = false;
+    {
+        std::lock_guard lock(snapshotMutex_);
+        snapshot = snapshot_;
+        if (snapshot_.probeResultReady) {
+            snapshot_.probeResultReady = false;
+            hasProbeResult = true;
+        }
+    }
+    if (hasProbeResult) {
+        ApplyProbeResult(&snapshot);
+    }
+    UpdateDiagnostics();
+    SetControlState(snapshot.running);
+    if (quickGuideVisible_) {
+        SetWindowTextW(statusLabel_, kQuickGuidePromptText);
+    } else {
+        SetStatus(snapshot.error.empty() ? snapshot.state : snapshot.error);
+    }
+    UpdateTrayStatus(snapshot);
+    RECT visualizationRect{
+        visualizationLeft_, visualizationTop_,
+        visualizationRight_, visualizationBottom_};
+    InvalidateRect(window_, &visualizationRect, FALSE);
+}
+
+void GuiApp::ApplyProbeResult(UiSnapshot* snapshot) {
+    if (snapshot == nullptr || !snapshot->probeResultReady) {
+        return;
+    }
+    const TargetMetric metric = snapshot->probeMetric;
+    const bool valid = metric == TargetMetric::MomentaryLufs
+        ? snapshot->probeLufsValid
+        : snapshot->probeRmsDbfs > -95.5f;
+    if (!valid) {
+        return;
+    }
+
+    const float level = metric == TargetMetric::MomentaryLufs
+        ? std::clamp(snapshot->probeLufs, -60.0f, 0.0f)
+        : std::clamp(snapshot->probeRmsDbfs, -96.0f, 0.0f);
+    const int metricIndex = metric == TargetMetric::MomentaryLufs ? 1 : 0;
+    SendMessageW(targetMetricCombo_, CB_SETCURSEL, metricIndex, 0);
+    UpdateTargetMetricControls();
+    const int position = static_cast<int>(std::lround(level * 10.0f));
+    if (metric == TargetMetric::MomentaryLufs) {
+        lufsTargetSliderPosition_ = position;
+    } else {
+        rmsTargetSliderPosition_ = position;
+    }
+    SendMessageW(targetSlider_, TBM_SETPOS, TRUE, position);
+    UpdateSliderLabels();
+    SetStatus(std::format(
+        L"检测完成：3 秒平均 {} {:.1f}，已自动设为目标控制音量。",
+        metric == TargetMetric::MomentaryLufs ? L"Momentary LUFS" : L"RMS dBFS",
+        level));
+    snapshot->state = std::format(
+        L"检测完成：3 秒平均 {} {:.1f}，已自动设为目标控制音量。",
+        metric == TargetMetric::MomentaryLufs ? L"Momentary LUFS" : L"RMS dBFS",
+        level);
+    snapshot->error.clear();
+    {
+        std::lock_guard lock(snapshotMutex_);
+        snapshot_.state = snapshot->state;
+        snapshot_.error.clear();
+    }
+}
+
+void GuiApp::SetControlState(bool running) {
+    const bool busy = running || probeRunning_;
+    if (startButton_ != nullptr) EnableWindow(startButton_, !busy && !targets_.empty());
+    if (probeButton_ != nullptr) EnableWindow(probeButton_, !busy && !targets_.empty());
+    if (advancedButton_ != nullptr) EnableWindow(advancedButton_, true);
+    if (stopButton_ != nullptr) EnableWindow(stopButton_, running);
+    if (sessionCombo_ != nullptr) EnableWindow(sessionCombo_, !busy);
+    if (targetSlider_ != nullptr) EnableWindow(targetSlider_, true);
+    if (targetMetricCombo_ != nullptr) EnableWindow(targetMetricCombo_, !probeRunning_);
+    if (systemVolumeSlider_ != nullptr) EnableWindow(systemVolumeSlider_, true);
+    if (sessionVolumeSlider_ != nullptr) EnableWindow(sessionVolumeSlider_, true);
+    if (correctionSpeedSlider_ != nullptr) EnableWindow(correctionSpeedSlider_, true);
+    if (maxCorrectionSlider_ != nullptr) EnableWindow(maxCorrectionSlider_, true);
+    if (controlIntervalSlider_ != nullptr) EnableWindow(controlIntervalSlider_, true);
+    if (applySettingsButton_ != nullptr) EnableWindow(applySettingsButton_, !busy && !targets_.empty());
+    if (saveSettingsButton_ != nullptr) EnableWindow(saveSettingsButton_, !busy);
+    if (restoreSettingsButton_ != nullptr) EnableWindow(restoreSettingsButton_, !busy);
+    if (voiceBandSettingsButton_ != nullptr) EnableWindow(voiceBandSettingsButton_, !busy);
+}
+
+void GuiApp::ShowVoiceBandSettingsDialog() {
+    const INT_PTR result = DialogBoxParamW(
+        instance_,
+        MAKEINTRESOURCEW(IDD_VOICE_BAND_SETTINGS),
+        window_,
+        VoiceBandSettingsDialogProc,
+        reinterpret_cast<LPARAM>(this));
+    if (result == -1) {
+        SetStatus(L"无法打开人声频段设置窗口。");
+    }
+}
+
+INT_PTR CALLBACK GuiApp::VoiceBandSettingsDialogProc(
+    HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
+    auto* app = reinterpret_cast<GuiApp*>(
+        GetWindowLongPtrW(dialog, DWLP_USER));
+    if (message == WM_INITDIALOG) {
+        app = reinterpret_cast<GuiApp*>(lParam);
+        SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LONG_PTR>(app));
+        if (app != nullptr) {
+            CheckDlgButton(dialog, IDC_VOICE_BAND_ENABLED,
+                app->voiceBandSettings_.enabled ? BST_CHECKED : BST_UNCHECKED);
+            SetDlgItemInt(dialog, IDC_VOICE_BAND_LOW_HZ,
+                app->voiceBandSettings_.lowHz, FALSE);
+            SetDlgItemInt(dialog, IDC_VOICE_BAND_HIGH_HZ,
+                app->voiceBandSettings_.highHz, FALSE);
+            const BOOL enabled = app->voiceBandSettings_.enabled ? TRUE : FALSE;
+            EnableWindow(GetDlgItem(dialog, IDC_VOICE_BAND_LOW_HZ), enabled);
+            EnableWindow(GetDlgItem(dialog, IDC_VOICE_BAND_HIGH_HZ), enabled);
+        }
+        return TRUE;
+    }
+    if (message != WM_COMMAND || app == nullptr) {
+        return FALSE;
+    }
+    switch (LOWORD(wParam)) {
+    case IDC_VOICE_BAND_ENABLED: {
+        const BOOL enabled = IsDlgButtonChecked(
+            dialog, IDC_VOICE_BAND_ENABLED) == BST_CHECKED ? TRUE : FALSE;
+        EnableWindow(GetDlgItem(dialog, IDC_VOICE_BAND_LOW_HZ), enabled);
+        EnableWindow(GetDlgItem(dialog, IDC_VOICE_BAND_HIGH_HZ), enabled);
+        return TRUE;
+    }
+    case IDOK: {
+        BOOL lowTranslated = FALSE;
+        BOOL highTranslated = FALSE;
+        const UINT lowHz = GetDlgItemInt(
+            dialog, IDC_VOICE_BAND_LOW_HZ, &lowTranslated, FALSE);
+        const UINT highHz = GetDlgItemInt(
+            dialog, IDC_VOICE_BAND_HIGH_HZ, &highTranslated, FALSE);
+        if (!lowTranslated || !highTranslated || lowHz < 50 ||
+            highHz > 20000 || lowHz >= highHz) {
+            MessageBoxW(dialog,
+                L"请输入有效频段：50 Hz ≤ 低频截止 < 高频截止 ≤ 20000 Hz。",
+                L"频段设置无效", MB_OK | MB_ICONWARNING);
+            return TRUE;
+        }
+        app->voiceBandSettings_ = {
+            IsDlgButtonChecked(dialog, IDC_VOICE_BAND_ENABLED) == BST_CHECKED,
+            lowHz,
+            highHz};
+        app->ApplyRuntimeSliderChanges();
+        app->SetStatus(app->voiceBandSettings_.enabled
+            ? std::format(L"人声频段检测已启用：{}–{} Hz；仅影响 RMS/LUFS 分析，不改变播放音频。",
+                lowHz, highHz)
+            : L"人声频段检测已关闭；恢复全频段 RMS/LUFS 分析。");
+        EndDialog(dialog, IDOK);
+        return TRUE;
+    }
+    case IDCANCEL:
+        EndDialog(dialog, IDCANCEL);
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+bool GuiApp::ReadPercent(HWND edit, const wchar_t* name, int* percent) {
+    if (edit == nullptr || percent == nullptr) {
+        return false;
+    }
+    const LRESULT value = SendMessageW(edit, TBM_GETPOS, 0, 0);
+    if (value < 0 || value > 100) {
+        MessageBoxW(window_, std::format(L"{}滑块值无效。", name).c_str(),
+            L"设置错误", MB_OK | MB_ICONWARNING);
+        return false;
+    }
+    *percent = static_cast<int>(value);
+    return true;
+}
+
+void GuiApp::ApplySettings() {
+    const int selected = static_cast<int>(SendMessageW(sessionCombo_, CB_GETCURSEL, 0, 0));
+    if (selected < 0 || selected >= static_cast<int>(targets_.size())) {
+        SetStatus(L"请先选择会议应用");
+        return;
+    }
+
+    int systemPercent = 0;
+    int sessionPercent = 0;
+    float targetLevel = 0.0f;
+    float correctionSpeed = 0.0f;
+    float maxCorrection = 0.0f;
+    int controlInterval = 0;
+    if (!ReadPercent(systemVolumeSlider_, L"系统音量", &systemPercent) ||
+        !ReadPercent(sessionVolumeSlider_, L"目标会话音量", &sessionPercent) ||
+        !ReadTargetDbfs(&targetLevel) ||
+        !ReadCorrectionSettings(&correctionSpeed, &maxCorrection, &controlInterval)) {
+        return;
+    }
+
+    SessionManager manager;
+    ProcessTracker tracker;
+    std::wstring error;
+    if (!manager.Refresh(&error)) {
+        SetStatus(L"应用设置失败：" + error);
+        return;
+    }
+    std::vector<DWORD> processIds;
+    if (!tracker.GetProcessTree(targets_[selected].processId, &processIds, &error) ||
+        !manager.SetEndpointVolume(systemPercent / 100.0f, &error) ||
+        !manager.SetSessionVolumeByProcessIds(processIds, sessionPercent / 100.0f, &error)) {
+        SetStatus(L"应用设置失败：" + error);
+        return;
+    }
+    const wchar_t* unit = ReadTargetMetric() == TargetMetric::MomentaryLufs
+        ? L"LUFS" : L"dBFS";
+    SetStatus(std::format(
+        L"已应用：系统音量 {}%，目标会话音量 {}%，目标控制音量 {:.1f} {}；调整速度 {:.1f} dB/s，最大调整量 ±{:.0f} dB，检测间隔 {} ms。",
+        systemPercent,
+        sessionPercent,
+        targetLevel,
+        unit,
+        correctionSpeed,
+        maxCorrection,
+        controlInterval));
+    RefreshTargets();
+}
+
+void GuiApp::ApplyVolumeSliderChanges(HWND changedSlider) {
+    SessionManager manager;
+    std::wstring error;
+    if (!manager.Refresh(&error)) {
+        SetStatus(L"设置音量失败：" + error);
+        return;
+    }
+
+    if (changedSlider == systemVolumeSlider_) {
+        int systemPercent = 0;
+        if (!ReadPercent(systemVolumeSlider_, L"系统音量", &systemPercent) ||
+            !manager.SetEndpointVolume(systemPercent / 100.0f, &error)) {
+            SetStatus(L"设置系统音量失败：" + error);
+            return;
+        }
+        SetStatus(std::format(L"已即时设置系统音量：{}%。", systemPercent));
+        return;
+    }
+
+    if (changedSlider != sessionVolumeSlider_) {
+        return;
+    }
+    int sessionPercent = 0;
+    if (!ReadPercent(sessionVolumeSlider_, L"目标会话音量", &sessionPercent)) {
+        return;
+    }
+    const int selected = static_cast<int>(SendMessageW(sessionCombo_, CB_GETCURSEL, 0, 0));
+    if (selected < 0 || selected >= static_cast<int>(targets_.size())) {
+        SetStatus(L"请选择目标程序后再调节目标会话音量。");
+        return;
+    }
+
+    ProcessTracker tracker;
+    std::vector<DWORD> processIds;
+    if (!tracker.GetProcessTree(targets_[selected].processId, &processIds, &error) ||
+        !manager.SetSessionVolumeByProcessIds(processIds, sessionPercent / 100.0f, &error)) {
+        SetStatus(L"设置目标会话音量失败：" + error);
+        return;
+    }
+    SetStatus(std::format(L"已即时设置目标会话音量：{}%。", sessionPercent));
+}
+
+bool GuiApp::ReadSettingsFromControls(meeting_audio::Preset* settings) {
+    if (settings == nullptr) {
+        return false;
+    }
+    int systemPercent = 0;
+    int sessionPercent = 0;
+    float targetLevel = 0.0f;
+    float correctionSpeed = 0.0f;
+    float maxCorrection = 0.0f;
+    int controlInterval = 0;
+    if (!ReadPercent(systemVolumeSlider_, L"系统音量", &systemPercent) ||
+        !ReadPercent(sessionVolumeSlider_, L"目标会话音量", &sessionPercent) ||
+        !ReadTargetDbfs(&targetLevel) ||
+        !ReadCorrectionSettings(&correctionSpeed, &maxCorrection, &controlInterval)) {
+        return false;
+    }
+    settings->systemVolumePercent = systemPercent;
+    settings->sessionVolumePercent = sessionPercent;
+    settings->correctionSpeedDbPerSecond = correctionSpeed;
+    settings->maxCorrectionMagnitudeDb = maxCorrection;
+    settings->controlIntervalMs = controlInterval;
+    settings->targetMetric = ReadTargetMetric();
+    settings->voiceBand = voiceBandSettings_;
+    settings->uiScalePercent = uiScalePercent_;
+    settings->targetDbfs = rmsTargetSliderPosition_ / 10.0f;
+    settings->targetLufs = lufsTargetSliderPosition_ / 10.0f;
+    if (settings->targetMetric == TargetMetric::MomentaryLufs) {
+        settings->targetLufs = targetLevel;
+    } else {
+        settings->targetDbfs = targetLevel;
+    }
+    const int selected = static_cast<int>(SendMessageW(sessionCombo_, CB_GETCURSEL, 0, 0));
+    if (selected >= 0 && selected < static_cast<int>(targets_.size())) {
+        settings->processPath = targets_[selected].processPath;
+    }
+    {
+        std::lock_guard lock(runtimeSettingsMutex_);
+        settings->silenceGateDbfs = runtimeSettings_.silenceGateDbfs;
+    }
+    CaptureWindowPlacement(settings);
+    return true;
+}
+
+void GuiApp::CaptureWindowPlacement(meeting_audio::Preset* settings) {
+    if (settings == nullptr || window_ == nullptr) {
+        return;
+    }
+    WINDOWPLACEMENT placement{sizeof(WINDOWPLACEMENT)};
+    if (!GetWindowPlacement(window_, &placement)) {
+        return;
+    }
+    const RECT& normal = placement.rcNormalPosition;
+    settings->windowX = normal.left;
+    settings->windowY = normal.top;
+    settings->windowWidth = std::max(Scale(kWindowWidth), static_cast<int>(normal.right - normal.left));
+    settings->windowHeight = std::max(Scale(kWindowHeight), static_cast<int>(normal.bottom - normal.top));
+    settings->windowMaximized = placement.showCmd == SW_SHOWMAXIMIZED;
+    settings->hasWindowPlacement = true;
+}
+
+void GuiApp::RestoreWindowPlacement(const meeting_audio::Preset& settings) {
+    if (window_ == nullptr || !settings.hasWindowPlacement) {
+        return;
+    }
+    RECT saved{
+        settings.windowX,
+        settings.windowY,
+        settings.windowX + std::max(Scale(kWindowWidth), settings.windowWidth),
+        settings.windowY + std::max(Scale(kWindowHeight), settings.windowHeight)};
+    HMONITOR monitor = MonitorFromRect(&saved, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO monitorInfo{sizeof(MONITORINFO)};
+    if (monitor == nullptr || !GetMonitorInfoW(monitor, &monitorInfo)) {
+        return;
+    }
+    RECT visibleIntersection{};
+    if (!IntersectRect(&visibleIntersection, &saved, &monitorInfo.rcWork) ||
+        visibleIntersection.right - visibleIntersection.left < 64 ||
+        visibleIntersection.bottom - visibleIntersection.top < 64) {
+        return;
+    }
+
+    SetWindowPos(window_, nullptr, saved.left, saved.top,
+        saved.right - saved.left, saved.bottom - saved.top,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+    if (settings.windowMaximized) {
+        ShowWindow(window_, SW_MAXIMIZE);
+    }
+}
+
+void GuiApp::SaveSettingsSnapshot() {
+    meeting_audio::Preset settings;
+    if (!ReadSettingsFromControls(&settings)) {
+        return;
+    }
+    preferredProcessPath_ = settings.processPath;
+    std::wstring error;
+    meeting_audio::SavePreset(SettingsFilePath().c_str(), settings, &error);
+}
+
+void GuiApp::ApplySettingsToControls(const meeting_audio::Preset& settings) {
+    voiceBandSettings_ = settings.voiceBand;
+    const int uiScaleIndex = std::clamp((settings.uiScalePercent - 80) / 10, 0, 7);
+    SendMessageW(uiScaleCombo_, CB_SETCURSEL, uiScaleIndex, 0);
+    SetUiScale(settings.uiScalePercent);
+    SendMessageW(systemVolumeSlider_, TBM_SETPOS, TRUE, settings.systemVolumePercent);
+    SendMessageW(sessionVolumeSlider_, TBM_SETPOS, TRUE, settings.sessionVolumePercent);
+    SendMessageW(correctionSpeedSlider_, TBM_SETPOS, TRUE,
+        static_cast<int>(std::lround(settings.correctionSpeedDbPerSecond * 10.0f)));
+    SendMessageW(maxCorrectionSlider_, TBM_SETPOS, TRUE,
+        static_cast<int>(std::lround(settings.maxCorrectionMagnitudeDb)));
+    SendMessageW(controlIntervalSlider_, TBM_SETPOS, TRUE, settings.controlIntervalMs);
+    rmsTargetSliderPosition_ = static_cast<int>(std::lround(settings.targetDbfs * 10.0f));
+    lufsTargetSliderPosition_ = static_cast<int>(std::lround(settings.targetLufs * 10.0f));
+    SendMessageW(targetMetricCombo_, CB_SETCURSEL,
+        settings.targetMetric == TargetMetric::MomentaryLufs ? 1 : 0, 0);
+    targetMetricControlsReady_ = false;
+    UpdateTargetMetricControls();
+    UpdateSliderLabels();
+    preferredProcessPath_ = settings.processPath;
+    {
+        std::lock_guard lock(runtimeSettingsMutex_);
+        runtimeSettings_.silenceGateDbfs = settings.silenceGateDbfs;
+    }
+}
+
+bool GuiApp::LoadOrCreateSettings() {
+    const std::filesystem::path path = SettingsFilePath();
+    meeting_audio::Preset settings;
+    std::wstring error;
+    if (std::filesystem::exists(path)) {
+        if (!meeting_audio::LoadPreset(path.c_str(), &settings, &error)) {
+            startupSettingsStatus_ = L"读取设置文件失败：" + error + L"；已使用内置默认值。";
+            ApplySettingsToControls(settings);
+            return false;
+        }
+        ApplySettingsToControls(settings);
+        RestoreWindowPlacement(settings);
+        startupSettingsStatus_ = L"已从程序目录读取设置文件。";
+        return true;
+    }
+
+    settings.controlIntervalMs = 200;
+    ApplySettingsToControls(settings);
+    CaptureWindowPlacement(&settings);
+    if (!meeting_audio::SavePreset(path.c_str(), settings, &error)) {
+        startupSettingsStatus_ = L"设置文件不存在，使用默认设置；默认文件创建失败：" + error;
+        return false;
+    }
+    startupSettingsStatus_ = L"设置文件不存在，已创建默认设置文件。";
+    return true;
+}
+
+void GuiApp::SaveSettingsFile() {
+    meeting_audio::Preset settings;
+    if (!ReadSettingsFromControls(&settings)) {
+        return;
+    }
+    preferredProcessPath_ = settings.processPath;
+    std::wstring error;
+    const auto path = SettingsFilePath();
+    SetStatus(meeting_audio::SavePreset(path.c_str(), settings, &error)
+        ? L"设置已保存到程序目录。"
+        : L"保存设置失败：" + error);
+}
+
+void GuiApp::RestoreSettingsFile() {
+    const auto path = SettingsFilePath();
+    if (!std::filesystem::exists(path)) {
+        SetStatus(L"设置文件不存在，请先点击“保存设置”。");
+        return;
+    }
+    meeting_audio::Preset settings;
+    std::wstring error;
+    if (!meeting_audio::LoadPreset(path.c_str(), &settings, &error)) {
+        SetStatus(L"恢复设置失败：" + error);
+        return;
+    }
+    ApplySettingsToControls(settings);
+    RefreshTargets();
+    ApplyRuntimeSliderChanges();
+    SetStatus(L"设置已恢复到界面；如需写入 Windows 音量，请点击“应用设置”。");
+}
+
+void GuiApp::ShowAbout() {
+    const std::wstring developer = meeting_audio::kDeveloperWide[0] == L'\0'
+        ? L"（暂未设置）" : meeting_audio::kDeveloperWide;
+    const std::wstring message = std::format(
+        L"Meeting Audio Normalizer\n版本：{}\n开发者：{}\n\n设置文件：{}\n\n设置文件与程序位于同一文件夹。修改版本号或开发者信息后重新编译并发布新的 EXE。",
+        meeting_audio::kVersionWide, developer, kSettingsFileName);
+    MessageBoxW(window_, message.c_str(), L"关于 Meeting Audio Normalizer",
+        MB_OK | MB_ICONINFORMATION);
+}
+
+bool GuiApp::LoadOrCreateQuickGuide() {
+    const std::filesystem::path path = QuickGuideFilePath();
+    const std::wstring defaultText = DefaultQuickGuideText();
+    quickGuideText_ = defaultText;
+
+    if (!std::filesystem::exists(path)) {
+        const std::string utf8 = WideToUtf8(defaultText);
+        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        if (!output || utf8.empty()) {
+            return false;
+        }
+        output.write(utf8.data(), static_cast<std::streamsize>(utf8.size()));
+        return output.good();
+    }
+
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        return false;
+    }
+    const std::string bytes{
+        std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    const std::wstring loaded = Utf8ToWide(bytes);
+    if (loaded.empty() && !bytes.empty()) {
+        return false;
+    }
+    if (!loaded.empty()) {
+        quickGuideText_ = loaded;
+    }
+    return true;
+}
+
+void GuiApp::ShowQuickGuidePrompt() {
+    LoadOrCreateQuickGuide();
+    quickGuideVisible_ = true;
+    if (statusLabel_ != nullptr) {
+        SetWindowTextW(statusLabel_, kQuickGuidePromptText);
+    }
+}
+
+void GuiApp::ShowQuickGuide() {
+    LoadOrCreateQuickGuide();
+    MessageBoxW(window_, quickGuideText_.c_str(), L"使用说明",
+        MB_OK | MB_ICONINFORMATION);
+}
+
+bool GuiApp::ReadTargetDbfs(float* targetDbfs) {
+    if (targetSlider_ == nullptr || targetDbfs == nullptr) {
+        return false;
+    }
+    *targetDbfs = static_cast<float>(SendMessageW(targetSlider_, TBM_GETPOS, 0, 0)) / 10.0f;
+    return true;
+}
+
+bool GuiApp::ReadCorrectionSettings(
+    float* correctionSpeedDbPerSecond,
+    float* maxCorrectionMagnitudeDb,
+    int* controlIntervalMs) {
+    if (correctionSpeedDbPerSecond == nullptr || maxCorrectionMagnitudeDb == nullptr ||
+        controlIntervalMs == nullptr || correctionSpeedSlider_ == nullptr ||
+        maxCorrectionSlider_ == nullptr || controlIntervalSlider_ == nullptr) {
+        return false;
+    }
+    const int speedTenths = static_cast<int>(SendMessageW(correctionSpeedSlider_, TBM_GETPOS, 0, 0));
+    const int magnitude = static_cast<int>(SendMessageW(maxCorrectionSlider_, TBM_GETPOS, 0, 0));
+    const int interval = static_cast<int>(SendMessageW(controlIntervalSlider_, TBM_GETPOS, 0, 0));
+    if (speedTenths < 5 || speedTenths > 200 || magnitude < 1 || magnitude > 36 ||
+        interval < 50 || interval > 500) {
+        SetStatus(L"调整参数无效：速度 0.5-20.0 dB/s，最大调整量 ±1-36 dB，检测间隔 50-500 ms");
+        return false;
+    }
+    *correctionSpeedDbPerSecond = speedTenths / 10.0f;
+    *maxCorrectionMagnitudeDb = static_cast<float>(magnitude);
+    *controlIntervalMs = interval;
+    return true;
+}
+
+bool GuiApp::ReadRuntimeNormalizationSettings(
+    RuntimeNormalizationSettings* settings) {
+    if (settings == nullptr) {
+        return false;
+    }
+    float targetLevel = 0.0f;
+    float correctionSpeed = 0.0f;
+    float maxCorrection = 0.0f;
+    int controlInterval = 0;
+    if (!ReadTargetDbfs(&targetLevel) ||
+        !ReadCorrectionSettings(
+            &correctionSpeed, &maxCorrection, &controlInterval)) {
+        return false;
+    }
+    settings->targetMetric = ReadTargetMetric();
+    settings->targetLevel = targetLevel;
+    settings->correctionSpeedDbPerSecond = correctionSpeed;
+    settings->maxCorrectionMagnitudeDb = maxCorrection;
+    settings->controlIntervalMs = controlInterval;
+    {
+        std::lock_guard lock(runtimeSettingsMutex_);
+        settings->silenceGateDbfs = runtimeSettings_.silenceGateDbfs;
+    }
+    settings->voiceBand = voiceBandSettings_;
+    return true;
+}
+
+RuntimeNormalizationSettings GuiApp::GetRuntimeNormalizationSettings() {
+    std::lock_guard lock(runtimeSettingsMutex_);
+    return runtimeSettings_;
+}
+
+void GuiApp::ApplyRuntimeSliderChanges() {
+    RuntimeNormalizationSettings settings;
+    if (!ReadRuntimeNormalizationSettings(&settings)) {
+        return;
+    }
+    {
+        std::lock_guard lock(runtimeSettingsMutex_);
+        runtimeSettings_ = settings;
+    }
+    const wchar_t* unit = settings.targetMetric == TargetMetric::MomentaryLufs
+        ? L"LUFS" : L"dBFS";
+    SetStatus(std::format(
+        L"已即时应用均衡设置：目标控制音量 {:.1f} {}，调整速度 {:.1f} dB/s，最大调整量 ±{:.0f} dB，检测间隔 {} ms。",
+        settings.targetLevel,
+        unit,
+        settings.correctionSpeedDbPerSecond,
+        settings.maxCorrectionMagnitudeDb,
+        settings.controlIntervalMs));
+}
+
+TargetMetric GuiApp::ReadTargetMetric() const {
+    return targetMetricCombo_ != nullptr &&
+        SendMessageW(targetMetricCombo_, CB_GETCURSEL, 0, 0) == 1
+        ? TargetMetric::MomentaryLufs : TargetMetric::RmsDbfs;
+}
+
+void GuiApp::UpdateTargetMetricControls() {
+    if (targetSlider_ == nullptr || targetMetricCombo_ == nullptr) return;
+    const TargetMetric metric = ReadTargetMetric();
+    if (targetMetricControlsReady_) {
+        if (activeTargetMetric_ == TargetMetric::MomentaryLufs) {
+            lufsTargetSliderPosition_ = static_cast<int>(SendMessageW(targetSlider_, TBM_GETPOS, 0, 0));
+        } else {
+            rmsTargetSliderPosition_ = static_cast<int>(SendMessageW(targetSlider_, TBM_GETPOS, 0, 0));
+        }
+    }
+    activeTargetMetric_ = metric;
+    const int minimum = metric == TargetMetric::MomentaryLufs ? -600 : -960;
+    const int position = metric == TargetMetric::MomentaryLufs
+        ? lufsTargetSliderPosition_ : rmsTargetSliderPosition_;
+    SendMessageW(targetSlider_, TBM_SETRANGE, TRUE, MAKELONG(minimum, 0));
+    SendMessageW(targetSlider_, TBM_SETTICFREQ, 100, 0);
+    SendMessageW(targetSlider_, TBM_SETPOS, TRUE, std::clamp(position, minimum, 0));
+    targetMetricControlsReady_ = true;
+    UpdateSliderLabels();
+    RECT visualizationRect{visualizationLeft_, visualizationTop_,
+        visualizationRight_, visualizationBottom_};
+    InvalidateRect(window_, &visualizationRect, FALSE);
+}
+
+void GuiApp::UpdateSliderLabels() {
+    if (targetSlider_ != nullptr) {
+        const int target = static_cast<int>(SendMessageW(targetSlider_, TBM_GETPOS, 0, 0));
+        SetWindowTextW(targetValueLabel_, std::format(L"{:.1f} {}", target / 10.0f,
+            activeTargetMetric_ == TargetMetric::MomentaryLufs ? L"LUFS" : L"dBFS").c_str());
+    }
+    if (systemVolumeSlider_ != nullptr) {
+        const int system = static_cast<int>(SendMessageW(systemVolumeSlider_, TBM_GETPOS, 0, 0));
+        SetWindowTextW(systemVolumeValueLabel_, std::format(L"{}%", system).c_str());
+    }
+    if (sessionVolumeSlider_ != nullptr) {
+        const int session = static_cast<int>(SendMessageW(sessionVolumeSlider_, TBM_GETPOS, 0, 0));
+        SetWindowTextW(sessionVolumeValueLabel_, std::format(L"{}%", session).c_str());
+    }
+    if (correctionSpeedSlider_ != nullptr) {
+        const int speedTenths = static_cast<int>(SendMessageW(correctionSpeedSlider_, TBM_GETPOS, 0, 0));
+        SetWindowTextW(correctionSpeedValueLabel_, std::format(L"{:.1f} dB/s", speedTenths / 10.0f).c_str());
+    }
+    if (maxCorrectionSlider_ != nullptr) {
+        const int magnitude = static_cast<int>(SendMessageW(maxCorrectionSlider_, TBM_GETPOS, 0, 0));
+        SetWindowTextW(maxCorrectionValueLabel_, std::format(L"±{} dB", magnitude).c_str());
+    }
+    if (controlIntervalSlider_ != nullptr) {
+        const int interval = static_cast<int>(SendMessageW(controlIntervalSlider_, TBM_GETPOS, 0, 0));
+        SetWindowTextW(controlIntervalValueLabel_, std::format(L"{} ms", interval).c_str());
+    }
+}
+
+void GuiApp::DrawVisualization(HDC hdc) {
+    const int savedDc = SaveDC(hdc);
+    SetMapMode(hdc, MM_ANISOTROPIC);
+    SetWindowExtEx(hdc, USER_DEFAULT_SCREEN_DPI, USER_DEFAULT_SCREEN_DPI, nullptr);
+    const int effectiveDpi = MulDiv(static_cast<int>(dpi_), uiScalePercent_, 100);
+    SetViewportExtEx(hdc, effectiveDpi, effectiveDpi, nullptr);
+    SetViewportOrgEx(hdc, visualizationLeft_, visualizationTop_, nullptr);
+    RECT area{
+        0,
+        0,
+        Logical(visualizationRight_ - visualizationLeft_),
+        Logical(visualizationBottom_ - visualizationTop_)};
+    IntersectClipRect(hdc, area.left, area.top, area.right, area.bottom);
+    HBRUSH background = CreateSolidBrush(RGB(248, 250, 253));
+    FillRect(hdc, &area, background);
+    DeleteObject(background);
+
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, RGB(35, 43, 52));
+    HFONT visualizationFont = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    HFONT previousFont = static_cast<HFONT>(SelectObject(hdc, visualizationFont));
+
+    auto drawText = [&](const std::wstring& value, RECT rectangle, UINT format) {
+        DrawTextW(hdc, value.c_str(), -1, &rectangle, format | DT_NOPREFIX);
+    };
+    auto fill = [&](RECT rectangle, COLORREF color) {
+        HBRUSH brush = CreateSolidBrush(color);
+        FillRect(hdc, &rectangle, brush);
+        DeleteObject(brush);
+    };
+    auto frame = [&](RECT rectangle, COLORREF color) {
+        HBRUSH brush = CreateSolidBrush(color);
+        FrameRect(hdc, &rectangle, brush);
+        DeleteObject(brush);
+    };
+
+    UiSnapshot snapshot;
+    {
+        std::lock_guard lock(snapshotMutex_);
+        snapshot = snapshot_;
+    }
+    const TargetMetric targetMetric = ReadTargetMetric();
+    const float targetLevel = targetSlider_ == nullptr
+        ? (targetMetric == TargetMetric::MomentaryLufs ? -18.0f : -20.0f)
+        : static_cast<float>(SendMessageW(targetSlider_, TBM_GETPOS, 0, 0)) / 10.0f;
+    const bool useLufs = targetMetric == TargetMetric::MomentaryLufs;
+    const bool hasMeasurement = useLufs
+        ? snapshot.momentaryLufsValid
+        : (snapshot.running || probeRunning_ || snapshot.rmsDbfs > -95.5f);
+    const float measuredLevel = useLufs ? snapshot.momentaryLufs : snapshot.rmsDbfs;
+
+    const COLORREF blue = RGB(45, 116, 191);
+    const COLORREF green = RGB(47, 158, 91);
+    const COLORREF orange = RGB(224, 137, 41);
+    const COLORREF red = RGB(210, 72, 67);
+    const COLORREF gray = RGB(130, 139, 148);
+    const int areaWidth = static_cast<int>(area.right);
+    const int areaHeight = static_cast<int>(area.bottom);
+    const int cardTop = 40;
+    const int cardHeight = 48;
+    const int cardGap = 12;
+    const int cardColumns = areaWidth < 820 ? 3 : 6;
+    const int cardRows = (6 + cardColumns - 1) / cardColumns;
+    const int cardWidth = std::clamp(
+        (areaWidth - 32 - (cardColumns - 1) * cardGap) / cardColumns,
+        100,
+        320);
+    const int graphStart = cardTop + cardRows * (cardHeight + 5) + 8;
+    const int nominalGraphHeight = 195;
+    const int availableGraphHeight = areaHeight - graphStart - 16;
+    const int visualizationHeight = Logical(visualizationBottom_ - visualizationTop_);
+    const bool compactVisualization = visualizationHeight < 160 || availableGraphHeight < 190;
+    int selectedSessionPercent = 0;
+    bool hasSelectedSessionVolume = false;
+    const int selectedTarget = static_cast<int>(SendMessageW(sessionCombo_, CB_GETCURSEL, 0, 0));
+    if (snapshot.running) {
+        selectedSessionPercent = static_cast<int>(std::lround(snapshot.volumePercent));
+        hasSelectedSessionVolume = true;
+    } else if (selectedTarget >= 0 && selectedTarget < static_cast<int>(targets_.size()) &&
+        targets_[selectedTarget].sessionCount > 0) {
+        selectedSessionPercent = static_cast<int>(std::lround(
+            targets_[selectedTarget].volumePercent));
+        hasSelectedSessionVolume = true;
+    }
+    selectedSessionPercent = std::clamp(selectedSessionPercent, 0, 100);
+    if (!compactVisualization || areaHeight >= 110) {
+        drawText(L"均衡效果", RECT{16, 8, 180, 32}, DT_LEFT | DT_VCENTER);
+    }
+    if (!compactVisualization) {
+        drawText(
+            useLufs
+                ? L"当前按 Momentary LUFS 控制（约 400 ms）；Short-term LUFS 仅供观察；颜色表示偏小、接近或偏大。"
+                : L"当前按 RMS dBFS 快速控制；LUFS 仅供观察；颜色表示偏小、接近或偏大。",
+            RECT{190, 8, areaWidth - 16, 32}, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+    if (compactVisualization) {
+        const int labelRight = std::min(144, areaWidth / 3);
+        const int barLeft = std::max(labelRight + 6, 150);
+        const int barRight = std::max(barLeft + 1, areaWidth - 16);
+        const int firstRowTop = areaHeight >= 110
+            ? 34 : std::min(4, areaHeight / 10);
+        const int rowHeight = std::max(1, (areaHeight - firstRowTop) / 3);
+        const int barHeight = std::clamp(rowHeight - 3, 1, 12);
+        auto drawCompactRow = [&](int row, const std::wstring& labelText,
+                                  const std::wstring& valueText, auto drawTrack) {
+            const int rowTop = firstRowTop + row * rowHeight;
+            if (rowTop >= areaHeight) {
+                return;
+            }
+            const int rowBottom = std::min(areaHeight, rowTop + rowHeight);
+            const int barTop = rowTop + std::max(0, (rowHeight - barHeight) / 2);
+            drawText(labelText, RECT{12, rowTop, labelRight, rowBottom},
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            if (barTop - rowTop >= 22) {
+                drawText(valueText, RECT{barLeft, rowTop + 2, barRight, barTop - 3},
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
+            RECT track{barLeft, barTop, barRight, std::min(rowBottom, barTop + barHeight)};
+            fill(track, RGB(232, 235, 239));
+            drawTrack(track);
+            frame(track, RGB(184, 191, 198));
+        };
+        const int barWidth = barRight - barLeft;
+        auto levelToCompactX = [&](float level) {
+            const float normalized = std::clamp((level + 60.0f) / 60.0f, 0.0f, 1.0f);
+            return barLeft + static_cast<int>(std::lround(normalized * barWidth));
+        };
+        drawCompactRow(0, useLufs ? L"1. LUFS / 目标" : L"1. RMS / 目标",
+            hasMeasurement
+                ? std::format(L"当前 {:.1f} / 目标 {:.1f} {}",
+                    measuredLevel, targetLevel, useLufs ? L"LUFS" : L"dBFS")
+                : std::format(L"当前 -- / 目标 {:.1f} {}",
+                    targetLevel, useLufs ? L"LUFS" : L"dBFS"),
+            [&](RECT track) {
+                const int lowerBoundary = levelToCompactX(targetLevel - 1.0f);
+                const int upperBoundary = levelToCompactX(targetLevel + 1.0f);
+                fill(RECT{barLeft, track.top, lowerBoundary, track.bottom}, blue);
+                fill(RECT{lowerBoundary, track.top, upperBoundary, track.bottom}, green);
+                fill(RECT{upperBoundary, track.top, barRight, track.bottom}, red);
+                const int targetX = levelToCompactX(targetLevel);
+                fill(RECT{targetX - 1, track.top - 2, targetX + 2, track.bottom + 2}, RGB(25, 70, 130));
+                if (hasMeasurement) {
+                    const int measuredX = levelToCompactX(measuredLevel);
+                    fill(RECT{measuredX - 2, track.top - 2, measuredX + 3, track.bottom + 2},
+                        measuredLevel < targetLevel - 1.0f ? blue
+                            : measuredLevel > targetLevel + 1.0f ? red : green);
+                }
+            });
+        drawCompactRow(1, L"2. 当前调整",
+            snapshot.running
+                ? std::format(L"相对开始 {:+.1f} dB", snapshot.correctionDb)
+                : L"相对开始 --",
+            [&](RECT track) {
+                const float magnitude = maxCorrectionSlider_ == nullptr ? 18.0f
+                    : static_cast<float>(SendMessageW(maxCorrectionSlider_, TBM_GETPOS, 0, 0));
+                const float correction = snapshot.running ? snapshot.correctionDb : 0.0f;
+                const int zeroX = barLeft + barWidth / 2;
+                const int correctionX = barLeft + static_cast<int>(std::lround(
+                    std::clamp((correction + magnitude) / (2.0f * magnitude), 0.0f, 1.0f) * barWidth));
+                fill(RECT{zeroX, track.top, zeroX + 1, track.bottom}, RGB(75, 82, 91));
+                if (correctionX > zeroX) {
+                    fill(RECT{zeroX, track.top, correctionX, track.bottom}, blue);
+                } else {
+                    fill(RECT{correctionX, track.top, zeroX, track.bottom}, red);
+                }
+            });
+        drawCompactRow(2, L"3. 会话音量",
+            hasSelectedSessionVolume
+                ? std::format(L"当前 {}%", selectedSessionPercent)
+                : L"当前 --",
+            [&](RECT track) {
+                if (hasSelectedSessionVolume) {
+                    const int volumeX = barLeft + static_cast<int>(std::lround(
+                        selectedSessionPercent / 100.0f * barWidth));
+                    fill(RECT{barLeft, track.top, volumeX, track.bottom}, orange);
+                }
+            });
+
+        SelectObject(hdc, previousFont);
+        DeleteObject(visualizationFont);
+        RestoreDC(hdc, savedDc);
+        return;
+    }
+    const int cardLeft = 16;
+    auto drawCard = [&](int index,
+                        const std::wstring& caption,
+                        const std::wstring& value,
+                        COLORREF valueColor) {
+        const int column = index % cardColumns;
+        const int row = index / cardColumns;
+        const int left = cardLeft + column * (cardWidth + cardGap);
+        const int top = cardTop + row * (cardHeight + 5);
+        RECT card{left, top, left + cardWidth, top + cardHeight};
+        fill(card, RGB(255, 255, 255));
+        frame(card, RGB(218, 224, 231));
+        drawText(caption, RECT{left + 8, top + 4, left + cardWidth - 8, top + 22},
+            DT_LEFT | DT_VCENTER);
+        SetTextColor(hdc, valueColor);
+        drawText(value, RECT{left + 8, top + 22, left + cardWidth - 8, top + 45},
+            DT_LEFT | DT_VCENTER);
+        SetTextColor(hdc, RGB(35, 43, 52));
+    };
+
+    drawCard(0, useLufs ? L"当前控制值" : L"实时 RMS",
+        hasMeasurement ? std::format(L"{:.1f} {}", measuredLevel, useLufs ? L"LUFS" : L"dBFS") : L"--",
+        hasMeasurement ? blue : gray);
+    drawCard(1, L"Momentary LUFS", snapshot.momentaryLufsValid ? std::format(L"{:.1f}", snapshot.momentaryLufs) : L"--", snapshot.momentaryLufsValid ? blue : gray);
+    drawCard(2, L"Short-term LUFS", snapshot.shortTermLufsValid ? std::format(L"{:.1f}", snapshot.shortTermLufs) : L"--", snapshot.shortTermLufsValid ? blue : gray);
+    drawCard(3, L"目标控制音量",
+        std::format(L"{:.1f} {}", targetLevel, useLufs ? L"LUFS" : L"dBFS"), blue);
+    drawCard(4, L"会话音量",
+        hasSelectedSessionVolume ? std::format(L"{}%", selectedSessionPercent) : L"--",
+        hasSelectedSessionVolume ? orange : gray);
+    drawCard(5, L"当前调整", snapshot.running ? std::format(L"{:+.1f} dB", snapshot.correctionDb) : L"--", !snapshot.running ? gray : snapshot.correctionDb >= 0.0f ? blue : red);
+
+    const int barLeft = 150;
+    const int barRight = std::max(barLeft + 1, areaWidth - 24);
+    const int barWidth = barRight - barLeft;
+    const float graphScale = std::clamp(
+        static_cast<float>(availableGraphHeight) / nominalGraphHeight, 1.0f, 1.75f);
+    const auto graphY = [graphStart, graphScale](int nominalY) {
+        return graphStart + static_cast<int>(std::lround((nominalY - 96) * graphScale));
+    };
+    auto levelToX = [&](float level) {
+        const float normalized = std::clamp((level + 60.0f) / 60.0f, 0.0f, 1.0f);
+        return barLeft + static_cast<int>(std::lround(normalized * barWidth));
+    };
+
+    drawText(
+        useLufs ? L"1. Momentary LUFS 与目标（蓝：偏小会提高；绿：接近目标；红：偏大会降低）"
+                : L"1. 实时 RMS 与目标（蓝：偏小会提高；绿：接近目标；红：偏大会降低）",
+        RECT{16, graphY(96), areaWidth - 16, graphY(114)}, DT_LEFT | DT_VCENTER);
+    RECT rmsBar{barLeft, graphY(116), barRight, graphY(136)};
+    fill(rmsBar, RGB(232, 235, 239));
+    const int lowerBoundary = levelToX(targetLevel - 1.0f);
+    const int upperBoundary = levelToX(targetLevel + 1.0f);
+    fill(RECT{barLeft, rmsBar.top, lowerBoundary, rmsBar.bottom}, blue);
+    fill(RECT{lowerBoundary, rmsBar.top, upperBoundary, rmsBar.bottom}, green);
+    fill(RECT{upperBoundary, rmsBar.top, barRight, rmsBar.bottom}, red);
+    frame(rmsBar, RGB(184, 191, 198));
+    const int targetX = levelToX(targetLevel);
+    HPEN targetPen = CreatePen(PS_SOLID, 2, RGB(25, 70, 130));
+    HPEN previousPen = static_cast<HPEN>(SelectObject(hdc, targetPen));
+    MoveToEx(hdc, targetX, rmsBar.top - 5, nullptr);
+    LineTo(hdc, targetX, rmsBar.bottom + 5);
+    SelectObject(hdc, previousPen);
+    DeleteObject(targetPen);
+    if (hasMeasurement) {
+        const COLORREF markerColor = measuredLevel < targetLevel - 1.0f
+            ? blue : measuredLevel > targetLevel + 1.0f ? red : green;
+        const int currentX = levelToX(measuredLevel);
+        fill(RECT{currentX - 4, rmsBar.top - 7, currentX + 5, rmsBar.bottom + 7}, markerColor);
+    }
+    drawText(L"-60",
+        RECT{barLeft - 18, graphY(139), barLeft + 20, graphY(157)},
+        DT_LEFT | DT_VCENTER);
+    drawText(useLufs ? L"0 LUFS" : L"0 dBFS",
+        RECT{barRight - 45, graphY(139), barRight + 4, graphY(157)},
+        DT_RIGHT | DT_VCENTER);
+    drawText(
+        std::format(L"目标 {:.0f}", targetLevel),
+        RECT{targetX - 28, graphY(139), targetX + 36, graphY(157)}, DT_CENTER | DT_VCENTER);
+
+    drawText(
+        L"2. 当前调整：向右为提高会话音量，向左为降低会话音量（相对开始均衡时的音量）",
+        RECT{16, graphY(163), areaWidth - 16, graphY(181)}, DT_LEFT | DT_VCENTER);
+    RECT correctionBar{barLeft, graphY(183), barRight, graphY(203)};
+    fill(correctionBar, RGB(232, 235, 239));
+    const float correction = snapshot.running ? snapshot.correctionDb : 0.0f;
+    const float correctionMagnitude = maxCorrectionSlider_ == nullptr
+        ? 18.0f
+        : static_cast<float>(SendMessageW(maxCorrectionSlider_, TBM_GETPOS, 0, 0));
+    const float minimumCorrection = -correctionMagnitude;
+    const float maximumCorrection = correctionMagnitude;
+    const int correctionZero = barLeft + barWidth / 2;
+    const int correctionX = barLeft + static_cast<int>(std::lround(
+        std::clamp(
+            (correction - minimumCorrection) /
+                (maximumCorrection - minimumCorrection),
+            0.0f,
+            1.0f) * barWidth));
+    if (correctionX >= correctionZero) {
+        fill(RECT{correctionZero, correctionBar.top, correctionX, correctionBar.bottom}, blue);
+    } else {
+        fill(RECT{correctionX, correctionBar.top, correctionZero, correctionBar.bottom}, red);
+    }
+    frame(correctionBar, RGB(184, 191, 198));
+    HPEN centerPen = CreatePen(PS_SOLID, 1, RGB(75, 82, 91));
+    previousPen = static_cast<HPEN>(SelectObject(hdc, centerPen));
+    MoveToEx(hdc, correctionZero, correctionBar.top - 4, nullptr);
+    LineTo(hdc, correctionZero, correctionBar.bottom + 4);
+    SelectObject(hdc, previousPen);
+    DeleteObject(centerPen);
+    drawText(std::format(L"降低 -{} dB", static_cast<int>(correctionMagnitude)),
+        RECT{barLeft - 4, graphY(206), barLeft + 76, graphY(224)},
+        DT_LEFT | DT_VCENTER);
+    drawText(L"0",
+        RECT{correctionZero - 12, graphY(206), correctionZero + 12, graphY(224)},
+        DT_CENTER | DT_VCENTER);
+    drawText(std::format(L"提高 +{} dB", static_cast<int>(correctionMagnitude)),
+        RECT{barRight - 76, graphY(206), barRight + 4, graphY(224)},
+        DT_RIGHT | DT_VCENTER);
+
+    drawText(
+        L"3. 当前会话音量：Windows 音量混合器中目标程序的实际滑块位置",
+        RECT{16, graphY(230), areaWidth - 16, graphY(248)}, DT_LEFT | DT_VCENTER);
+    RECT sessionBar{barLeft, graphY(250), barRight, graphY(270)};
+    fill(sessionBar, RGB(232, 235, 239));
+    const int sessionX = barLeft + static_cast<int>(std::lround(
+        selectedSessionPercent / 100.0f * barWidth));
+    if (hasSelectedSessionVolume) {
+        fill(RECT{barLeft, sessionBar.top, sessionX, sessionBar.bottom}, orange);
+    }
+    frame(sessionBar, RGB(184, 191, 198));
+    drawText(L"0%",
+        RECT{barLeft - 14, graphY(273), barLeft + 18, graphY(291)},
+        DT_LEFT | DT_VCENTER);
+    const int sessionCenter = (barLeft + barRight) / 2;
+    drawText(L"50%",
+        RECT{sessionCenter - 18, graphY(273), sessionCenter + 18, graphY(291)},
+        DT_CENTER | DT_VCENTER);
+    drawText(L"100%",
+        RECT{barRight - 20, graphY(273), barRight + 8, graphY(291)},
+        DT_RIGHT | DT_VCENTER);
+
+    SelectObject(hdc, previousFont);
+    DeleteObject(visualizationFont);
+    RestoreDC(hdc, savedDc);
+}
+
+void GuiApp::StartNormalization() {
+    if (window_ != nullptr) {
+        KillTimer(window_, TIMER_QUICK_GUIDE);
+    }
+    quickGuideVisible_ = false;
+    if (probeWorker_.joinable()) {
+        if (probeRunning_) {
+            return;
+        }
+        probeWorker_.join();
+    }
+    if (worker_.joinable()) {
+        if (running_) {
+            return;
+        }
+        worker_.join();
+    }
+    const int selected = static_cast<int>(SendMessageW(sessionCombo_, CB_GETCURSEL, 0, 0));
+    if (selected < 0 || selected >= static_cast<int>(targets_.size())) {
+        SetStatus(L"请先选择会议应用");
+        return;
+    }
+    RuntimeNormalizationSettings settings;
+    if (!ReadRuntimeNormalizationSettings(&settings)) {
+        return;
+    }
+    {
+        std::lock_guard lock(runtimeSettingsMutex_);
+        runtimeSettings_ = settings;
+    }
+    stopRequested_ = false;
+    running_ = true;
+    {
+        std::lock_guard lock(snapshotMutex_);
+        snapshot_ = {};
+        snapshot_.running = true;
+        snapshot_.state = L"正在启动音频捕获...";
+    }
+    const DWORD processId = targets_[selected].processId;
+    worker_ = std::thread(
+        &GuiApp::WorkerMain,
+         this,
+         processId,
+         targets_[selected].processPath,
+          settings);
+    UpdateUi();
+}
+
+void GuiApp::StopNormalization() {
+    const bool wasRunning = running_ || worker_.joinable();
+    stopRequested_ = true;
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    running_ = false;
+    {
+        std::lock_guard lock(snapshotMutex_);
+        snapshot_.running = false;
+        snapshot_.stopping = false;
+    }
+    if (window_ != nullptr) {
+        quickGuideVisible_ = false;
+        UpdateUi();
+        if (wasRunning) {
+            SetTimer(window_, TIMER_QUICK_GUIDE, 30000, nullptr);
+        }
+    }
+}
+
+void GuiApp::ProbeSelectedTarget() {
+    if (running_ || probeRunning_) {
+        return;
+    }
+    quickGuideVisible_ = false;
+    if (probeWorker_.joinable()) {
+        probeWorker_.join();
+    }
+    const int selected = static_cast<int>(SendMessageW(sessionCombo_, CB_GETCURSEL, 0, 0));
+    if (selected < 0 || selected >= static_cast<int>(targets_.size())) {
+        SetStatus(L"请先选择一个进程");
+        return;
+    }
+    RuntimeNormalizationSettings settings;
+    if (!ReadRuntimeNormalizationSettings(&settings)) {
+        return;
+    }
+    {
+        std::lock_guard lock(runtimeSettingsMutex_);
+        runtimeSettings_ = settings;
+    }
+    const TargetMetric targetMetric = settings.targetMetric;
+    stopProbeRequested_ = false;
+    probeRunning_ = true;
+    {
+        std::lock_guard lock(snapshotMutex_);
+        snapshot_.error.clear();
+        snapshot_.rmsDbfs = -96.0f;
+        snapshot_.momentaryLufs = -96.0f;
+        snapshot_.shortTermLufs = -96.0f;
+        snapshot_.momentaryLufsValid = false;
+        snapshot_.shortTermLufsValid = false;
+        snapshot_.probeResultReady = false;
+        snapshot_.probeMetric = targetMetric;
+        snapshot_.probeRmsDbfs = -96.0f;
+        snapshot_.probeLufs = -96.0f;
+        snapshot_.probeLufsValid = false;
+        snapshot_.state = L"正在检测所选进程的音频电平，请播放会议声音...";
+    }
+    probeWorker_ = std::thread(
+        &GuiApp::ProbeMain,
+        this,
+        targets_[selected].processId,
+        settings);
+    UpdateUi();
+}
+
+void GuiApp::StopProbe() {
+    stopProbeRequested_ = true;
+    if (probeWorker_.joinable()) {
+        probeWorker_.join();
+    }
+    probeRunning_ = false;
+}
+
+void GuiApp::ProbeMain(
+    DWORD processId,
+    RuntimeNormalizationSettings settings) {
+    const HRESULT comResult = RoInitialize(RO_INIT_MULTITHREADED);
+    if (FAILED(comResult)) {
+        std::lock_guard lock(snapshotMutex_);
+        snapshot_.error = L"检测失败：无法初始化 Windows 音频组件";
+        snapshot_.state = L"检测结束";
+        probeRunning_ = false;
+        PostMessageW(window_, WM_APP_STATE, 0, 0);
+        return;
+    }
+
+    const TargetMetric targetMetric = settings.targetMetric;
+    LoopbackCapture capture;
+    std::wstring error;
+    capture.SetVoiceBandSettings(settings.voiceBand);
+    if (!capture.InitializeForProcess(processId, &error) || !capture.Start(&error)) {
+        std::lock_guard lock(snapshotMutex_);
+        snapshot_.error = L"检测失败：" + error;
+        snapshot_.state = L"检测结束";
+        probeRunning_ = false;
+        RoUninitialize();
+        PostMessageW(window_, WM_APP_STATE, 0, 0);
+        return;
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    AudioStatsAccumulator accumulator;
+    double lufsPowerSum = 0.0;
+    std::uint32_t lufsSampleCount = 0;
+    float latestRmsDbfs = -96.0f;
+    bool sawAudio = false;
+    while (!stopProbeRequested_ && std::chrono::steady_clock::now() < deadline) {
+        AudioStats stats;
+        bool hadPacket = false;
+        if (!capture.ReadNext(&stats, &hadPacket, &error)) {
+            break;
+        }
+        if (hadPacket) {
+            AudioStats probeStats = stats;
+            if (settings.voiceBand.enabled &&
+                probeStats.rmsDbfs <= settings.silenceGateDbfs) {
+                probeStats.silent = true;
+            }
+            accumulator.Add(probeStats);
+            if (!probeStats.silent) latestRmsDbfs = probeStats.rmsDbfs;
+            if (probeStats.HasAudibleMomentaryLufsSample()) {
+                lufsPowerSum += std::pow(10.0, stats.momentaryLufs / 10.0);
+                ++lufsSampleCount;
+            }
+            if (!probeStats.silent && stats.shortTermLufsValid) {
+                std::lock_guard lock(snapshotMutex_);
+                snapshot_.shortTermLufs = stats.shortTermLufs;
+                snapshot_.shortTermLufsValid = true;
+            }
+            sawAudio = sawAudio || !probeStats.silent;
+        }
+        if (!hadPacket) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+    capture.Stop();
+    {
+        std::lock_guard lock(snapshotMutex_);
+        const AudioStats averaged = accumulator.Finish();
+        const bool averagedLufsValid = lufsSampleCount > 0;
+        const float averagedLufs = averagedLufsValid
+            ? static_cast<float>(10.0 * std::log10(lufsPowerSum / lufsSampleCount))
+            : -96.0f;
+        snapshot_.rmsDbfs = averaged.rmsDbfs > -95.5f ? averaged.rmsDbfs : latestRmsDbfs;
+        snapshot_.momentaryLufs = averagedLufs;
+        snapshot_.momentaryLufsValid = averagedLufsValid;
+        snapshot_.volumePercent = 0.0f;
+        snapshot_.probeMetric = targetMetric;
+        snapshot_.probeRmsDbfs = snapshot_.rmsDbfs;
+        snapshot_.probeLufs = averagedLufs;
+        snapshot_.probeLufsValid = averagedLufsValid;
+        const bool resultReady = targetMetric == TargetMetric::MomentaryLufs
+            ? averagedLufsValid
+            : snapshot_.rmsDbfs > -95.5f;
+        snapshot_.probeResultReady = resultReady;
+        snapshot_.state = resultReady
+            ? std::format(L"检测完成，已计算 3 秒平均 {}。", targetMetric == TargetMetric::MomentaryLufs ? L"Momentary LUFS" : L"RMS dBFS")
+            : (sawAudio && targetMetric == TargetMetric::MomentaryLufs
+                ? L"3 秒内未形成有效 Momentary LUFS，请保持会议声音连续后重试。"
+                : L"3 秒内未检测到明显音频，请在会议播放声音后重试。");
+        snapshot_.error = (!error.empty() && !resultReady) ? L"检测失败：" + error : L"";
+    }
+    probeRunning_ = false;
+    RoUninitialize();
+    PostMessageW(window_, WM_APP_STATE, 0, 0);
+}
+
+void GuiApp::WorkerMain(
+    DWORD processId,
+    std::wstring imagePath,
+    RuntimeNormalizationSettings initialSettings) {
+    const HRESULT comResult = RoInitialize(RO_INIT_MULTITHREADED);
+    if (FAILED(comResult)) {
+        std::lock_guard lock(snapshotMutex_);
+        snapshot_.error = std::format(L"COM 初始化失败: 0x{:08X}", static_cast<unsigned long>(comResult));
+        snapshot_.running = false;
+        running_ = false;
+        PostMessageW(window_, WM_APP_STATE, 0, 0);
+        return;
+    }
+
+    SessionManager manager;
+    ProcessTracker tracker;
+    std::wstring error;
+    if (!manager.Refresh(&error)) {
+        std::lock_guard lock(snapshotMutex_);
+        snapshot_.error = L"无法读取音频会话: " + error;
+        snapshot_.running = false;
+        running_ = false;
+        RoUninitialize();
+        PostMessageW(window_, WM_APP_STATE, 0, 0);
+        return;
+    }
+
+    auto BuildFeedbackConfig = [](const RuntimeNormalizationSettings& settings) {
+        FeedbackControllerConfig config;
+        config.targetMetric = settings.targetMetric;
+        config.silenceGateDbfs = settings.silenceGateDbfs;
+        if (settings.targetMetric == TargetMetric::MomentaryLufs) {
+            config.targetLufs = settings.targetLevel;
+        } else {
+            config.targetDbfs = settings.targetLevel;
+        }
+        const float maximumStep = settings.correctionSpeedDbPerSecond *
+            settings.controlIntervalMs / 1000.0f;
+        config.maxBoostStepDbPerUpdate = maximumStep;
+        config.maxAttenuationStepDbPerUpdate = maximumStep;
+        config.minCorrectionDb = -settings.maxCorrectionMagnitudeDb;
+        config.maxCorrectionDb = settings.maxCorrectionMagnitudeDb;
+        if (settings.targetMetric == TargetMetric::MomentaryLufs) {
+            config.deadZoneDb = 1.5f;
+            config.proportionalGain = 0.4f;
+        }
+        return config;
+    };
+    FeedbackControllerConfig config = BuildFeedbackConfig(initialSettings);
+    NormalizationEngine engine(config);
+    std::unique_ptr<LoopbackCapture> capture;
+    DWORD trackedRootId = processId;
+    std::uint64_t trackedCreationTime = 0;
+    std::vector<DWORD> trackedProcessIds;
+    std::vector<AudioSessionInfo> currentSessions;
+    std::vector<std::pair<DWORD, std::uint64_t>> knownProcessInstances;
+
+    std::vector<ProcessRecord> initialImagePathProcesses;
+    std::wstring imagePathError;
+    if (tracker.FindRecordsByImagePath(
+            imagePath,
+            &initialImagePathProcesses,
+            &imagePathError)) {
+        for (const auto& process : initialImagePathProcesses) {
+            knownProcessInstances.emplace_back(
+                process.processId,
+                process.creationTime);
+            if (process.processId == processId) {
+                trackedCreationTime = process.creationTime;
+            }
+        }
+    }
+
+    auto IsKnownProcessInstance = [&](const ProcessRecord& process) {
+        return std::find(
+            knownProcessInstances.begin(),
+            knownProcessInstances.end(),
+            std::pair{process.processId, process.creationTime}) !=
+            knownProcessInstances.end();
+    };
+
+    auto SetWorkerState = [&](const std::wstring& state, const std::wstring& workerError = L"") {
+        std::lock_guard lock(snapshotMutex_);
+        snapshot_.state = state;
+        snapshot_.error = workerError;
+        PostMessageW(window_, WM_APP_STATE, 0, 0);
+    };
+
+    auto GetTreeAndSessions = [&](DWORD rootId,
+                                  std::uint64_t creationTime,
+                                  std::vector<DWORD>* processIds,
+                                  std::vector<AudioSessionInfo>* sessions,
+                                  std::wstring* localError) {
+        if (!tracker.GetProcessTreeForIdentity(
+                rootId,
+                imagePath,
+                creationTime,
+                processIds,
+                localError)) {
+            return false;
+        }
+        return manager.GetSessionVolumesByProcessIds(*processIds, sessions, localError);
+    };
+
+    auto BindProcess = [&](DWORD rootId,
+                           std::uint64_t creationTime,
+                           const std::vector<DWORD>& processIds,
+                           const std::vector<AudioSessionInfo>& sessions,
+                           std::wstring* localError) {
+        if (sessions.empty()) {
+            if (localError != nullptr) {
+                *localError = L"The target process has no readable audio sessions";
+            }
+            return false;
+        }
+
+        std::vector<SessionVolumeObservation> initial;
+        initial.reserve(sessions.size());
+        for (const auto& session : sessions) {
+            initial.push_back({session.sessionInstanceId, session.volumeScalar,
+                session.state == AudioSessionStateActive});
+        }
+
+        auto nextCapture = std::make_unique<LoopbackCapture>();
+        nextCapture->SetVoiceBandSettings(
+            GetRuntimeNormalizationSettings().voiceBand);
+        if (!nextCapture->InitializeForProcess(rootId, localError) ||
+            !nextCapture->Start(localError)) {
+            return false;
+        }
+
+        NormalizationEngine nextEngine(config);
+        if (!nextEngine.Start(initial, localError)) {
+            nextCapture->Stop();
+            return false;
+        }
+
+        capture = std::move(nextCapture);
+        engine = std::move(nextEngine);
+        trackedRootId = rootId;
+        trackedCreationTime = creationTime;
+        trackedProcessIds = processIds;
+        currentSessions = sessions;
+        return true;
+    };
+
+    std::wstring initialError;
+    if (trackedCreationTime == 0) {
+        initialError = imagePathError.empty()
+            ? L"Unable to verify the selected process identity"
+            : imagePathError;
+    }
+    if (trackedCreationTime == 0 ||
+        !GetTreeAndSessions(
+            processId,
+            trackedCreationTime,
+            &trackedProcessIds,
+            &currentSessions,
+            &initialError) ||
+        !BindProcess(
+            processId,
+            trackedCreationTime,
+            trackedProcessIds,
+            currentSessions,
+            &initialError)) {
+        std::lock_guard lock(snapshotMutex_);
+        snapshot_.error = L"无法启动目标进程跟踪: " + initialError;
+        snapshot_.running = false;
+        running_ = false;
+        RoUninitialize();
+        PostMessageW(window_, WM_APP_STATE, 0, 0);
+        return;
+    }
+
+    auto RestoreCurrentEngine = [&]() {
+        bool restored = true;
+        for (const auto& session : engine.restoreValues()) {
+            std::wstring restoreError;
+            if (!manager.SetSessionVolumeByInstanceId(
+                    session.instanceId,
+                    session.scalar,
+                    &restoreError)) {
+                restored = false;
+                error = restoreError;
+            }
+        }
+        return restored;
+    };
+
+    auto FindReplacement = [&](DWORD* replacementRootId,
+                               std::uint64_t* replacementCreationTime,
+                               std::vector<DWORD>* replacementProcessIds,
+                               std::vector<AudioSessionInfo>* replacementSessions) {
+        std::vector<ProcessRecord> candidates;
+        std::wstring candidateError;
+        if (!tracker.FindRecordsByImagePath(imagePath, &candidates, &candidateError)) {
+            return false;
+        }
+
+        int bestScore = -1;
+        DWORD bestRootId = 0;
+        std::uint64_t bestCreationTime = 0;
+        std::vector<DWORD> bestProcessIds;
+        std::vector<AudioSessionInfo> bestSessions;
+        for (const auto& candidate : candidates) {
+            if (IsKnownProcessInstance(candidate)) {
+                continue;
+            }
+            std::vector<DWORD> candidateProcessIds;
+            std::vector<AudioSessionInfo> candidateSessions;
+            std::wstring candidateSessionError;
+            if (!tracker.GetProcessTreeForIdentity(
+                    candidate.processId,
+                    imagePath,
+                    candidate.creationTime,
+                    &candidateProcessIds,
+                    &candidateSessionError) ||
+                !manager.GetSessionVolumesByProcessIds(
+                    candidateProcessIds,
+                    &candidateSessions,
+                    &candidateSessionError)) {
+                continue;
+            }
+
+            const int activeCount = static_cast<int>(std::count_if(
+                candidateSessions.begin(),
+                candidateSessions.end(),
+                [](const AudioSessionInfo& session) {
+                    return session.state == AudioSessionStateActive;
+                }));
+            const int score = activeCount * 1000 +
+                static_cast<int>(candidateSessions.size());
+            if (score > bestScore) {
+                bestScore = score;
+                bestRootId = candidate.processId;
+                bestCreationTime = candidate.creationTime;
+                bestProcessIds = std::move(candidateProcessIds);
+                bestSessions = std::move(candidateSessions);
+            }
+        }
+
+        if (bestScore < 0 || replacementRootId == nullptr ||
+            replacementCreationTime == nullptr ||
+            replacementProcessIds == nullptr || replacementSessions == nullptr) {
+            return false;
+        }
+        *replacementRootId = bestRootId;
+        *replacementCreationTime = bestCreationTime;
+        *replacementProcessIds = std::move(bestProcessIds);
+        *replacementSessions = std::move(bestSessions);
+        return true;
+    };
+
+    auto TryBindExistingRoot = [&]() {
+        std::vector<DWORD> existingProcessIds;
+        std::vector<AudioSessionInfo> existingSessions;
+        std::wstring existingError;
+        if (!tracker.GetProcessTreeForIdentity(
+                trackedRootId,
+                imagePath,
+                trackedCreationTime,
+                &existingProcessIds,
+                &existingError) ||
+            !manager.GetSessionVolumesByProcessIds(
+                existingProcessIds,
+                &existingSessions,
+                &existingError)) {
+            return false;
+        }
+        return BindProcess(
+            trackedRootId,
+            trackedCreationTime,
+            existingProcessIds,
+            existingSessions,
+            &existingError);
+    };
+
+    auto nextControl = std::chrono::steady_clock::now();
+    auto nextProcessCheck = nextControl;
+    auto nextReplacementAttempt = nextControl;
+    AudioStats latest{};
+    AudioStatsAccumulator statsWindow;
+    while (!stopRequested_) {
+        const auto now = std::chrono::steady_clock::now();
+        const RuntimeNormalizationSettings liveSettings =
+            GetRuntimeNormalizationSettings();
+        config = BuildFeedbackConfig(liveSettings);
+        engine.UpdateConfig(config);
+        const auto liveControlInterval =
+            std::chrono::milliseconds(liveSettings.controlIntervalMs);
+        if (nextControl > now + liveControlInterval) {
+            nextControl = now + liveControlInterval;
+        }
+        if (capture == nullptr) {
+            if (now >= nextReplacementAttempt) {
+                if (TryBindExistingRoot()) {
+                    SetWorkerState(L"音频捕获已在当前进程 PID 上恢复，继续均衡");
+                } else {
+                    DWORD replacementRootId = 0;
+                    std::uint64_t replacementCreationTime = 0;
+                    std::vector<DWORD> replacementProcessIds;
+                    std::vector<AudioSessionInfo> replacementSessions;
+                    if (FindReplacement(
+                            &replacementRootId,
+                            &replacementCreationTime,
+                            &replacementProcessIds,
+                            &replacementSessions)) {
+                        std::wstring bindError;
+                        if (BindProcess(
+                                replacementRootId,
+                                replacementCreationTime,
+                                replacementProcessIds,
+                                replacementSessions,
+                                &bindError)) {
+                            knownProcessInstances.emplace_back(
+                                replacementRootId,
+                                replacementCreationTime);
+                            SetWorkerState(std::format(
+                                L"已自动跟踪新的进程 PID {}，继续均衡",
+                                replacementRootId));
+                        } else {
+                            SetWorkerState(
+                                L"正在等待会议应用重新启动",
+                                L"重新绑定失败: " + bindError);
+                        }
+                    } else {
+                        SetWorkerState(std::format(
+                            L"正在等待 {} 重新启动，音量控制已暂停",
+                            FileName(imagePath)));
+                    }
+                }
+                nextReplacementAttempt = now + std::chrono::milliseconds(500);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
+
+        bool hadPacket = false;
+        if (!capture->ReadNext(&latest, &hadPacket, &error)) {
+            capture->Stop();
+            capture.reset();
+            const bool restored = RestoreCurrentEngine();
+            engine = NormalizationEngine(config);
+            currentSessions.clear();
+            SetWorkerState(
+                L"正在等待会议应用重新启动，音量控制已暂停",
+                restored ? L"音频捕获已断开，正在等待新的进程实例" :
+                    L"音频捕获已断开，旧会话音量恢复失败: " + error);
+            nextReplacementAttempt = now;
+            continue;
+        }
+        if (hadPacket) {
+            statsWindow.Add(latest);
+        }
+
+        if (now >= nextProcessCheck) {
+            std::vector<DWORD> updatedProcessIds;
+            std::wstring processError;
+            if (!tracker.GetProcessTreeForIdentity(
+                    trackedRootId,
+                    imagePath,
+                    trackedCreationTime,
+                    &updatedProcessIds,
+                    &processError)) {
+                capture->Stop();
+                capture.reset();
+                const bool restored = RestoreCurrentEngine();
+                engine = NormalizationEngine(config);
+                currentSessions.clear();
+                SetWorkerState(
+                    L"正在等待会议应用重新启动，音量控制已暂停",
+                    restored ? L"会议进程已退出，正在等待新的进程实例" :
+                        L"会议进程已退出，旧会话音量恢复失败: " + error);
+                nextReplacementAttempt = now;
+                continue;
+            }
+            trackedProcessIds = std::move(updatedProcessIds);
+            nextProcessCheck = now + std::chrono::milliseconds(500);
+        }
+
+        if (now >= nextControl) {
+            std::vector<AudioSessionInfo> current;
+            std::wstring sessionError;
+            if (!manager.GetSessionVolumesByProcessIds(
+                    trackedProcessIds,
+                    &current,
+                    &sessionError)) {
+                SetWorkerState(L"已跟踪会议进程，等待其产生音频会话");
+                nextControl = now + std::chrono::milliseconds(250);
+                if (!hadPacket) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                continue;
+            }
+            currentSessions = current;
+            const AudioStats measurement = statsWindow.Finish();
+            statsWindow.Reset();
+            std::vector<SessionVolumeObservation> observations;
+            observations.reserve(current.size());
+            for (const auto& session : current) {
+                observations.push_back({session.sessionInstanceId, session.volumeScalar,
+                    session.state == AudioSessionStateActive});
+            }
+            meeting_audio::NormalizationStep step;
+            if (!engine.Process(measurement, observations, now, &step, &error)) {
+                std::lock_guard lock(snapshotMutex_);
+                snapshot_.error = L"均衡引擎失败: " + error;
+                break;
+            }
+            bool commandFailed = false;
+            for (const auto& command : step.commands) {
+                if (!manager.SetSessionVolumeByInstanceId(
+                        command.instanceId,
+                        command.scalar,
+                        &error)) {
+                    commandFailed = true;
+                    break;
+                }
+            }
+            {
+                std::lock_guard lock(snapshotMutex_);
+                snapshot_.rmsDbfs = measurement.rmsDbfs;
+                snapshot_.momentaryLufs = measurement.momentaryLufs;
+                snapshot_.shortTermLufs = measurement.shortTermLufs;
+                snapshot_.momentaryLufsValid = measurement.momentaryLufsValid;
+                snapshot_.shortTermLufsValid = measurement.shortTermLufsValid;
+                snapshot_.volumePercent = step.feedback.sessionScalar * 100.0f;
+                snapshot_.correctionDb = step.feedback.correctionDb;
+                if (step.feedback.metricUnavailable) {
+                    snapshot_.state = L"正在等待 LUFS 窗口填满，保持当前音量";
+                } else if (step.feedback.silent) {
+                    snapshot_.state = L"静音，保持当前音量";
+                } else if (step.feedback.externalHold) {
+                    snapshot_.state = L"等待手动音量操作结束";
+                } else if (step.feedback.inDeadZone) {
+                    snapshot_.state = L"已接近目标，保持音量";
+                } else if (step.feedback.errorDb > 0.0f &&
+                           step.feedback.sessionScalar >= 0.999f) {
+                    snapshot_.state = L"会话音量已达到100%，当前声音仍低于目标";
+                } else if (step.feedback.errorDb < 0.0f &&
+                           step.feedback.sessionScalar <= 0.001f) {
+                    snapshot_.state = L"会话音量已达到0%，当前声音仍高于目标";
+                } else if (step.feedback.errorDb > 0.0f) {
+                    snapshot_.state = step.commands.empty()
+                        ? L"已应用提高修正，保持当前音量"
+                        : L"自动均衡中：正在提高音量";
+                } else {
+                    snapshot_.state = step.commands.empty()
+                        ? L"已应用降低修正，保持当前音量"
+                        : L"自动均衡中：正在降低音量";
+                }
+                if (commandFailed) {
+                    snapshot_.error = L"设置会话音量失败: " + error;
+                }
+            }
+            if (commandFailed) {
+                break;
+            }
+            PostMessageW(window_, WM_APP_STATE, 0, 0);
+            nextControl = now + liveControlInterval;
+        }
+        if (!hadPacket) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+
+    if (capture != nullptr) {
+        capture->Stop();
+        capture.reset();
+    }
+    const bool restored = RestoreCurrentEngine();
+    {
+        std::lock_guard lock(snapshotMutex_);
+        snapshot_.running = false;
+        snapshot_.stopping = false;
+        if (stopRequested_ && restored) {
+            snapshot_.state = L"已停止，原始音量已恢复";
+            snapshot_.error.clear();
+        } else if (!restored) {
+            snapshot_.error = L"原始音量恢复失败: " + error;
+        }
+    }
+    running_ = false;
+    RoUninitialize();
+    PostMessageW(window_, WM_APP_STATE, 0, 0);
+}
+
+void GuiApp::AddTrayIcon() {
+    trayIcon_.cbSize = sizeof(trayIcon_);
+    trayIcon_.hWnd = window_;
+    trayIcon_.uID = 1;
+    trayIcon_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    trayIcon_.uCallbackMessage = WM_APP_TRAY;
+    trayIcon_.hIcon = LoadIconW(
+        instance_,
+        MAKEINTRESOURCEW(IDI_MEETING_AUDIO_NORMALIZER));
+    if (trayIcon_.hIcon == nullptr) {
+        trayIcon_.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    }
+    wcscpy_s(trayIcon_.szTip, L"Meeting Audio Normalizer");
+    Shell_NotifyIconW(NIM_ADD, &trayIcon_);
+}
+
+void GuiApp::UpdateTrayStatus(const UiSnapshot& snapshot) {
+    if (trayIcon_.hWnd == nullptr) {
+        return;
+    }
+    std::wstring targetName;
+    const int selected = static_cast<int>(SendMessageW(sessionCombo_, CB_GETCURSEL, 0, 0));
+    if (selected >= 0 && selected < static_cast<int>(targets_.size())) {
+        targetName = targets_[selected].displayName;
+    }
+    std::wstring tip = L"Meeting Audio Normalizer";
+    if (!targetName.empty()) {
+        tip += L"\n" + targetName;
+    }
+    tip += L"\n";
+    tip += snapshot.running ? snapshot.state : std::wstring(L"已停止");
+    if (tip.size() >= std::size(trayIcon_.szTip)) {
+        tip.resize(std::size(trayIcon_.szTip) - 1);
+    }
+    wcscpy_s(trayIcon_.szTip, tip.c_str());
+    trayIcon_.uFlags = NIF_TIP;
+    Shell_NotifyIconW(NIM_MODIFY, &trayIcon_);
+}
+
+void GuiApp::RemoveTrayIcon() {
+    Shell_NotifyIconW(NIM_DELETE, &trayIcon_);
+    if (font_ != nullptr) {
+        DeleteObject(font_);
+        font_ = nullptr;
+    }
+    if (compactFont_ != nullptr) {
+        DeleteObject(compactFont_);
+        compactFont_ = nullptr;
+    }
+}
+
+void GuiApp::ShowWindowFromTray() {
+    ShowWindow(window_, SW_RESTORE);
+    SetWindowPos(window_, HWND_TOP, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    BringWindowToTop(window_);
+    SetForegroundWindow(window_);
+}
+
+void GuiApp::ShowTrayMenu() {
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN, L"打开控制面板");
+    AppendMenuW(menu, MF_STRING | (running_ ? MF_GRAYED : 0), ID_TRAY_START, L"开始均衡");
+    AppendMenuW(menu, MF_STRING | (running_ ? 0 : MF_GRAYED), ID_TRAY_STOP, L"停止并恢复");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, ID_TRAY_GUIDE, L"使用说明");
+    AppendMenuW(menu, MF_STRING, ID_TRAY_ABOUT, L"关于");
+    AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"退出");
+    POINT point{};
+    GetCursorPos(&point);
+    SetForegroundWindow(window_);
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON, point.x, point.y, 0, window_, nullptr);
+    DestroyMenu(menu);
+}
+
+LRESULT CALLBACK GuiApp::WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    GuiApp* app = reinterpret_cast<GuiApp*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (message == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        app = static_cast<GuiApp*>(create->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
+        app->window_ = hwnd;
+    }
+    return app != nullptr ? app->HandleMessage(message, wParam, lParam) : DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+LRESULT GuiApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_COMMAND:
+        switch (LOWORD(wParam)) {
+        case ID_UI_SCALE:
+            if (HIWORD(wParam) == CBN_SELCHANGE) {
+                const int selectedScale = static_cast<int>(SendMessageW(uiScaleCombo_, CB_GETCURSEL, 0, 0));
+                if (selectedScale >= 0) {
+                    const int percent = 80 + selectedScale * 10;
+                    SetUiScale(percent);
+                    SendMessageW(uiScaleCombo_, CB_SETCURSEL,
+                        (uiScalePercent_ - 80) / 10, 0);
+                    SetStatus(uiScalePercent_ == percent
+                        ? std::format(L"界面缩放已调整为 {}%；点击“保存设置”可在下次启动时保留。", percent)
+                        : std::format(L"受当前显示器可用空间限制，界面缩放已调整为 {}%；点击“保存设置”可保留。",
+                            uiScalePercent_));
+                }
+            }
+            break;
+        case ID_REFRESH: RefreshTargets(); break;
+        case ID_START: StartNormalization(); break;
+        case ID_STOP: StopNormalization(); break;
+        case ID_PROBE: ProbeSelectedTarget(); break;
+        case ID_APPLY_SETTINGS: ApplySettings(); break;
+        case ID_SAVE_SETTINGS: SaveSettingsFile(); break;
+        case ID_RESTORE_SETTINGS: RestoreSettingsFile(); break;
+        case ID_ADVANCED: SetAdvancedVisibility(!advancedVisible_); break;
+        case ID_VOICE_BAND_SETTINGS: ShowVoiceBandSettingsDialog(); break;
+        case ID_DIAGNOSTICS:
+            diagnosticsVisible_ = !diagnosticsVisible_;
+            SetWindowTextW(diagnosticsButton_, diagnosticsVisible_ ? L"隐藏诊断" : L"显示诊断");
+            if (advancedVisible_) EnsureAdvancedLayoutSpace();
+            LayoutControls();
+            InvalidateRect(window_, nullptr, TRUE);
+            break;
+        case ID_AUTOSTART: {
+            const bool enabled = SendMessageW(autoStartCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            if (SetAutoStartEnabled(enabled)) {
+                SetStatus(enabled
+                    ? L"已设置为 Windows 登录时启动并隐藏到托盘。"
+                    : L"已取消 Windows 自动启动。");
+            } else {
+                SendMessageW(autoStartCheck_, BM_SETCHECK,
+                    enabled ? BST_UNCHECKED : BST_CHECKED, 0);
+                SetStatus(L"无法更新 Windows 自动启动设置。");
+            }
+            break;
+        }
+        case ID_SESSION:
+            if (HIWORD(wParam) == CBN_SELCHANGE) {
+                UpdateSelectedTargetInfo();
+            }
+            break;
+        case ID_METRIC:
+            if (HIWORD(wParam) == CBN_SELCHANGE) {
+                UpdateTargetMetricControls();
+                const int defaultInterval = ReadTargetMetric() == TargetMetric::MomentaryLufs
+                    ? 400 : 200;
+                SendMessageW(controlIntervalSlider_, TBM_SETPOS, TRUE, defaultInterval);
+                UpdateSliderLabels();
+                ApplyRuntimeSliderChanges();
+            }
+            break;
+        case ID_TRAY_OPEN: ShowWindowFromTray(); break;
+        case ID_TRAY_START: StartNormalization(); break;
+        case ID_TRAY_STOP: StopNormalization(); break;
+        case ID_TRAY_GUIDE: ShowQuickGuide(); break;
+        case ID_TRAY_ABOUT: ShowAbout(); break;
+        case ID_TRAY_EXIT: DestroyWindow(window_); break;
+        default: break;
+        }
+        return 0;
+    case WM_TIMER:
+        if (wParam == TIMER_REFRESH) {
+            UpdateUi();
+            if (!running_ && !probeRunning_) RefreshTargets(false);
+        } else if (wParam == TIMER_QUICK_GUIDE) {
+            KillTimer(window_, TIMER_QUICK_GUIDE);
+            ShowQuickGuidePrompt();
+        }
+        return 0;
+    case WM_APP_STATE:
+        UpdateUi();
+        return 0;
+    case WM_APP_TRAY:
+        if (lParam == WM_LBUTTONDBLCLK) ShowWindowFromTray();
+        if (lParam == WM_RBUTTONUP) ShowTrayMenu();
+        return 0;
+    case WM_GETMINMAXINFO: {
+        auto* minMaxInfo = reinterpret_cast<MINMAXINFO*>(lParam);
+        RECT workArea{};
+        const int workWidth = GetWindowWorkArea(&workArea)
+            ? workArea.right - workArea.left : Scale(kWindowWidth);
+        const int workHeight = GetWindowWorkArea(&workArea)
+            ? workArea.bottom - workArea.top : Scale(kWindowHeight);
+        const int requestedWidth = Scale(440);
+        const int requestedHeight = advancedVisible_
+            ? Scale((diagnosticsVisible_ ? 650 : 600) + (quickGuideVisible_ ? 24 : 0))
+            : Scale(kWindowHeight);
+        minMaxInfo->ptMinTrackSize.x = std::min(requestedWidth, workWidth);
+        minMaxInfo->ptMinTrackSize.y = std::min(requestedHeight, workHeight);
+        return 0;
+    }
+    case WM_WINDOWPOSCHANGING:
+        ConstrainWindowPosition(reinterpret_cast<WINDOWPOS*>(lParam));
+        return DefWindowProcW(window_, message, wParam, lParam);
+    case WM_DPICHANGED: {
+        dpi_ = LOWORD(wParam);
+        RecreateFonts();
+        ApplyFontsToControls();
+        const auto* suggestedRect = reinterpret_cast<const RECT*>(lParam);
+        SetWindowPos(window_, nullptr,
+            suggestedRect->left, suggestedRect->top,
+            suggestedRect->right - suggestedRect->left,
+            suggestedRect->bottom - suggestedRect->top,
+            SWP_NOZORDER | SWP_NOACTIVATE);
+        LayoutControls();
+        return 0;
+    }
+    case WM_HSCROLL:
+        if (reinterpret_cast<HWND>(lParam) == systemVolumeSlider_ ||
+            reinterpret_cast<HWND>(lParam) == sessionVolumeSlider_) {
+            ApplyVolumeSliderChanges(reinterpret_cast<HWND>(lParam));
+        }
+        if (reinterpret_cast<HWND>(lParam) == targetSlider_ ||
+            reinterpret_cast<HWND>(lParam) == correctionSpeedSlider_ ||
+            reinterpret_cast<HWND>(lParam) == maxCorrectionSlider_ ||
+            reinterpret_cast<HWND>(lParam) == controlIntervalSlider_) {
+            ApplyRuntimeSliderChanges();
+        }
+        if (reinterpret_cast<HWND>(lParam) == targetSlider_ ||
+            reinterpret_cast<HWND>(lParam) == systemVolumeSlider_ ||
+            reinterpret_cast<HWND>(lParam) == sessionVolumeSlider_ ||
+            reinterpret_cast<HWND>(lParam) == correctionSpeedSlider_ ||
+            reinterpret_cast<HWND>(lParam) == maxCorrectionSlider_ ||
+            reinterpret_cast<HWND>(lParam) == controlIntervalSlider_) {
+            UpdateSliderLabels();
+            RECT visualizationRect{
+                visualizationLeft_, visualizationTop_,
+                visualizationRight_, visualizationBottom_};
+            InvalidateRect(window_, &visualizationRect, FALSE);
+        }
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        HDC hdc = BeginPaint(window_, &paint);
+        DrawVisualization(hdc);
+        EndPaint(window_, &paint);
+        return 0;
+    }
+    case WM_SIZE:
+        if (wParam == SIZE_MINIMIZED) {
+            ShowWindow(window_, SW_HIDE);
+        } else {
+            RECT visibleWorkArea{};
+            RECT visibleWindowRect{};
+            if (!IsZoomed(window_) && GetWindowWorkArea(&visibleWorkArea) &&
+                GetWindowRect(window_, &visibleWindowRect)) {
+                const int workWidth = visibleWorkArea.right - visibleWorkArea.left;
+                const int workHeight = visibleWorkArea.bottom - visibleWorkArea.top;
+                const int width = std::min(static_cast<int>(visibleWindowRect.right - visibleWindowRect.left),
+                    workWidth);
+                const int height = std::min(static_cast<int>(visibleWindowRect.bottom - visibleWindowRect.top),
+                    workHeight);
+                const int x = std::clamp(static_cast<int>(visibleWindowRect.left),
+                    static_cast<int>(visibleWorkArea.left),
+                    static_cast<int>(visibleWorkArea.right) - width);
+                const int y = std::clamp(static_cast<int>(visibleWindowRect.top),
+                    static_cast<int>(visibleWorkArea.top),
+                    static_cast<int>(visibleWorkArea.bottom) - height);
+                if (x != visibleWindowRect.left || y != visibleWindowRect.top ||
+                    width != visibleWindowRect.right - visibleWindowRect.left ||
+                    height != visibleWindowRect.bottom - visibleWindowRect.top) {
+                    SetWindowPos(window_, nullptr, x, y, width, height,
+                        SWP_NOZORDER | SWP_NOACTIVATE);
+                    return 0;
+                }
+            }
+            if (advancedVisible_) {
+                RECT client{};
+                GetClientRect(window_, &client);
+                const int clientWidth = Logical(client.right - client.left);
+                const int clientHeight = Logical(client.bottom - client.top);
+                const int requiredHeight = (clientWidth < 762
+                    ? (diagnosticsVisible_ ? 610 : 562)
+                    : (diagnosticsVisible_ ? 578 : 530)) + (quickGuideVisible_ ? 24 : 0);
+                if (clientHeight < requiredHeight) {
+                    RECT workArea{};
+                    RECT windowRect{};
+                    if (GetWindowWorkArea(&workArea) && GetWindowRect(window_, &windowRect)) {
+                        const int minimumOuterHeight = Scale((clientWidth < 762
+                            ? (diagnosticsVisible_ ? 650 : 600)
+                            : (diagnosticsVisible_ ? 620 : 570)) +
+                            (quickGuideVisible_ ? 24 : 0));
+                        const int workHeight = workArea.bottom - workArea.top;
+                        const int currentHeight = windowRect.bottom - windowRect.top;
+                        if (workHeight >= minimumOuterHeight && currentHeight < minimumOuterHeight) {
+                            const int targetY = std::clamp(static_cast<int>(windowRect.top),
+                                static_cast<int>(workArea.top),
+                                static_cast<int>(workArea.bottom) - minimumOuterHeight);
+                            SetWindowPos(window_, nullptr, windowRect.left, targetY,
+                                windowRect.right - windowRect.left, minimumOuterHeight,
+                                SWP_NOZORDER | SWP_NOACTIVATE);
+                            return 0;
+                        }
+                    }
+                    SetAdvancedVisibility(false);
+                    SetStatus(L"可用空间不足，已自动收起高级设置以避免控件遮挡。");
+                    return 0;
+                }
+            }
+            LayoutControls();
+        }
+        return 0;
+    case WM_WINDOWPOSCHANGED: {
+        const LRESULT result = DefWindowProcW(window_, message, wParam, lParam);
+        RECT workArea{};
+        RECT windowRect{};
+        if (!IsIconic(window_) && !IsZoomed(window_) &&
+            GetWindowWorkArea(&workArea) && GetWindowRect(window_, &windowRect)) {
+            const int workWidth = workArea.right - workArea.left;
+            const int workHeight = workArea.bottom - workArea.top;
+            const int width = std::min(static_cast<int>(windowRect.right - windowRect.left), workWidth);
+            const int height = std::min(static_cast<int>(windowRect.bottom - windowRect.top), workHeight);
+            const int x = std::clamp(static_cast<int>(windowRect.left),
+                static_cast<int>(workArea.left), static_cast<int>(workArea.right) - width);
+            const int y = std::clamp(static_cast<int>(windowRect.top),
+                static_cast<int>(workArea.top), static_cast<int>(workArea.bottom) - height);
+            if (x != windowRect.left || y != windowRect.top ||
+                width != windowRect.right - windowRect.left ||
+                height != windowRect.bottom - windowRect.top) {
+                SetWindowPos(window_, nullptr, x, y, width, height,
+                    SWP_NOZORDER | SWP_NOACTIVATE);
+                return result;
+            }
+        }
+        if (!IsIconic(window_)) {
+            if (advancedVisible_) {
+                RECT client{};
+                GetClientRect(window_, &client);
+                const int clientWidth = Logical(client.right - client.left);
+                const int clientHeight = Logical(client.bottom - client.top);
+                const int requiredClientHeight = (clientWidth < 762
+                    ? (diagnosticsVisible_ ? 610 : 562)
+                    : (diagnosticsVisible_ ? 578 : 530)) + (quickGuideVisible_ ? 24 : 0);
+                if (clientHeight < requiredClientHeight) {
+                    RECT availableArea{};
+                    RECT currentRect{};
+                    const int desiredOuterHeight = Scale((clientWidth < 762
+                        ? (diagnosticsVisible_ ? 650 : 600)
+                        : (diagnosticsVisible_ ? 620 : 570)) + (quickGuideVisible_ ? 24 : 0));
+                    if (GetWindowWorkArea(&availableArea) && GetWindowRect(window_, &currentRect) &&
+                        availableArea.bottom - availableArea.top >= desiredOuterHeight) {
+                        const int top = std::clamp(static_cast<int>(currentRect.top),
+                            static_cast<int>(availableArea.top),
+                            static_cast<int>(availableArea.bottom) - desiredOuterHeight);
+                        if (currentRect.bottom - currentRect.top < desiredOuterHeight ||
+                            currentRect.top != top) {
+                            SetWindowPos(window_, nullptr, currentRect.left, top,
+                                currentRect.right - currentRect.left, desiredOuterHeight,
+                                SWP_NOZORDER | SWP_NOACTIVATE);
+                            return result;
+                        }
+                    }
+                    SetAdvancedVisibility(false);
+                    SetStatus(L"可用空间不足，已自动收起高级设置以避免控件遮挡。");
+                    return result;
+                }
+            }
+            LayoutControls();
+        }
+        return result;
+    }
+    case WM_CLOSE:
+        ShowWindow(window_, SW_HIDE);
+        return 0;
+    case WM_DESTROY:
+        SaveSettingsSnapshot();
+        KillTimer(window_, TIMER_REFRESH);
+        StopNormalization();
+        KillTimer(window_, TIMER_QUICK_GUIDE);
+        StopProbe();
+        RemoveTrayIcon();
+        PostQuitMessage(0);
+        return 0;
+    default:
+        return DefWindowProcW(window_, message, wParam, lParam);
+    }
+}
+
+int GuiApp::Run() {
+    MSG message{};
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    return static_cast<int>(message.wParam);
+}
+
+}  // namespace
+
+int WINAPI wWinMain(
+    _In_ HINSTANCE instance,
+    _In_opt_ HINSTANCE,
+    _In_ PWSTR commandLine,
+    _In_ int) {
+    if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+        SetProcessDPIAware();
+    }
+    HANDLE singleInstanceMutex = CreateMutexW(
+        nullptr, TRUE, kSingleInstanceMutexName);
+    if (singleInstanceMutex == nullptr) {
+        MessageBoxW(nullptr, L"无法创建单实例锁。", L"Meeting Audio Normalizer",
+            MB_OK | MB_ICONERROR);
+        return 1;
+    }
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND existingWindow = FindWindowW(kWindowClassName, nullptr);
+        if (existingWindow != nullptr) {
+            ShowWindow(existingWindow, SW_RESTORE);
+            SetForegroundWindow(existingWindow);
+        }
+        CloseHandle(singleInstanceMutex);
+        return 0;
+    }
+
+    const HRESULT comResult = RoInitialize(RO_INIT_MULTITHREADED);
+    if (FAILED(comResult)) {
+        MessageBoxW(nullptr, L"无法初始化 Windows 音频组件。", L"Meeting Audio Normalizer", MB_OK | MB_ICONERROR);
+        CloseHandle(singleInstanceMutex);
+        return 1;
+    }
+    const bool startHidden = commandLine != nullptr &&
+        std::wstring_view(commandLine) == L"--startup";
+    GuiApp app(instance, startHidden);
+    const bool created = app.Create();
+    const int result = created ? app.Run() : 1;
+    RoUninitialize();
+    CloseHandle(singleInstanceMutex);
+    return result;
+}
