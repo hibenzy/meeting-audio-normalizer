@@ -180,28 +180,17 @@ bool GetApoDriverStoreInfPath(const std::wstring& publishedInfPath,
     return true;
 }
 
-bool VerifySignedApoDriverPackage(const std::filesystem::path& infPath,
-    const ApoPnpDriverPackageIdentity& expected,
+bool ReadSignedApoDriverPackageIdentity(const std::filesystem::path& infPath,
+    ApoPnpDriverPackageIdentity* identity,
     std::filesystem::path* catalogPath,
     std::wstring* errorMessage) {
-    if (infPath.empty() || expected.infName.empty() ||
-        !SameName(infPath.filename().native(), expected.infName) ||
-        !IsSha256(expected.infSha256) || !IsSha256(expected.catalogSha256) ||
-        (!expected.catalogName.empty() &&
-            (expected.catalogName.find_first_of(L"\\/:") != std::wstring::npos ||
-                !SameName(std::filesystem::path(expected.catalogName).extension().native(),
-                    L".cat")))) {
-        SetError(errorMessage, L"预期驱动包 INF/CAT 名称或 SHA-256 无效。");
+    if (identity == nullptr || infPath.empty() ||
+        !SameName(infPath.extension().native(), L".inf")) {
+        SetError(errorMessage, L"驱动包 INF 路径或身份输出无效。");
         return false;
     }
-
     std::wstring infDigest;
     if (!ReadApoDriverFileSha256(infPath, &infDigest, errorMessage)) return false;
-    if (!SameName(infDigest, expected.infSha256)) {
-        SetError(errorMessage, L"驱动包 INF SHA-256 与事务记录不一致。");
-        return false;
-    }
-
     SP_INF_SIGNER_INFO_W signerInfo{};
     signerInfo.cbSize = sizeof(signerInfo);
     if (!SetupVerifyInfFileW(infPath.c_str(), nullptr, &signerInfo)) {
@@ -217,9 +206,8 @@ bool VerifySignedApoDriverPackage(const std::filesystem::path& infPath,
     }
     const std::filesystem::path signedCatalog(signerInfo.CatalogFile);
     if (signedCatalog.empty() ||
-        (!expected.catalogName.empty() &&
-            !SameName(signedCatalog.filename().native(), expected.catalogName))) {
-        SetError(errorMessage, L"SetupAPI 返回的 CAT 名称与事务记录不一致。");
+        !SameName(signedCatalog.extension().native(), L".cat")) {
+        SetError(errorMessage, L"SetupAPI 返回的 CAT 路径无效。");
         return false;
     }
     std::error_code existsError;
@@ -231,11 +219,47 @@ bool VerifySignedApoDriverPackage(const std::filesystem::path& infPath,
     if (!ReadApoDriverFileSha256(signedCatalog, &catalogDigest, errorMessage)) {
         return false;
     }
-    if (!SameName(catalogDigest, expected.catalogSha256)) {
-        SetError(errorMessage, L"签名 CAT SHA-256 与事务记录不一致。");
+    identity->infName = infPath.filename().native();
+    identity->catalogName = signedCatalog.filename().native();
+    identity->infSha256 = std::move(infDigest);
+    identity->catalogSha256 = std::move(catalogDigest);
+    if (catalogPath != nullptr) *catalogPath = signedCatalog;
+    return true;
+}
+
+bool VerifySignedApoDriverPackage(const std::filesystem::path& infPath,
+    const ApoPnpDriverPackageIdentity& expected,
+    std::filesystem::path* catalogPath,
+    std::wstring* errorMessage) {
+    if (infPath.empty() || expected.infName.empty() ||
+        !SameName(infPath.filename().native(), expected.infName) ||
+        !IsSha256(expected.infSha256) || !IsSha256(expected.catalogSha256) ||
+        (!expected.catalogName.empty() &&
+            (expected.catalogName.find_first_of(L"\\/:") != std::wstring::npos ||
+                !SameName(std::filesystem::path(expected.catalogName).extension().native(),
+                    L".cat")))) {
+        SetError(errorMessage, L"预期驱动包 INF/CAT 名称或 SHA-256 无效。");
         return false;
     }
-    if (catalogPath != nullptr) *catalogPath = signedCatalog;
+
+    ApoPnpDriverPackageIdentity observed;
+    std::filesystem::path observedCatalog;
+    if (!ReadSignedApoDriverPackageIdentity(infPath, &observed,
+            &observedCatalog, errorMessage)) {
+        return false;
+    }
+    if (!SameName(observed.infName, expected.infName) ||
+        !SameName(observed.infSha256, expected.infSha256)) {
+        SetError(errorMessage, L"驱动包 INF 名称或 SHA-256 与事务记录不一致。");
+        return false;
+    }
+    if ((!expected.catalogName.empty() &&
+            !SameName(observed.catalogName, expected.catalogName)) ||
+        !SameName(observed.catalogSha256, expected.catalogSha256)) {
+        SetError(errorMessage, L"签名 CAT 名称或 SHA-256 与事务记录不一致。");
+        return false;
+    }
+    if (catalogPath != nullptr) *catalogPath = observedCatalog;
     return true;
 }
 

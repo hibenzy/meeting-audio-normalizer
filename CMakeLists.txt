@@ -77,6 +77,7 @@ add_library(meeting_audio_system_gain STATIC
     src/audio/win32_apo_driver_package.cpp
     src/audio/win32_apo_install_journal_device_store.cpp
     src/audio/win32_apo_pnp_package_stager.cpp
+    src/audio/win32_apo_pnp_provision_device_store.cpp
     src/audio/system_gain_control.cpp
     src/audio/system_gain_meter.cpp
     src/audio/system_gain_stage.cpp
@@ -84,7 +85,7 @@ add_library(meeting_audio_system_gain STATIC
 
 target_include_directories(meeting_audio_system_gain PUBLIC include)
 target_link_libraries(meeting_audio_system_gain PUBLIC
-    advapi32 bcrypt cfgmgr32 mmdevapi ole32 setupapi uuid
+    advapi32 bcrypt cfgmgr32 mmdevapi newdev ole32 setupapi uuid
 )
 
 if(MSVC)

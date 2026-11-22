@@ -1,5 +1,6 @@
 #include "meeting_audio/apo_pnp_provision_executor.h"
 #include "meeting_audio/win32_apo_pnp_package_stager.h"
+#include "meeting_audio/win32_apo_pnp_provision_device_store.h"
 
 #include <Windows.h>
 
@@ -8,6 +9,7 @@
 #include <iostream>
 #include <string>
 #include <system_error>
+#include <vector>
 
 namespace {
 
@@ -308,13 +310,41 @@ bool TestPackageStagerRejectsMismatchedSourceHash() {
         "source INF hash mismatch must stop before SetupCopyOEMInf");
 }
 
+bool TestCurrentDriverCandidateMustBeUniqueAndExact() {
+    const std::vector<std::wstring> exactCandidate{
+        L"C:\\Windows\\INF\\oem42.inf"};
+    const std::vector<std::wstring> wrongCandidate{
+        L"C:\\Windows\\INF\\oem43.inf"};
+    const std::vector<std::wstring> originalInfCandidate{
+        L"C:\\Windows\\System32\\DriverStore\\FileRepository\\hdaudio.inf_amd64_hash\\hdaudio.inf"};
+    const std::vector<std::wstring> multipleCandidates{
+        L"C:\\Windows\\INF\\oem42.inf",
+        L"C:\\Windows\\INF\\oem43.inf"};
+    return Expect(detail::HasExactCurrentBaseDriverCandidate(exactCandidate,
+                L"C:\\Windows\\INF\\OEM42.INF", L"hdaudio.inf"),
+            "unique current published INF is accepted") &&
+        Expect(!detail::HasExactCurrentBaseDriverCandidate(wrongCandidate,
+                L"C:\\Windows\\INF\\oem42.inf", L"hdaudio.inf"),
+            "different published INF is rejected") &&
+        Expect(detail::HasExactCurrentBaseDriverCandidate(originalInfCandidate,
+                L"C:\\Windows\\INF\\oem42.inf", L"hdaudio.inf"),
+            "current base package original INF is accepted") &&
+        Expect(!detail::HasExactCurrentBaseDriverCandidate(multipleCandidates,
+                L"C:\\Windows\\INF\\oem42.inf", L"hdaudio.inf"),
+            "multiple driver candidates are rejected") &&
+        Expect(!detail::HasExactCurrentBaseDriverCandidate({},
+                L"C:\\Windows\\INF\\oem42.inf", L"hdaudio.inf"),
+            "empty current driver list is rejected");
+}
+
 }  // namespace
 
 int main() {
     const bool passed = TestOrderedExecutionAndDurableIntent() &&
         TestRetryAndRecoveryAfterLostCompletion() &&
         TestUntrustedPackageStopsBeforeApply() &&
-        TestPackageStagerRejectsMismatchedSourceHash();
+        TestPackageStagerRejectsMismatchedSourceHash() &&
+        TestCurrentDriverCandidateMustBeUniqueAndExact();
     if (passed) std::cout << "All APO PnP provisioning executor tests passed.\n";
     return passed ? 0 : 1;
 }
