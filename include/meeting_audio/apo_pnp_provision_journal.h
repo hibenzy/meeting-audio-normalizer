@@ -17,8 +17,10 @@ enum class ApoPnpProvisionPhase : std::uint32_t {
 enum class ApoPnpProvisionOperationKind : std::uint32_t {
     StageExtensionPackage,
     StageComponentPackage,
-    // Semantic step only. The future adapter must prove that the chosen
-    // Windows API applies this extension to the selected parent instance.
+    // Semantic step only. A future adapter must use DiInstallDevice with the
+    // selected parent devnode and the exact base driver package captured in
+    // parentBaseDriverPackage. It must not ask Windows to choose a driver or
+    // install the extension package on all matching devices.
     InstallParentExtension,
 };
 
@@ -84,12 +86,13 @@ struct ApoPnpProvisionOperation {
 // parent. It records package identities before any package staging or parent
 // install operation is allowed to run.
 struct ApoPnpProvisionJournal {
-    std::uint32_t schemaVersion = 1;
+    std::uint32_t schemaVersion = 2;
     std::uint64_t revision = 1;
     std::wstring transactionId;
     std::wstring profile;
     std::wstring parentInstanceId;
     std::uint32_t osBuild = 0;
+    ApoPnpDriverPackageIdentity parentBaseDriverPackage;
     ApoPnpDriverPackageIdentity extensionPackage;
     ApoPnpDriverPackageIdentity componentPackage;
     std::vector<ApoPnpProvisionTarget> targets;
@@ -101,6 +104,9 @@ struct ApoPnpProvisionJournal {
 struct ApoPnpProvisionSnapshot {
     std::wstring parentInstanceId;
     bool parentPresent = false;
+    ApoPnpPackageObservation parentBaseDriverPackage =
+        ApoPnpPackageObservation::Unknown;
+    ApoPnpDriverPackageIdentity observedParentBaseDriverPackage;
     ApoPnpPackageObservation extensionPackage = ApoPnpPackageObservation::Unknown;
     ApoPnpDriverPackageIdentity observedExtensionPackage;
     ApoPnpPackageObservation componentPackage = ApoPnpPackageObservation::Unknown;

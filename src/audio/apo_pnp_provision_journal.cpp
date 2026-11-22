@@ -12,8 +12,8 @@ namespace meeting_audio {
 namespace {
 
 constexpr std::array<std::uint8_t, 8> kFileMagic = {
-    'M', 'A', 'N', 'A', 'P', 'N', 'P', '1'};
-constexpr std::uint32_t kFileVersion = 1;
+    'M', 'A', 'N', 'A', 'P', 'N', 'P', '2'};
+constexpr std::uint32_t kFileVersion = 2;
 constexpr std::size_t kFileHeaderSize = 20;
 constexpr std::size_t kMaxJournalSize = 16 * 1024 * 1024;
 constexpr std::size_t kMaxStringLength = 32767;
@@ -81,6 +81,19 @@ bool ValidPackage(const ApoPnpDriverPackageIdentity& package,
     std::wstring_view expectedInf, std::wstring_view expectedCatalog) {
     return SameName(package.infName, expectedInf) &&
         SameName(package.catalogName, expectedCatalog) &&
+        IsSha256(package.infSha256) && IsSha256(package.catalogSha256);
+}
+
+bool HasSimpleExtension(std::wstring_view fileName, std::wstring_view extension) {
+    return ValidString(fileName, false) &&
+        fileName.find_first_of(L"\\/:") == std::wstring_view::npos &&
+        fileName.size() > extension.size() &&
+        SameName(fileName.substr(fileName.size() - extension.size()), extension);
+}
+
+bool ValidBaseDriverPackage(const ApoPnpDriverPackageIdentity& package) {
+    return HasSimpleExtension(package.infName, L".inf") &&
+        HasSimpleExtension(package.catalogName, L".cat") &&
         IsSha256(package.infSha256) && IsSha256(package.catalogSha256);
 }
 
@@ -249,7 +262,8 @@ bool SerializePayload(const ApoPnpProvisionJournal& journal,
         return false;
     }
     writer.PutU32(journal.osBuild);
-    if (!SerializePackage(&writer, journal.extensionPackage) ||
+    if (!SerializePackage(&writer, journal.parentBaseDriverPackage) ||
+        !SerializePackage(&writer, journal.extensionPackage) ||
         !SerializePackage(&writer, journal.componentPackage)) {
         return false;
     }
@@ -291,6 +305,7 @@ bool DeserializePayload(const std::uint8_t* data, std::size_t size,
         !reader.GetString(&decoded.profile) ||
         !reader.GetString(&decoded.parentInstanceId) ||
         !reader.GetU32(&decoded.osBuild) ||
+        !DeserializePackage(&reader, &decoded.parentBaseDriverPackage) ||
         !DeserializePackage(&reader, &decoded.extensionPackage) ||
         !DeserializePackage(&reader, &decoded.componentPackage) ||
         !reader.GetU32(&targetCount) || targetCount == 0 || targetCount > kMaxTargets) {
@@ -389,11 +404,12 @@ bool ValidateApoPnpProvisionJournal(const ApoPnpProvisionJournal& journal,
         SetError(errorMessage, message);
         return false;
     };
-    if (journal.schemaVersion != 1 || journal.revision == 0 ||
+    if (journal.schemaVersion != 2 || journal.revision == 0 ||
         !ValidString(journal.transactionId, false) ||
         !ValidString(journal.profile, false) ||
         !ValidString(journal.parentInstanceId, false) ||
         !ValidString(journal.lastError) || !ValidProfile(journal) ||
+        !ValidBaseDriverPackage(journal.parentBaseDriverPackage) ||
         !ValidPackage(journal.extensionPackage,
             L"AudioDeviceExtension.inf", L"MeetingAudioNormalizerAudioExtension.cat") ||
         !ValidPackage(journal.componentPackage,
@@ -506,6 +522,11 @@ bool BuildApoPnpProvisionJournal(std::wstring transactionId,
     candidate.profile = std::move(profile);
     candidate.parentInstanceId = std::move(parentInstanceId);
     candidate.osBuild = osBuild;
+    if (current.parentBaseDriverPackage != ApoPnpPackageObservation::ExactTrusted ||
+        !ValidBaseDriverPackage(current.observedParentBaseDriverPackage)) {
+        return fail(L"创建 PnP 事务前必须核实所选父设备当前基础驱动包及其签名身份");
+    }
+    candidate.parentBaseDriverPackage = current.observedParentBaseDriverPackage;
     candidate.extensionPackage = std::move(extensionPackage);
     candidate.componentPackage = std::move(componentPackage);
     candidate.targets = std::move(targets);
@@ -660,6 +681,20 @@ ApoPnpProvisionRecoveryPlan PlanApoPnpProvisionRecovery(
         }
         break;
     case ApoPnpProvisionOperationKind::InstallParentExtension:
+        if (!current.parentPresent) {
+            return result(ApoPnpProvisionRecoveryAction::AwaitingDevice,
+                L"所选音频父设备当前不存在，等待重新枚举");
+        }
+        if (current.parentBaseDriverPackage == ApoPnpPackageObservation::Unknown) {
+            return result(ApoPnpProvisionRecoveryAction::AwaitingSnapshot,
+                L"需要重新读取所选父设备当前基础驱动包");
+        }
+        if (current.parentBaseDriverPackage != ApoPnpPackageObservation::ExactTrusted ||
+            !SamePackageIdentity(current.observedParentBaseDriverPackage,
+                journal.parentBaseDriverPackage)) {
+            return result(ApoPnpProvisionRecoveryAction::Conflict,
+                L"所选父设备的基础驱动包与事务记录不一致或不可信");
+        }
         if (current.extensionPackage != ApoPnpPackageObservation::ExactTrusted ||
             current.componentPackage != ApoPnpPackageObservation::ExactTrusted ||
             !SamePackageIdentity(current.observedExtensionPackage,
@@ -673,10 +708,6 @@ ApoPnpProvisionRecoveryPlan PlanApoPnpProvisionRecovery(
             }
             return result(ApoPnpProvisionRecoveryAction::Conflict,
                 L"父设备安装前两个精确可信的驱动包必须均已暂存");
-        }
-        if (!current.parentPresent) {
-            return result(ApoPnpProvisionRecoveryAction::AwaitingDevice,
-                L"所选音频父设备当前不存在，等待重新枚举");
         }
         if (current.component == ApoPnpComponentObservation::Unknown) {
             return result(ApoPnpProvisionRecoveryAction::AwaitingSnapshot,

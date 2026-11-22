@@ -43,6 +43,15 @@ meeting_audio::ApoPnpDriverPackageIdentity MakeComponentPackage() {
     };
 }
 
+meeting_audio::ApoPnpDriverPackageIdentity MakeParentBaseDriverPackage() {
+    return {
+        L"hdaudio.inf",
+        L"hdaudio.cat",
+        std::wstring(64, L'E'),
+        std::wstring(64, L'F'),
+    };
+}
+
 meeting_audio::ApoPnpProvisionTarget MakeTarget() {
     meeting_audio::ApoPnpProvisionTarget target;
     target.endpointId = kEndpointId;
@@ -58,6 +67,9 @@ meeting_audio::ApoPnpProvisionSnapshot MakeMissingSnapshot() {
     meeting_audio::ApoPnpProvisionSnapshot snapshot;
     snapshot.parentInstanceId = kParentInstanceId;
     snapshot.parentPresent = true;
+    snapshot.parentBaseDriverPackage =
+        meeting_audio::ApoPnpPackageObservation::ExactTrusted;
+    snapshot.observedParentBaseDriverPackage = MakeParentBaseDriverPackage();
     snapshot.extensionPackage = meeting_audio::ApoPnpPackageObservation::Missing;
     snapshot.componentPackage = meeting_audio::ApoPnpPackageObservation::Missing;
     snapshot.component = meeting_audio::ApoPnpComponentObservation::Missing;
@@ -191,6 +203,37 @@ bool TestSnapshotIdentityAndWaitStates() {
             "an exact component that has not started should wait for re-enumeration");
 }
 
+bool TestParentBaseDriverIdentity() {
+    using namespace meeting_audio;
+    auto current = MakeMissingSnapshot();
+    MarkExtensionTrusted(&current);
+    MarkComponentPackageTrusted(&current);
+    ApoPnpProvisionJournal journal;
+    if (!Expect(MakeJournal(current, &journal),
+            "journal must capture the current parent base driver package")) return false;
+
+    current.parentBaseDriverPackage = ApoPnpPackageObservation::Unknown;
+    if (!Expect(PlanApoPnpProvisionRecovery(journal, 2, current).action ==
+            ApoPnpProvisionRecoveryAction::AwaitingSnapshot,
+            "parent installation must wait when its base driver identity is unknown")) return false;
+
+    current.parentBaseDriverPackage = ApoPnpPackageObservation::ExactTrusted;
+    current.observedParentBaseDriverPackage.infSha256[0] = L'A';
+    if (!Expect(PlanApoPnpProvisionRecovery(journal, 2, current).action ==
+            ApoPnpProvisionRecoveryAction::Conflict,
+            "parent installation must reject a changed base driver package")) return false;
+
+    current = MakeMissingSnapshot();
+    current.parentBaseDriverPackage = ApoPnpPackageObservation::Unknown;
+    if (!Expect(!MakeJournal(current, &journal),
+            "journal creation must require a trusted current parent base driver")) return false;
+
+    current = MakeMissingSnapshot();
+    current.observedParentBaseDriverPackage.infName = L"..\\outside.inf";
+    return Expect(!MakeJournal(current, &journal),
+        "journal creation must reject path-bearing base driver INF names");
+}
+
 bool TestConflictAndTargetValidation() {
     using namespace meeting_audio;
     auto current = MakeMissingSnapshot();
@@ -226,8 +269,10 @@ bool TestPersistenceChecksumAndRevision() {
             "load saved PnP journal")) return false;
     if (!Expect(loaded.transactionId == journal.transactionId &&
             loaded.extensionPackage.infSha256 == journal.extensionPackage.infSha256 &&
+            loaded.parentBaseDriverPackage.infSha256 ==
+                journal.parentBaseDriverPackage.infSha256 &&
             loaded.targets.size() == 1 && loaded.operations.size() == 3,
-            "serialized journal should round-trip package and endpoint identity")) return false;
+            "serialized journal should round-trip parent/package and endpoint identity")) return false;
     if (!Expect(!SaveApoPnpProvisionJournal(files.Path(), journal, &error),
             "same or older revision must not overwrite a journal")) return false;
 
@@ -249,6 +294,7 @@ int RunTests() {
     int failures = 0;
     failures += TestOrderedProvisioningAndCrashRecovery() ? 0 : 1;
     failures += TestSnapshotIdentityAndWaitStates() ? 0 : 1;
+    failures += TestParentBaseDriverIdentity() ? 0 : 1;
     failures += TestConflictAndTargetValidation() ? 0 : 1;
     failures += TestPersistenceChecksumAndRevision() ? 0 : 1;
     if (failures == 0) std::cout << "All APO PnP provisioning journal tests passed.\n";
