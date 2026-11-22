@@ -308,20 +308,58 @@ bool CaptureApoEndpointComponentSnapshotFromDevices(std::wstring_view endpointId
             SetError(errorMessage, L"读取音频设备硬件 ID 失败。");
             return false;
         }
+        ApoEndpointPnpAncestorSnapshot ancestor;
+        ancestor.deviceClass = current->deviceClass;
+        ancestor.matchingIds = hardwareIds;
+        for (const auto& id : compatibleIds) {
+            if (std::none_of(ancestor.matchingIds.begin(),
+                    ancestor.matchingIds.end(), [&id](const std::wstring& existing) {
+                        return SameText(existing, id);
+                    })) {
+                ancestor.matchingIds.push_back(id);
+            }
+        }
+        ULONG ancestorStatusFlags = 0;
+        ULONG ancestorProblemNumber = 0;
+        ancestor.started = CM_Get_DevNode_Status(&ancestorStatusFlags,
+            &ancestorProblemNumber, current->info.DevInst, 0) == CR_SUCCESS &&
+            (ancestorStatusFlags & DN_STARTED) != 0;
+        std::wstring ignoredPropertyError;
+        GetDevicePropertyString(deviceInfoSet, &current->info,
+            DEVPKEY_Device_FriendlyName, &ancestor.friendlyName, false,
+            &ignoredPropertyError);
+        ignoredPropertyError.clear();
+        GetDevicePropertyString(deviceInfoSet, &current->info,
+            DEVPKEY_Device_DriverProvider, &ancestor.driverProvider, false,
+            &ignoredPropertyError);
+        ignoredPropertyError.clear();
+        GetDevicePropertyString(deviceInfoSet, &current->info,
+            DEVPKEY_Device_DriverVersion, &ancestor.driverVersion, false,
+            &ignoredPropertyError);
+        ignoredPropertyError.clear();
+        GetDevicePropertyString(deviceInfoSet, &current->info,
+            DEVPKEY_Device_DriverInfPath, &ancestor.publishedInfPath, false,
+            &ignoredPropertyError);
+        snapshot->pnpAncestors.push_back(std::move(ancestor));
+        const auto& capturedAncestor = snapshot->pnpAncestors.back();
         if (ContainsAudioFamilyId(hardwareIds, compatibleIds)) {
             snapshot->supportedAudioParentFound = true;
             if (snapshot->audioParentInstanceId.empty()) {
                 snapshot->audioParentInstanceId = current->instanceId;
-                snapshot->audioParentMatchingIds = hardwareIds;
-                for (const auto& id : compatibleIds) {
-                    if (std::none_of(snapshot->audioParentMatchingIds.begin(),
-                            snapshot->audioParentMatchingIds.end(),
-                            [&id](const std::wstring& existing) {
-                                return SameText(existing, id);
-                            })) {
-                        snapshot->audioParentMatchingIds.push_back(id);
-                    }
-                }
+                snapshot->audioParentMatchingIds = capturedAncestor.matchingIds;
+                ULONG statusFlags = 0;
+                ULONG problemNumber = 0;
+                snapshot->audioParentPresent = true;
+                snapshot->audioParentStarted = CM_Get_DevNode_Status(
+                    &statusFlags, &problemNumber, current->info.DevInst, 0) ==
+                    CR_SUCCESS && (statusFlags & DN_STARTED) != 0;
+                snapshot->audioParentFriendlyName = capturedAncestor.friendlyName;
+                snapshot->audioParentDriverProvider =
+                    capturedAncestor.driverProvider;
+                snapshot->audioParentDriverVersion =
+                    capturedAncestor.driverVersion;
+                snapshot->audioParentPublishedInfPath =
+                    capturedAncestor.publishedInfPath;
             }
         }
         std::wstring parentId;
@@ -378,6 +416,10 @@ bool CaptureApoEndpointComponentSnapshotFromDevices(std::wstring_view endpointId
         component.started = CM_Get_DevNode_Status(&statusFlags, &problemNumber,
             device.info.DevInst, 0) == CR_SUCCESS && (statusFlags & DN_STARTED) != 0;
         component.parentInstanceId = std::move(componentParentInstanceId);
+        std::wstring ignoredProviderError;
+        GetDevicePropertyString(deviceInfoSet, &device.info,
+            DEVPKEY_Device_DriverProvider, &component.driverProvider, false,
+            &ignoredProviderError);
         if (!GetDevicePropertyString(deviceInfoSet,
                 &device.info,
                 DEVPKEY_Device_DriverInfPath, &component.publishedInfPath, true,

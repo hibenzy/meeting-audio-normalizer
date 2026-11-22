@@ -47,6 +47,36 @@ add_executable(meeting_tone_source
     src/tone_source_main.cpp
 )
 
+add_executable(meeting_audio_device_baseline
+    src/device_baseline_main.cpp
+    src/audio/session_manager.cpp
+)
+
+target_include_directories(meeting_audio_device_baseline PRIVATE include)
+
+target_compile_definitions(meeting_audio_device_baseline PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+)
+
+if(MSVC)
+    target_compile_options(meeting_audio_device_baseline PRIVATE /W4 /permissive- /EHsc /utf-8)
+    target_link_options(meeting_audio_device_baseline PRIVATE
+        "/MANIFESTUAC:level='asInvoker' uiAccess='false'")
+endif()
+
+target_link_libraries(meeting_audio_device_baseline PRIVATE
+    meeting_audio_system_gain
+    ole32
+    uuid
+    mmdevapi
+    runtimeobject
+    avrt
+    propsys
+)
+
 target_compile_definitions(meeting_tone_source PRIVATE
     UNICODE
     _UNICODE
@@ -75,6 +105,7 @@ add_library(meeting_audio_system_gain STATIC
     src/audio/apo_install_manager_request.cpp
     src/audio/apo_install_workflow.cpp
     src/audio/apo_install_workflow_store.cpp
+    src/audio/device_baseline_report.cpp
     src/audio/apo_install_preflight.cpp
     src/audio/apo_pnp_provision_journal.cpp
     src/audio/apo_pnp_provision_executor.cpp
@@ -392,6 +423,18 @@ if(BUILD_TESTING)
     endif()
 
     add_test(NAME apo_install_workflow_store_tests COMMAND apo_install_workflow_store_tests)
+
+    add_executable(device_baseline_report_tests
+        tests/device_baseline_report_tests.cpp
+    )
+
+    target_link_libraries(device_baseline_report_tests PRIVATE meeting_audio_system_gain)
+
+    if(MSVC)
+        target_compile_options(device_baseline_report_tests PRIVATE /W4 /permissive- /EHsc)
+    endif()
+
+    add_test(NAME device_baseline_report_tests COMMAND device_baseline_report_tests)
 
     add_executable(apo_install_manager_request_tests
         tests/apo_install_manager_request_tests.cpp

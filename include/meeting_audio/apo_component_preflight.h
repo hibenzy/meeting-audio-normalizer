@@ -29,9 +29,20 @@ struct ApoComponentDeviceSnapshot {
     std::wstring hardwareId;
     std::wstring deviceClass;
     std::wstring publishedInfPath;
+    std::wstring driverProvider;
     std::wstring driverVersion;
     bool parentMatchesEndpointPath = false;
     bool present = false;
+    bool started = false;
+};
+
+struct ApoEndpointPnpAncestorSnapshot {
+    std::wstring deviceClass;
+    std::wstring friendlyName;
+    std::wstring driverProvider;
+    std::wstring driverVersion;
+    std::wstring publishedInfPath;
+    std::vector<std::wstring> matchingIds;
     bool started = false;
 };
 
@@ -40,10 +51,17 @@ struct ApoEndpointComponentSnapshot {
     std::wstring endpointGuid;
     std::wstring endpointInstanceId;
     std::wstring audioParentInstanceId;
+    std::wstring audioParentFriendlyName;
+    std::wstring audioParentDriverProvider;
+    std::wstring audioParentDriverVersion;
+    std::wstring audioParentPublishedInfPath;
     std::vector<std::wstring> audioParentMatchingIds;
+    std::vector<ApoEndpointPnpAncestorSnapshot> pnpAncestors;
     DWORD osBuild = 0;
     bool endpointPresent = false;
     bool supportedAudioParentFound = false;
+    bool audioParentPresent = false;
+    bool audioParentStarted = false;
     std::vector<ApoComponentDeviceSnapshot> components;
 };
 
