@@ -1,0 +1,72 @@
+#include "meeting_audio/apo_install_manager_request.h"
+
+#include <iostream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+bool Expect(bool condition, const char* message) {
+    if (condition) return true;
+    std::cerr << "FAIL: " << message << '\n';
+    return false;
+}
+
+}  // namespace
+
+int main() {
+    using namespace meeting_audio;
+    int failures = 0;
+
+    ApoInstallManagerRequest request;
+    std::wstring error;
+    const std::vector<std::wstring_view> installArguments{
+        L"--install",
+        L"{01234567-89ab-cdef-0123-456789abcdef}",
+        L"{11234567-89AB-CDEF-0123-456789ABCDEF}"};
+    failures += !Expect(ParseApoInstallManagerRequest(
+            installArguments, &request, &error) &&
+            request.action == ApoInstallManagerAction::InstallSelectedEndpoints &&
+            request.endpointGuids.size() == 2 &&
+            request.endpointGuids.front() == L"{01234567-89AB-CDEF-0123-456789ABCDEF}",
+        "install requests accept and canonicalize endpoint GUIDs");
+
+    const std::vector<std::wstring_view> resumeArguments{
+        L"--resume", L"{AAAAAAAA-1111-2222-3333-444444444444}"};
+    failures += !Expect(ParseApoInstallManagerRequest(
+            resumeArguments, &request, &error) &&
+            request.action == ApoInstallManagerAction::ResumeTransaction &&
+            request.transactionId == L"{AAAAAAAA-1111-2222-3333-444444444444}" &&
+            request.endpointGuids.empty(),
+        "resume requests accept exactly one transaction GUID");
+
+    const std::vector<std::wstring_view> duplicateArguments{
+        L"--install",
+        L"{01234567-89AB-CDEF-0123-456789ABCDEF}",
+        L"{01234567-89ab-cdef-0123-456789abcdef}"};
+    failures += !Expect(!ParseApoInstallManagerRequest(
+            duplicateArguments, &request, &error),
+        "install requests reject duplicate endpoint GUIDs case-insensitively");
+
+    const std::vector<std::wstring_view> pathArguments{
+        L"--install", L"C:\\Windows\\System32\\drivers\\audio.inf"};
+    failures += !Expect(!ParseApoInstallManagerRequest(
+            pathArguments, &request, &error),
+        "install requests do not accept caller-controlled paths");
+
+    const std::vector<std::wstring_view> extraResumeArguments{
+        L"--resume", L"{AAAAAAAA-1111-2222-3333-444444444444}",
+        L"C:\\ProgramData"};
+    failures += !Expect(!ParseApoInstallManagerRequest(
+            extraResumeArguments, &request, &error),
+        "resume requests reject extra path or command arguments");
+
+    const std::vector<std::wstring_view> unknownArguments{L"--execute-anything"};
+    failures += !Expect(!ParseApoInstallManagerRequest(
+            unknownArguments, &request, &error),
+        "only the fixed install and resume actions are accepted");
+
+    if (failures == 0) std::cout << "All APO install-manager request tests passed.\n";
+    return failures == 0 ? 0 : 1;
+}

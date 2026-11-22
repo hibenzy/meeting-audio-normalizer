@@ -1,0 +1,29 @@
+#pragma once
+
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace meeting_audio {
+
+enum class ApoInstallManagerAction {
+    InstallSelectedEndpoints,
+    ResumeTransaction,
+};
+
+struct ApoInstallManagerRequest {
+    ApoInstallManagerAction action =
+        ApoInstallManagerAction::InstallSelectedEndpoints;
+    std::vector<std::wstring> endpointGuids;
+    std::wstring transactionId;
+};
+
+// Accepts only endpoint GUIDs or one transaction GUID. The protocol never
+// accepts file paths, package paths, registry paths, or arbitrary commands.
+bool ParseApoInstallManagerRequest(
+    std::span<const std::wstring_view> arguments,
+    ApoInstallManagerRequest* request,
+    std::wstring* errorMessage = nullptr);
+
+}  // namespace meeting_audio

@@ -1,0 +1,620 @@
+#include "meeting_audio/apo_component_preflight.h"
+#include "meeting_audio/apo_install_manager_request.h"
+#include "meeting_audio/apo_install_workflow_store.h"
+#include "meeting_audio/session_manager.h"
+#include "meeting_audio/win32_apo_install_journal_device_store.h"
+#include "meeting_audio/win32_apo_pnp_provision_device_store.h"
+
+#include <Windows.h>
+#include <shellapi.h>
+#include <shlobj.h>
+
+#include <algorithm>
+#include <array>
+#include <filesystem>
+#include <limits>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace meeting_audio;
+
+constexpr int kExitUsage = 2;
+constexpr int kExitBlocked = 3;
+constexpr int kExitCancelled = 4;
+constexpr int kExitPending = 5;
+constexpr int kExitRuntimeValidation = 6;
+constexpr unsigned int kMaximumWorkflowSteps = 512;
+
+struct ManagerResult {
+    int exitCode = kExitBlocked;
+    std::wstring message;
+};
+
+struct PlannedParentTransaction {
+    ApoPnpProvisionJournal journal;
+};
+
+class ScopedCom final {
+public:
+    HRESULT Initialize() {
+        const HRESULT result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        initialized_ = SUCCEEDED(result);
+        return result;
+    }
+
+    ~ScopedCom() {
+        if (initialized_) CoUninitialize();
+    }
+
+private:
+    bool initialized_ = false;
+};
+
+bool SameName(std::wstring_view left, std::wstring_view right) noexcept {
+    if (left.size() != right.size() ||
+        left.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+        return false;
+    }
+    return CompareStringOrdinal(left.data(), static_cast<int>(left.size()),
+        right.data(), static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
+}
+
+bool IsProcessElevated(std::wstring* errorMessage) {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        if (errorMessage != nullptr) *errorMessage = L"无法确认安装管理器的令牌权限。";
+        return false;
+    }
+    TOKEN_ELEVATION elevation{};
+    DWORD returned = 0;
+    const BOOL queried = GetTokenInformation(token, TokenElevation,
+        &elevation, sizeof(elevation), &returned);
+    CloseHandle(token);
+    if (!queried || returned < sizeof(elevation)) {
+        if (errorMessage != nullptr) *errorMessage = L"无法读取管理员提升状态。";
+        return false;
+    }
+    if (elevation.TokenIsElevated == 0) {
+        if (errorMessage != nullptr) *errorMessage = L"安装管理器没有管理员提升权限。";
+        return false;
+    }
+    return true;
+}
+
+bool GetExecutableDirectory(std::filesystem::path* directory,
+    std::wstring* errorMessage) {
+    if (directory == nullptr) return false;
+    std::array<wchar_t, 32768> buffer{};
+    const DWORD length = GetModuleFileNameW(nullptr,
+        buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (length == 0 || length >= buffer.size()) {
+        if (errorMessage != nullptr) *errorMessage = L"无法定位 APO 安装管理器程序目录。";
+        return false;
+    }
+    *directory = std::filesystem::path(buffer.data(), buffer.data() + length)
+        .parent_path();
+    return !directory->empty();
+}
+
+bool GetProgramDataDirectory(std::filesystem::path* directory,
+    std::wstring* errorMessage) {
+    if (directory == nullptr) return false;
+    PWSTR knownFolder = nullptr;
+    const HRESULT result = SHGetKnownFolderPath(FOLDERID_ProgramData,
+        KF_FLAG_DEFAULT, nullptr, &knownFolder);
+    if (FAILED(result) || knownFolder == nullptr) {
+        if (knownFolder != nullptr) CoTaskMemFree(knownFolder);
+        if (errorMessage != nullptr) *errorMessage = L"无法定位 ProgramData。";
+        return false;
+    }
+    *directory = std::filesystem::path(knownFolder) /
+        L"MeetingAudioNormalizerApoTransactions";
+    CoTaskMemFree(knownFolder);
+    return true;
+}
+
+bool ParseEndpointGuidFromId(std::wstring_view endpointId,
+    std::wstring* endpointGuid) {
+    if (endpointGuid == nullptr || endpointId.empty() || endpointId.back() != L'}') {
+        return false;
+    }
+    const std::size_t start = endpointId.rfind(L".{");
+    if (start == std::wstring_view::npos) return false;
+    const std::wstring_view guid = endpointId.substr(start + 1);
+    ApoInstallManagerRequest request;
+    const std::array<std::wstring_view, 2> arguments{L"--resume", guid};
+    if (!ParseApoInstallManagerRequest(arguments, &request) ||
+        request.transactionId.empty()) {
+        return false;
+    }
+    *endpointGuid = std::move(request.transactionId);
+    return true;
+}
+
+bool CreateGuid(std::wstring* value) {
+    if (value == nullptr) return false;
+    GUID guid{};
+    if (FAILED(CoCreateGuid(&guid))) return false;
+    std::array<wchar_t, 40> buffer{};
+    if (StringFromGUID2(guid, buffer.data(),
+            static_cast<int>(buffer.size())) == 0) {
+        return false;
+    }
+    *value = buffer.data();
+    return true;
+}
+
+bool EnumerateRequestedEndpoints(
+    std::span<const std::wstring> requestedGuids,
+    std::vector<AudioEndpointInfo>* selectedEndpoints,
+    std::wstring* errorMessage) {
+    if (selectedEndpoints == nullptr || requestedGuids.empty()) return false;
+    std::vector<AudioEndpointInfo> renderEndpoints;
+    if (!EnumerateRenderEndpoints(&renderEndpoints, errorMessage)) return false;
+
+    std::vector<AudioEndpointInfo> selected;
+    selected.reserve(requestedGuids.size());
+    for (const auto& requestedGuid : requestedGuids) {
+        const AudioEndpointInfo* match = nullptr;
+        for (const auto& endpoint : renderEndpoints) {
+            if ((endpoint.state & DEVICE_STATE_ACTIVE) == 0) continue;
+            std::wstring endpointGuid;
+            if (!ParseEndpointGuidFromId(endpoint.id, &endpointGuid) ||
+                !SameName(endpointGuid, requestedGuid)) {
+                continue;
+            }
+            if (match != nullptr) {
+                if (errorMessage != nullptr) {
+                    *errorMessage = L"端点 GUID 在当前播放设备列表中不唯一。";
+                }
+                return false;
+            }
+            match = &endpoint;
+        }
+        if (match == nullptr) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"请求的播放端点不存在、未启用或已重新枚举。";
+            }
+            return false;
+        }
+        selected.push_back(*match);
+    }
+    *selectedEndpoints = std::move(selected);
+    return true;
+}
+
+const ApoEndpointComponentSnapshot* FindComponentSnapshot(
+    std::span<const ApoEndpointComponentSnapshot> snapshots,
+    std::wstring_view endpointId) {
+    const ApoEndpointComponentSnapshot* match = nullptr;
+    for (const auto& snapshot : snapshots) {
+        if (!SameName(snapshot.endpointId, endpointId)) continue;
+        if (match != nullptr) return nullptr;
+        match = &snapshot;
+    }
+    return match;
+}
+
+bool BuildInstallTransactions(
+    std::span<const std::wstring> requestedGuids,
+    const std::filesystem::path& packageDirectory,
+    std::vector<PlannedParentTransaction>* transactions,
+    std::vector<AudioEndpointInfo>* selectedEndpoints,
+    std::wstring* errorMessage) {
+    if (transactions == nullptr || selectedEndpoints == nullptr ||
+        requestedGuids.empty()) {
+        return false;
+    }
+    std::vector<AudioEndpointInfo> endpoints;
+    if (!EnumerateRequestedEndpoints(requestedGuids, &endpoints, errorMessage)) {
+        return false;
+    }
+    std::vector<std::wstring> endpointIds;
+    endpointIds.reserve(endpoints.size());
+    for (const auto& endpoint : endpoints) endpointIds.push_back(endpoint.id);
+
+    std::vector<ApoEndpointComponentSnapshot> componentSnapshots;
+    if (!CaptureApoEndpointComponentSnapshots(endpointIds,
+            &componentSnapshots, errorMessage)) {
+        return false;
+    }
+    std::vector<ApoPnpProvisionTarget> targets;
+    targets.reserve(endpoints.size());
+    std::uint32_t osBuild = 0;
+    for (std::size_t index = 0; index < endpoints.size(); ++index) {
+        const auto* snapshot = FindComponentSnapshot(componentSnapshots,
+            endpoints[index].id);
+        if (snapshot == nullptr || !snapshot->endpointPresent ||
+            !snapshot->supportedAudioParentFound ||
+            snapshot->endpointInstanceId.empty() ||
+            snapshot->audioParentInstanceId.empty() ||
+            !IsApoInstallParentHardwareIdSupported(
+                snapshot->audioParentMatchingIds)) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"所选播放端点缺少匹配首个已审核硬件 profile 的 PnP 父设备。";
+            }
+            return false;
+        }
+        const auto component = ClassifyApoEndpointComponentSnapshot(*snapshot);
+        if (component.status != ApoComponentPreflightStatus::NotInstalled) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"安装请求只接受尚未安装本产品组件的干净播放端点；修复或恢复需走独立流程。";
+            }
+            return false;
+        }
+        if (osBuild == 0) osBuild = snapshot->osBuild;
+        if (osBuild != snapshot->osBuild) {
+            if (errorMessage != nullptr) *errorMessage = L"当前端点的 Windows build 快照不一致。";
+            return false;
+        }
+        ApoPnpProvisionTarget target;
+        target.endpointId = endpoints[index].id;
+        target.endpointGuid = requestedGuids[index];
+        target.endpointInstanceId = snapshot->endpointInstanceId;
+        target.parentInstanceId = snapshot->audioParentInstanceId;
+        target.renderEndpoint = true;
+        targets.push_back(std::move(target));
+    }
+
+    std::vector<ApoPnpProvisionTargetGroup> groups;
+    if (!GroupApoPnpProvisionTargets(targets, &groups, errorMessage)) return false;
+    std::vector<PlannedParentTransaction> planned;
+    planned.reserve(groups.size());
+    for (const auto& group : groups) {
+        ApoPnpProvisionPreflightResult preflight;
+        if (!CaptureApoPnpProvisionPreflight(group.parentInstanceId, osBuild,
+                group.targets, packageDirectory, &preflight, errorMessage)) {
+            return false;
+        }
+        std::wstring transactionId;
+        if (!CreateGuid(&transactionId)) {
+            if (errorMessage != nullptr) *errorMessage = L"无法创建父设备事务 GUID。";
+            return false;
+        }
+        ApoPnpProvisionJournal journal;
+        const std::wstring profile = osBuild >= 22000
+            ? L"windows-11-x64" : L"windows-10-x64";
+        if (!BuildApoPnpProvisionJournal(std::move(transactionId), profile,
+                group.parentInstanceId, osBuild,
+                preflight.extensionPackage, preflight.componentPackage,
+                group.targets, preflight.endpointFxSnapshots,
+                preflight.snapshot, &journal, errorMessage)) {
+            return false;
+        }
+        planned.push_back({std::move(journal)});
+    }
+    *transactions = std::move(planned);
+    *selectedEndpoints = std::move(endpoints);
+    return true;
+}
+
+std::wstring BuildInstallConfirmation(
+    std::span<const AudioEndpointInfo> endpoints,
+    std::span<const PlannedParentTransaction> transactions) {
+    std::wstring text = L"Meeting Audio Normalizer 将在以下播放设备安装 APO 组件：\n\n";
+    for (const auto& endpoint : endpoints) {
+        text += L"• " + endpoint.friendlyName + L"\n";
+    }
+    text += L"\n将创建 " + std::to_wstring(transactions.size()) +
+        L" 个父设备事务，并可能重新安装对应的当前音频父驱动。";
+    text += L"\n\n此操作只会在每个事务保存写前日志后逐步执行。继续吗？";
+    return text;
+}
+
+bool Confirm(const std::wstring& text, const wchar_t* title) {
+    return MessageBoxW(nullptr, text.c_str(), title,
+        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES;
+}
+
+bool CreateOrLoadStorageDirectory(std::filesystem::path* storageDirectory,
+    std::wstring* errorMessage) {
+    if (!GetProgramDataDirectory(storageDirectory, errorMessage)) return false;
+    return CreateOrVerifyApoInstallWorkflowStorageDirectory(
+        *storageDirectory, errorMessage);
+}
+
+bool SavePreparedTransactions(std::span<const PlannedParentTransaction> transactions,
+    const std::filesystem::path& storageDirectory,
+    std::vector<std::wstring>* transactionIds,
+    std::wstring* errorMessage) {
+    if (transactionIds == nullptr) return false;
+    std::vector<std::wstring> savedIds;
+    savedIds.reserve(transactions.size());
+    for (const auto& transaction : transactions) {
+        std::filesystem::path savedPath;
+        if (!SaveApoInstallWorkflowPnpJournal(storageDirectory,
+                transaction.journal, &savedPath, errorMessage)) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"父设备事务 " + transaction.journal.transactionId +
+                    L" 无法持久化：" + *errorMessage;
+            }
+            *transactionIds = std::move(savedIds);
+            return false;
+        }
+        savedIds.push_back(transaction.journal.transactionId);
+    }
+    *transactionIds = std::move(savedIds);
+    return true;
+}
+
+bool ExistingEndpointJournalsAreUnstarted(
+    const ApoInstallWorkflowJournalSet& journalSet,
+    std::wstring* errorMessage) {
+    for (const auto& stored : journalSet.endpointJournals) {
+        const auto& journal = stored.journal;
+        if (journal.phase != ApoInstallJournalPhase::Prepared ||
+            std::any_of(journal.operations.begin(), journal.operations.end(),
+                [](const ApoInstallJournalOperation& operation) {
+                    return operation.state != ApoInstallJournalOperationState::Planned;
+                })) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"端点事务已开始执行；不会为部分事务补建端点日志。";
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+bool PrepareMissingEndpointJournals(
+    const std::filesystem::path& storageDirectory,
+    ApoInstallWorkflowJournalSet* journalSet,
+    std::wstring* errorMessage) {
+    if (journalSet == nullptr ||
+        journalSet->pnpJournal.phase != ApoPnpProvisionPhase::ComponentReady ||
+        !ExistingEndpointJournalsAreUnstarted(*journalSet, errorMessage)) {
+        return false;
+    }
+    std::vector<std::wstring> missingGuids;
+    for (const auto& target : journalSet->pnpJournal.targets) {
+        const auto found = std::find_if(journalSet->endpointJournals.begin(),
+            journalSet->endpointJournals.end(), [&target](const auto& stored) {
+                return SameName(stored.journal.endpointGuid, target.endpointGuid);
+            });
+        if (found == journalSet->endpointJournals.end()) {
+            missingGuids.push_back(target.endpointGuid);
+        }
+    }
+    if (missingGuids.empty()) return true;
+
+    std::vector<ApoInstallJournalDeviceSnapshot> snapshots;
+    std::vector<ApoEndpointFxSnapshot> endpointFxSnapshots;
+    snapshots.reserve(journalSet->pnpJournal.targets.size());
+    endpointFxSnapshots.reserve(journalSet->pnpJournal.targets.size());
+    for (const auto& target : journalSet->pnpJournal.targets) {
+        Win32ApoInstallJournalDeviceStore deviceStore(target.endpointId);
+        ApoInstallJournalDeviceSnapshot snapshot;
+        if (!deviceStore.Capture(&snapshot, errorMessage)) return false;
+        if (!SameName(snapshot.endpointFx.endpointId, target.endpointId) ||
+            !SameName(snapshot.endpointFx.endpointGuid, target.endpointGuid) ||
+            !SameName(snapshot.endpointInstanceId, target.endpointInstanceId) ||
+            !SameName(snapshot.parentInstanceId, target.parentInstanceId) ||
+            snapshot.osBuild != journalSet->pnpJournal.osBuild) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"组件就绪后的端点、父设备或系统身份与父事务不匹配。";
+            }
+            return false;
+        }
+        endpointFxSnapshots.push_back(snapshot.endpointFx);
+        snapshots.push_back(std::move(snapshot));
+    }
+    if (!AreApoPnpProvisionEndpointFxSnapshotsUnchanged(
+            journalSet->pnpJournal, endpointFxSnapshots, errorMessage)) {
+        return false;
+    }
+
+    for (std::size_t index = 0; index < journalSet->pnpJournal.targets.size(); ++index) {
+        const auto& target = journalSet->pnpJournal.targets[index];
+        const auto found = std::find_if(journalSet->endpointJournals.begin(),
+            journalSet->endpointJournals.end(), [&target](const auto& stored) {
+                return SameName(stored.journal.endpointGuid, target.endpointGuid);
+            });
+        if (found != journalSet->endpointJournals.end()) continue;
+        std::wstring transactionId;
+        if (!CreateGuid(&transactionId)) {
+            if (errorMessage != nullptr) *errorMessage = L"无法创建端点事务 GUID。";
+            return false;
+        }
+        ApoInstallJournal endpointJournal;
+        if (!BuildApoInstallJournalForEndpoint(snapshots[index], transactionId,
+                journalSet->pnpJournal.componentPackage.infSha256,
+                journalSet->pnpJournal.componentPackage.catalogSha256,
+                &endpointJournal, errorMessage)) {
+            return false;
+        }
+        endpointJournal.relatedTransactionId = journalSet->pnpJournal.transactionId;
+        std::filesystem::path savedPath;
+        if (!SaveApoInstallWorkflowEndpointJournal(storageDirectory,
+                journalSet->pnpJournal, endpointJournal, &savedPath, errorMessage)) {
+            return false;
+        }
+    }
+
+    ApoInstallWorkflowJournalSet reloaded;
+    if (!LoadApoInstallWorkflowJournalSet(storageDirectory,
+            journalSet->pnpJournal.transactionId, &reloaded, errorMessage)) {
+        return false;
+    }
+    *journalSet = std::move(reloaded);
+    return journalSet->endpointJournals.size() ==
+        journalSet->pnpJournal.targets.size();
+}
+
+ManagerResult RunTransaction(const std::filesystem::path& storageDirectory,
+    const std::filesystem::path& packageDirectory,
+    const std::wstring& transactionId) {
+    ApoInstallWorkflowJournalSet journalSet;
+    std::wstring error;
+    if (!LoadApoInstallWorkflowJournalSet(storageDirectory, transactionId,
+            &journalSet, &error)) {
+        return {kExitBlocked, L"无法载入受保护事务日志：" + error};
+    }
+
+    for (unsigned int step = 0; step < kMaximumWorkflowSteps; ++step) {
+        Win32ApoPnpProvisionDeviceStore pnpDeviceStore(
+            journalSet.pnpJournal, packageDirectory, packageDirectory);
+        std::vector<std::unique_ptr<Win32ApoInstallJournalDeviceStore>> stores;
+        std::vector<ApoInstallWorkflowEndpointStoreBinding> bindings;
+        stores.reserve(journalSet.endpointJournals.size());
+        bindings.reserve(journalSet.endpointJournals.size());
+        for (const auto& stored : journalSet.endpointJournals) {
+            auto store = std::make_unique<Win32ApoInstallJournalDeviceStore>(
+                stored.journal.endpointId);
+            bindings.push_back({stored.journal.endpointGuid, store.get()});
+            stores.push_back(std::move(store));
+        }
+        const auto result = ExecuteNextApoInstallWorkflowJournalSetStep(
+            &journalSet, pnpDeviceStore, bindings);
+        switch (result.status) {
+        case ApoInstallWorkflowStatus::PnpOperationApplied:
+        case ApoInstallWorkflowStatus::EndpointOperationApplied:
+            continue;
+        case ApoInstallWorkflowStatus::AwaitingEndpointJournals:
+            if (!PrepareMissingEndpointJournals(
+                    storageDirectory, &journalSet, &error)) {
+                return {kExitBlocked, L"无法安全准备端点事务：" + error};
+            }
+            continue;
+        case ApoInstallWorkflowStatus::ReadyForRuntimeValidation:
+            return {kExitRuntimeValidation,
+                L"安装日志已完成；APO 仍待 AudioDG 加载、回调与实际增益验证。\n\n父事务：" +
+                    transactionId};
+        case ApoInstallWorkflowStatus::Pending:
+            return {kExitPending, L"事务已安全暂停，可用 --resume 恢复。\n\n父事务：" +
+                transactionId + L"\n\n" + result.reason};
+        case ApoInstallWorkflowStatus::Blocked:
+            return {kExitBlocked, L"事务已停止，未自动越过冲突或恢复门禁。\n\n父事务：" +
+                transactionId + L"\n\n" + result.reason};
+        }
+    }
+    return {kExitBlocked, L"事务步骤数超过安全上限，已停止。\n\n父事务：" +
+        transactionId};
+}
+
+ManagerResult RunInstallRequest(const ApoInstallManagerRequest& request) {
+    std::wstring error;
+    std::filesystem::path executableDirectory;
+    if (!GetExecutableDirectory(&executableDirectory, &error)) {
+        return {kExitBlocked, error};
+    }
+    const auto packageDirectory = executableDirectory / L"apo-packages";
+    std::vector<PlannedParentTransaction> transactions;
+    std::vector<AudioEndpointInfo> endpoints;
+    if (!BuildInstallTransactions(request.endpointGuids, packageDirectory,
+            &transactions, &endpoints, &error)) {
+        return {kExitBlocked, L"只读安装预检拒绝了请求；设备和注册表未修改。\n\n" + error};
+    }
+    if (!Confirm(BuildInstallConfirmation(endpoints, transactions),
+            L"Meeting Audio Normalizer APO 安装")) {
+        return {kExitCancelled, L"用户取消了 APO 安装请求。"};
+    }
+
+    std::filesystem::path storageDirectory;
+    if (!CreateOrLoadStorageDirectory(&storageDirectory, &error)) {
+        return {kExitBlocked, L"无法建立或核验受保护事务目录；尚未执行设备操作。\n\n" + error};
+    }
+    std::vector<std::wstring> transactionIds;
+    if (!SavePreparedTransactions(transactions, storageDirectory,
+            &transactionIds, &error)) {
+        std::wstring message = L"无法持久化全部父设备事务；尚未执行设备操作。\n\n" + error;
+        for (const auto& id : transactionIds) message += L"\n已保存事务：" + id;
+        return {kExitBlocked, std::move(message)};
+    }
+
+    std::wstring summary;
+    for (const auto& transactionId : transactionIds) {
+        const auto result = RunTransaction(storageDirectory, packageDirectory,
+            transactionId);
+        if (result.exitCode != kExitRuntimeValidation) {
+            if (!summary.empty()) summary += L"\n\n";
+            summary += result.message;
+            return {result.exitCode, std::move(summary)};
+        }
+        if (!summary.empty()) summary += L"\n\n";
+        summary += result.message;
+    }
+    return {kExitRuntimeValidation, std::move(summary)};
+}
+
+ManagerResult RunResumeRequest(const ApoInstallManagerRequest& request) {
+    std::wstring error;
+    std::filesystem::path executableDirectory;
+    if (!GetExecutableDirectory(&executableDirectory, &error)) {
+        return {kExitBlocked, L"无法定位安装管理器程序目录。\n\n" + error};
+    }
+    if (!Confirm(L"将从受保护事务日志恢复并继续执行已预检的 APO 操作。\n\n父事务：" +
+            request.transactionId + L"\n\n继续吗？",
+            L"Meeting Audio Normalizer APO 恢复")) {
+        return {kExitCancelled, L"用户取消了事务恢复。"};
+    }
+    std::filesystem::path storageDirectory;
+    if (!CreateOrLoadStorageDirectory(&storageDirectory, &error)) {
+        return {kExitBlocked, L"无法核验受保护事务目录。\n\n" + error};
+    }
+    return RunTransaction(storageDirectory,
+        executableDirectory / L"apo-packages", request.transactionId);
+}
+
+ManagerResult RunRequest(const ApoInstallManagerRequest& request) {
+    std::wstring elevationError;
+    if (!IsProcessElevated(&elevationError)) {
+        return {kExitBlocked, elevationError};
+    }
+    if (request.action == ApoInstallManagerAction::InstallSelectedEndpoints) {
+        return RunInstallRequest(request);
+    }
+    return RunResumeRequest(request);
+}
+
+}  // namespace
+
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    int argumentCount = 0;
+    LPWSTR* rawArguments = CommandLineToArgvW(GetCommandLineW(), &argumentCount);
+    if (rawArguments == nullptr) {
+        MessageBoxW(nullptr, L"无法解析安装管理器命令行。", L"APO 安装管理器",
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+        return kExitUsage;
+    }
+    std::vector<std::wstring_view> arguments;
+    if (argumentCount > 1) {
+        arguments.reserve(static_cast<std::size_t>(argumentCount - 1));
+        for (int index = 1; index < argumentCount; ++index) {
+            arguments.emplace_back(rawArguments[index]);
+        }
+    }
+    LocalFree(rawArguments);
+
+    ApoInstallManagerRequest request;
+    std::wstring error;
+    if (!ParseApoInstallManagerRequest(arguments, &request, &error)) {
+        MessageBoxW(nullptr,
+            (error + L"\n\n支持的请求：--install {endpoint-guid} [...] 或 --resume {transaction-guid}")
+                .c_str(),
+            L"APO 安装管理器请求无效",
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+        return kExitUsage;
+    }
+
+    ScopedCom com;
+    const HRESULT initialized = com.Initialize();
+    if (FAILED(initialized)) {
+        MessageBoxW(nullptr, L"无法初始化 Windows 音频设备枚举。",
+            L"APO 安装管理器", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+        return kExitBlocked;
+    }
+    const ManagerResult result = RunRequest(request);
+    const UINT icon = result.exitCode == kExitRuntimeValidation
+        ? MB_ICONINFORMATION
+        : result.exitCode == kExitCancelled ? MB_ICONINFORMATION : MB_ICONERROR;
+    MessageBoxW(nullptr, result.message.c_str(),
+        L"Meeting Audio Normalizer APO 安装管理器",
+        MB_OK | icon | MB_SETFOREGROUND);
+    return result.exitCode;
+}

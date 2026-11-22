@@ -1,0 +1,96 @@
+#include "meeting_audio/apo_install_manager_request.h"
+
+#include <Windows.h>
+
+#include <array>
+#include <limits>
+#include <utility>
+
+namespace meeting_audio {
+namespace {
+
+bool SameName(std::wstring_view left, std::wstring_view right) noexcept {
+    if (left.size() != right.size() ||
+        left.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+        return false;
+    }
+    return CompareStringOrdinal(left.data(), static_cast<int>(left.size()),
+        right.data(), static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
+}
+
+bool ParseCanonicalGuid(std::wstring_view value, std::wstring* canonical) {
+    if (canonical == nullptr || value.size() != 38 || value.front() != L'{' ||
+        value.back() != L'}' || value[9] != L'-' || value[14] != L'-' ||
+        value[19] != L'-' || value[24] != L'-') {
+        return false;
+    }
+    const std::wstring input(value);
+    GUID parsed{};
+    if (FAILED(CLSIDFromString(input.c_str(), &parsed))) return false;
+    std::array<wchar_t, 40> formatted{};
+    if (StringFromGUID2(parsed, formatted.data(),
+            static_cast<int>(formatted.size())) == 0) {
+        return false;
+    }
+    *canonical = formatted.data();
+    return true;
+}
+
+void SetError(std::wstring* errorMessage, const wchar_t* message) {
+    if (errorMessage != nullptr) *errorMessage = message;
+}
+
+}  // namespace
+
+bool ParseApoInstallManagerRequest(
+    std::span<const std::wstring_view> arguments,
+    ApoInstallManagerRequest* request,
+    std::wstring* errorMessage) {
+    if (errorMessage != nullptr) errorMessage->clear();
+    if (request == nullptr || arguments.empty()) {
+        SetError(errorMessage, L"安装管理器请求为空");
+        return false;
+    }
+
+    ApoInstallManagerRequest parsed;
+    if (SameName(arguments.front(), L"--install")) {
+        if (arguments.size() < 2 || arguments.size() > 129) {
+            SetError(errorMessage, L"--install 需要 1 到 128 个播放端点 GUID");
+            return false;
+        }
+        parsed.action = ApoInstallManagerAction::InstallSelectedEndpoints;
+        parsed.endpointGuids.reserve(arguments.size() - 1);
+        for (std::size_t index = 1; index < arguments.size(); ++index) {
+            std::wstring canonical;
+            if (!ParseCanonicalGuid(arguments[index], &canonical)) {
+                SetError(errorMessage, L"--install 参数必须是带大括号的端点 GUID");
+                return false;
+            }
+            for (const auto& existing : parsed.endpointGuids) {
+                if (SameName(existing, canonical)) {
+                    SetError(errorMessage, L"--install 请求包含重复端点 GUID");
+                    return false;
+                }
+            }
+            parsed.endpointGuids.push_back(std::move(canonical));
+        }
+    } else if (SameName(arguments.front(), L"--resume")) {
+        if (arguments.size() != 2) {
+            SetError(errorMessage, L"--resume 只接受一个父事务 GUID");
+            return false;
+        }
+        parsed.action = ApoInstallManagerAction::ResumeTransaction;
+        if (!ParseCanonicalGuid(arguments[1], &parsed.transactionId)) {
+            SetError(errorMessage, L"--resume 参数必须是带大括号的父事务 GUID");
+            return false;
+        }
+    } else {
+        SetError(errorMessage, L"只支持 --install 或 --resume 请求");
+        return false;
+    }
+
+    *request = std::move(parsed);
+    return true;
+}
+
+}  // namespace meeting_audio

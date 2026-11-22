@@ -71,6 +71,7 @@ add_library(meeting_audio_system_gain STATIC
     src/audio/apo_component_preflight.cpp
     src/audio/apo_install_journal.cpp
     src/audio/apo_install_journal_executor.cpp
+    src/audio/apo_install_manager_request.cpp
     src/audio/apo_install_workflow.cpp
     src/audio/apo_install_workflow_store.cpp
     src/audio/apo_install_preflight.cpp
@@ -158,6 +159,37 @@ target_link_libraries(meeting_normalizer_gui PRIVATE
     shell32
     comctl32
     comdlg32
+)
+
+add_executable(meeting_normalizer_apo_manager WIN32
+    src/apo_install_manager_main.cpp
+    src/audio/session_manager.cpp
+)
+
+target_include_directories(meeting_normalizer_apo_manager PRIVATE include)
+
+target_compile_definitions(meeting_normalizer_apo_manager PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+)
+
+if(MSVC)
+    target_compile_options(meeting_normalizer_apo_manager PRIVATE /W4 /permissive- /EHsc /utf-8)
+    target_link_options(meeting_normalizer_apo_manager PRIVATE
+        "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'")
+endif()
+
+target_link_libraries(meeting_normalizer_apo_manager PRIVATE
+    meeting_audio_system_gain
+    ole32
+    uuid
+    mmdevapi
+    runtimeobject
+    avrt
+    propsys
+    shell32
 )
 
 if(BUILD_TESTING)
@@ -358,6 +390,18 @@ if(BUILD_TESTING)
     endif()
 
     add_test(NAME apo_install_workflow_store_tests COMMAND apo_install_workflow_store_tests)
+
+    add_executable(apo_install_manager_request_tests
+        tests/apo_install_manager_request_tests.cpp
+    )
+
+    target_link_libraries(apo_install_manager_request_tests PRIVATE meeting_audio_system_gain)
+
+    if(MSVC)
+        target_compile_options(apo_install_manager_request_tests PRIVATE /W4 /permissive- /EHsc)
+    endif()
+
+    add_test(NAME apo_install_manager_request_tests COMMAND apo_install_manager_request_tests)
 
     find_program(POWERSHELL_EXECUTABLE NAMES pwsh powershell)
     if(POWERSHELL_EXECUTABLE)
