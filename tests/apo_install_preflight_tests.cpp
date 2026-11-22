@@ -90,11 +90,23 @@ int main() {
         L"HDAUDIO\\FUNC_01&VEN_10EC&DEV_0298&SUBSYS_10280774"};
     failures += !Expect(IsApoInstallParentHardwareIdSupported(supportedParentIds),
         "the verified Realtek 0298 subsystem matches the first install profile");
-    const std::vector<std::wstring> genericParentIds{
-        L"HDAUDIO\\FUNC_01", L"INTELAUDIO\\FUNC_01",
-        L"BTHENUM\\{0000110B-0000-1000-8000-00805F9B34FB}"};
-    failures += !Expect(!IsApoInstallParentHardwareIdSupported(genericParentIds),
-        "generic audio families and Bluetooth do not match explicit device profiles");
+    const std::vector<std::wstring> hdaudioCompatibleId{
+        meeting_audio::kApoHdaudioAudioFunctionCompatibleId};
+    failures += !Expect(IsApoInstallParentHardwareIdSupported(hdaudioCompatibleId),
+        "the generic HDAUDIO audio-function compatible ID is an explicit package candidate");
+    const std::vector<std::wstring> intelAudioCompatibleId{
+        meeting_audio::kApoIntelAudioFunctionCompatibleId};
+    failures += !Expect(IsApoInstallParentHardwareIdSupported(intelAudioCompatibleId),
+        "the generic INTELAUDIO function ID is an explicit package candidate");
+    const std::vector<std::wstring> usbAudioCompatibleId{
+        L"USB\\Class_01&SubClass_01&Prot_20",
+        L"USB\\Class_01&SubClass_01"};
+    failures += !Expect(!IsApoInstallParentHardwareIdSupported(usbAudioCompatibleId),
+        "generic USB Audio Class compatible IDs stay blocked until a VID/PID-specific profile exists");
+    const std::vector<std::wstring> bluetoothA2dpCompatibleId{
+        meeting_audio::kApoBluetoothA2dpSinkCompatibleId};
+    failures += !Expect(IsApoInstallParentHardwareIdSupported(bluetoothA2dpCompatibleId),
+        "the Bluetooth A2DP Sink service ID is an explicit package candidate");
     const std::vector<std::wstring> intelDisplayParentIds{
         L"HDAUDIO\\FUNC_01&VEN_8086&DEV_280B&SUBSYS_80860101&REV_1000",
         L"HDAUDIO\\FUNC_01&VEN_8086&DEV_280B&SUBSYS_80860101"};

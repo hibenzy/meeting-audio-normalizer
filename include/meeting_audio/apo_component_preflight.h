@@ -22,6 +22,12 @@ inline constexpr wchar_t kApoIntelDisplayAudioParentHardwareId[] =
     L"HDAUDIO\\FUNC_01&VEN_8086&DEV_280B&SUBSYS_80860101";
 inline constexpr wchar_t kApoNvidiaDisplayAudioParentHardwareId[] =
     L"HDAUDIO\\FUNC_01&VEN_10DE&DEV_0083&SUBSYS_102807C0";
+inline constexpr wchar_t kApoHdaudioAudioFunctionCompatibleId[] =
+    L"HDAUDIO\\FUNC_01";
+inline constexpr wchar_t kApoIntelAudioFunctionCompatibleId[] =
+    L"INTELAUDIO\\FUNC_01";
+inline constexpr wchar_t kApoBluetoothA2dpSinkCompatibleId[] =
+    L"BTHENUM\\{0000110B-0000-1000-8000-00805F9B34FB}";
 
 struct ApoComponentDeviceSnapshot {
     std::wstring instanceId;

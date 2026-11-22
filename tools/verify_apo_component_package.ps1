@@ -29,7 +29,10 @@ Assert-Contains $extension '(?m)^Class\s*=\s*Extension\s*$' 'The device extensio
 $expectedParentHardwareIds = @(
     'HDAUDIO\FUNC_01&VEN_10EC&DEV_0298&SUBSYS_10280774',
     'HDAUDIO\FUNC_01&VEN_8086&DEV_280B&SUBSYS_80860101',
-    'HDAUDIO\FUNC_01&VEN_10DE&DEV_0083&SUBSYS_102807C0'
+    'HDAUDIO\FUNC_01&VEN_10DE&DEV_0083&SUBSYS_102807C0',
+    'HDAUDIO\FUNC_01',
+    'INTELAUDIO\FUNC_01',
+    'BTHENUM\{0000110B-0000-1000-8000-00805F9B34FB}'
 )
 foreach ($hardwareId in $expectedParentHardwareIds) {
     $pattern = '(?m)^%Device\.ExtensionDesc\.[A-Za-z0-9]+%\s*=\s*DeviceExtension_Install,' +
@@ -37,16 +40,16 @@ foreach ($hardwareId in $expectedParentHardwareIds) {
     Assert-Contains $extension $pattern "The package is missing its explicit parent hardware profile: $hardwareId"
 }
 $deviceMatchLines = @($extension -split "`r?`n" | Where-Object { $_ -match '^%Device\..*=\s*[^,]+,[^,]+\s*$' })
-if ($deviceMatchLines.Count -ne 3) {
-    throw 'The extension must declare only the explicitly supported parent hardware IDs.'
+if ($deviceMatchLines.Count -ne 6) {
+    throw 'The extension must declare exactly the explicit known and generic audio-family profiles.'
 }
 Assert-Contains $extension '(?m)^AddComponent\s*=\s*SystemGainApo,,SystemGainApo_Component\s*$' 'The extension must add the product APO child component.'
 Assert-Contains $extension '(?m)^ComponentIDs\s*=\s*VEN_MAN&CID_SYSTEM_GAIN_APO\s*$' 'The extension component ID does not match the APO package.'
 if ($extension -match '(?i)AddInterface|PKEY_CompositeFX_EndpointEffectClsid|HKR,FX\\0|DeviceExtensions\.I\.APO') {
     throw 'The parent-scoped extension must not associate the APO with effects; selected-endpoint FxProperties are applied by the journaled endpoint transaction.'
 }
-if ($extension -match '(?i)INTELAUDIO\\FUNC_01|BTHENUM|HDAUDIO\\FUNC_01(?:\s|$)') {
-    throw 'Generic Intel, Bluetooth, or HDAUDIO matches are not allowed in this profile.'
+if ($extension -match '(?im)^%Device\.ExtensionDesc\.[A-Za-z0-9]+%\s*=\s*DeviceExtension_Install,USB\\Class_') {
+    throw 'The extension must use VID/PID-specific USB profiles; generic USB class IDs fail Inf2Cat signability.'
 }
 
 foreach ($profile in @(

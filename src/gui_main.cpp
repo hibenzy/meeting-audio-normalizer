@@ -1990,8 +1990,8 @@ void GuiApp::ShowApoDeviceSelector() {
                                 }
                                 row.status = preflight.status ==
                                         ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended
-                                    ? L"现有 EFX 将按原序保留并追加 APO（实验性）；等待匹配的签名组件包"
-                                    : L"所选端点效果链可用；等待匹配的签名组件包";
+                                    ? L"现有 EFX 追加路径为实验性；设备包匹配但仍待签名与实机验证"
+                                    : L"设备包配置匹配；仍待签名与实机验证";
                             } else if (componentPreflight.status ==
                                     ApoComponentPreflightStatus::Ready) {
                                 row.status = L"本产品 APO 已关联；仍需运行时回调验证";

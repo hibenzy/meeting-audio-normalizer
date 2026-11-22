@@ -27,6 +27,8 @@ constexpr wchar_t kHdaudioFunctionPrefix[] = L"HDAUDIO\\FUNC_01";
 constexpr wchar_t kIntelAudioFunctionPrefix[] = L"INTELAUDIO\\FUNC_01";
 constexpr wchar_t kBluetoothA2dpPrefix[] =
     L"BTHENUM\\{0000110B-0000-1000-8000-00805F9B34FB}";
+constexpr wchar_t kUsbAudioControlPrefix[] =
+    L"USB\\CLASS_01&SUBCLASS_01";
 
 struct PnpDevice final {
     SP_DEVINFO_DATA info{};
@@ -217,7 +219,8 @@ bool ContainsAudioFamilyId(const std::vector<std::wstring>& hardwareIds,
         return std::any_of(ids.begin(), ids.end(), [](const std::wstring& id) {
             return StartsWithText(id, kHdaudioFunctionPrefix) ||
                 StartsWithText(id, kIntelAudioFunctionPrefix) ||
-                StartsWithText(id, kBluetoothA2dpPrefix);
+                StartsWithText(id, kBluetoothA2dpPrefix) ||
+                StartsWithText(id, kUsbAudioControlPrefix);
         });
     };
     return matches(hardwareIds) || matches(compatibleIds);
@@ -524,7 +527,8 @@ ApoComponentPreflightResult ClassifyApoEndpointComponentSnapshot(
     }
     if (!snapshot.supportedAudioParentFound) {
         result.status = ApoComponentPreflightStatus::UnsupportedAudioFamily;
-        result.reason = L"The endpoint is not under an HDAUDIO, INTELAUDIO, or Bluetooth A2DP device.";
+        result.reason = L"The endpoint is not under a supported HDAUDIO, INTELAUDIO, "
+            L"USB Audio, or Bluetooth A2DP device.";
         return result;
     }
     if (snapshot.components.empty()) {
@@ -591,7 +595,10 @@ bool IsApoInstallParentHardwareIdSupported(
     constexpr std::wstring_view supportedHardwareIds[]{
         kApoRealtek0298ParentHardwareId,
         kApoIntelDisplayAudioParentHardwareId,
-        kApoNvidiaDisplayAudioParentHardwareId};
+        kApoNvidiaDisplayAudioParentHardwareId,
+        kApoHdaudioAudioFunctionCompatibleId,
+        kApoIntelAudioFunctionCompatibleId,
+        kApoBluetoothA2dpSinkCompatibleId};
     return std::any_of(hardwareAndCompatibleIds.begin(),
         hardwareAndCompatibleIds.end(), [&](const std::wstring& id) {
             return std::any_of(std::begin(supportedHardwareIds),
