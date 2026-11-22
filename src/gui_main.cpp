@@ -1,6 +1,7 @@
 #include "meeting_audio/feedback_controller.h"
 #include "meeting_audio/apo_component_preflight.h"
 #include "meeting_audio/apo_install_preflight.h"
+#include "meeting_audio/apo_pnp_provision_journal.h"
 #include "meeting_audio/loopback_capture.h"
 #include "meeting_audio/normalization_engine.h"
 #include "meeting_audio/process_tracker.h"
@@ -28,6 +29,7 @@
 #include <memory>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -114,12 +116,15 @@ using meeting_audio::ApoGlobalRegistrationSnapshot;
 using meeting_audio::ApoGlobalRegistrationStatus;
 using meeting_audio::ApoInstallPreflightResult;
 using meeting_audio::ApoInstallPreflightStatus;
+using meeting_audio::ApoPnpProvisionTarget;
+using meeting_audio::ApoPnpProvisionTargetGroup;
 using meeting_audio::CaptureApoEndpointFxSnapshot;
 using meeting_audio::CaptureApoEndpointComponentSnapshot;
 using meeting_audio::CaptureApoEndpointComponentSnapshots;
 using meeting_audio::ClassifyApoEndpointComponentSnapshot;
 using meeting_audio::ClassifyApoEndpointFxSnapshot;
 using meeting_audio::CanSelectApoEndpointForGain;
+using meeting_audio::GroupApoPnpProvisionTargets;
 using meeting_audio::FeedbackControllerConfig;
 using meeting_audio::LoopbackCapture;
 using meeting_audio::NormalizationEngine;
@@ -136,6 +141,7 @@ using meeting_audio::VoiceBandSettings;
 
 struct ApoDeviceSelectorRow {
     AudioEndpointInfo endpoint;
+    std::optional<ApoPnpProvisionTarget> provisioningTarget;
     ApoInstallPreflightStatus preflightStatus =
         ApoInstallPreflightStatus::InvalidFxProperties;
     std::wstring status;
@@ -1917,6 +1923,22 @@ void GuiApp::ShowApoDeviceSelector() {
                             row.selectable = true;
                             if (preflight.status ==
                                     ApoInstallPreflightStatus::ReadyForPackage) {
+                                const auto& endpointSnapshot =
+                                    componentSnapshots[componentIndex->second];
+                                if (endpointSnapshot.endpointPresent &&
+                                    endpointSnapshot.supportedAudioParentFound &&
+                                    !endpointSnapshot.endpointInstanceId.empty() &&
+                                    !endpointSnapshot.audioParentInstanceId.empty()) {
+                                    ApoPnpProvisionTarget target;
+                                    target.endpointId = row.endpoint.id;
+                                    target.endpointGuid = endpointSnapshot.endpointGuid;
+                                    target.endpointInstanceId =
+                                        endpointSnapshot.endpointInstanceId;
+                                    target.parentInstanceId =
+                                        endpointSnapshot.audioParentInstanceId;
+                                    target.renderEndpoint = true;
+                                    row.provisioningTarget = std::move(target);
+                                }
                                 row.status = L"所选端点效果链可用；等待匹配的签名组件包";
                             } else if (componentPreflight.status ==
                                     ApoComponentPreflightStatus::Ready) {
@@ -1960,6 +1982,22 @@ void GuiApp::ShowApoDeviceSelector() {
         return;
     }
 
+    std::vector<ApoPnpProvisionTarget> provisioningTargets;
+    for (const auto& row : context.rows) {
+        if (row.provisioningTarget != std::nullopt &&
+            std::find(context.selections.begin(), context.selections.end(),
+                row.endpoint.id) != context.selections.end()) {
+            provisioningTargets.push_back(*row.provisioningTarget);
+        }
+    }
+    std::vector<ApoPnpProvisionTargetGroup> provisioningGroups;
+    if (!provisioningTargets.empty() &&
+        !GroupApoPnpProvisionTargets(
+            provisioningTargets, &provisioningGroups, &error)) {
+        SetStatus(L"无法构造所选 APO 设备的事务分组：" + error);
+        return;
+    }
+
     const auto path = SettingsFilePath();
     meeting_audio::Preset settings;
     if (std::filesystem::exists(path)) {
@@ -1980,8 +2018,9 @@ void GuiApp::ShowApoDeviceSelector() {
     RefreshApoPreflightStatus(true);
     ApplyRuntimeSliderChanges();
     SetStatus(std::format(
-        L"已保存 {} 个播放设备的 APO 选择；当前版本不会安装或更改设备。",
-        apoSelectedRenderEndpointIds_.size()));
+        L"已保存 {} 个播放设备选择；{} 个可预检安装目标分为 {} 个父设备事务。当前版本不会安装或更改设备。",
+        apoSelectedRenderEndpointIds_.size(), provisioningTargets.size(),
+        provisioningGroups.size()));
 }
 
 void GuiApp::RefreshTargets(bool announce) {

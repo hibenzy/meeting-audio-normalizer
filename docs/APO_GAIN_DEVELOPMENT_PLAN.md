@@ -161,3 +161,5 @@ Release GUI 的只读检查关联到当前 Realtek 默认端点及受支持音�
 2026-11-22 为多设备安装事务增加 `GroupApoPnpProvisionTargets`：按音频父设备实例 ID（不区分大小写）将选定播放端点分组，同一父设备下的端点共用一个 PnP provisioning journal，不同父设备分开处理；缺失身份、重复端点、捕获端点和无效 GUID 会拒绝整组输入。离线用例覆盖两个端点共享父设备、跨父设备拆组、重复项及捕获端点拒绝。Visual Studio x64 Debug 全量构建成功，CTest `16/16`；Release 重建 provisioning library 与聚焦测试，完整 CTest `16/16`。本切片只生成内存规划结果，没有接入 GUI、暂存驱动、安装设备或写注册表。
 
 闭环核对：当前 GUI 每轮先读取所选播放设备上的会议会话音量，再把这些实读值交给 `NormalizationEngine::Process`；只有全部活动且未静音的目标会话都已读到会话上限（标量至少 `0.999`，界面显示为 100%）、反馈仍有持续缺口并通过稳定观察门槛，控制器才授权 APO 增益。会话写入没有生效、仅部分会话到顶或无活动可测会话时维持 0 dB。已有 `TestApoCompensationWaitsForSessionVolumeReadback` 覆盖写入后仍未读到上限时不得补偿。此轮只核对现有实现，没有改动运行闭环。
+
+2026-11-22 将父设备分组接入 APO 设备选择器：对已选、效果链干净且组件包目标受支持的活动播放端点，保存后显示待安装端点数和按父设备分组数；旧 R6、其他未验证效果链、未枚举设备不计为可安装目标。Debug 与独立 Release 构建成功，Debug/Release CTest 均 `16/16`，Release CLI `self-test` 通过。新 Release GUI 已编译，但交互验收未完成：旧 `build-vs/Release` 进程仍在运行且没有可访问窗口，GUI 自动化启动新副本时未收到窗口就绪事件。该 UI 仍只保存选择和报告分组，不安装或改动设备；没有进行系统写入。
