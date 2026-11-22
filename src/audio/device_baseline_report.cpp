@@ -74,7 +74,17 @@ std::string SerializeDeviceBaselineReportJson(
     AppendNumber(&json, report.osBuild);
     json.append(L",\n    \"architecture\": ");
     AppendString(&json, report.architecture);
-    json.append(L"\n  },\n  \"endpoints\": [");
+    json.append(L"\n  },\n  \"audio_policy\": {\"snapshot_available\": ");
+    json.append(report.audioPolicySnapshotAvailable ? L"true" : L"false");
+    json.append(L", \"disable_protected_audio_dg\": ");
+    if (report.disableProtectedAudioDgPresent) {
+        AppendNumber(&json, report.disableProtectedAudioDgValue);
+    } else {
+        json.append(L"null");
+    }
+    json.append(L", \"read_error\": ");
+    AppendNumber(&json, report.audioPolicyError);
+    json.append(L"},\n  \"endpoints\": [");
 
     for (std::size_t index = 0; index < report.endpoints.size(); ++index) {
         const auto& endpoint = report.endpoints[index];

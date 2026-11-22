@@ -1,6 +1,6 @@
 # 会话音量到顶后的 APO 增益与播放设备选择
 
-**当前进度（2026-11-23）**　目标是在不同配置的 Windows 10 和 Windows 11 电脑上，按播放端点启用会话音量到顶后的增益。设备选择器、两级控制、APO DLL、提权安装管理器和安装事务已进入开发分支。主控制与 3 秒目标电平检测在旧版系统上均可回退到所选端点混音；混音来源无法确认时暂停控制、保持 APO 为 0 dB 或使检测结果无效。已生成并核验 Win10 x64、Win11 x64 两套本地测试签名制品。当前安装器的 SetupAPI 签名预检仍会拒绝这批制品。扩展 INF 现有三个从本机 Windows 10 清单取得的精确硬件匹配候选，但其驱动组合与实机效果尚未验收。已有测试机的旧 R6 效果链待核实，M0 安装就绪为 `INCONCLUSIVE`，两代系统的实机安装、增益和恢复均为 `NOT_RUN`。[解除阻塞和跨机验收方案](#apo-cross-windows-plan)
+**当前进度（2026-11-23）**　目标是在不同配置的 Windows 10 和 Windows 11 电脑上，按播放端点启用会话音量到顶后的增益。设备选择器、两级控制、APO DLL、提权安装管理器和安装事务已进入开发分支。主控制与 3 秒目标电平检测在旧版系统上均可回退到所选端点混音；混音来源无法确认时暂停控制、保持 APO 为 0 dB 或使检测结果无效。已生成并核验 Win10 x64、Win11 x64 两套本地测试签名制品。当前安装器的 SetupAPI 签名预检仍会拒绝这批制品。扩展 INF 现有三个从本机 Windows 10 清单取得的精确硬件匹配候选，但其驱动组合与实机效果尚未验收。基线工具 schema 2 会采集只读的 `DisableProtectedAudioDG` DWORD，区分值缺失、读取失败和明确配置。已有测试机的旧 R6 效果链待核实，M0 安装就绪为 `INCONCLUSIVE`，两代系统的实机安装、增益和恢复均为 `NOT_RUN`。[解除阻塞和跨机验收方案](#apo-cross-windows-plan)
 
 方案始于 2026-11-21，基于 GitHub `v1.0.0`（`d901ae4`），工作分支为 `codex/apo-device-gain-plan`。本文中的增益、时间和测量容差为首轮验收建议值。
 
@@ -256,3 +256,5 @@ Release GUI 的只读检查关联到当前 Realtek 默认端点及受支持音�
 2026-11-23 补充旧版兼容模式目标电平检测：当进程回环不可用时，检测器改用当前选择端点的混音，但需复核目标映像、PID 创建时间、进程树、目标活动会话和其他活动会话；100 ms 轮询中任何身份或会话门禁失效都会中止检测且不标记结果有效。Debug/Release 全量构建通过，CTest 各 21/21，Release CLI self-test 通过。该探测回退仍未在 Win10 19044 实机进行音频验证。
 
 2026-11-23 基于当前提交 `0b0ac07d97cc705cf01b03f423e01411f6a253db` 刷新 Win10/Win11 x64 本地 TEST_ONLY 包，替换此前与 Release 输出哈希不一致的 APO DLL，并重新生成、签署对应 CAT。WDK `10.0.26100.0` 的两种 INF 规则验证及 `Inf2Cat` 均通过；管理器、APO DLL、两份 CAT 在签名机经 SignTool `/pa` 验签通过，扩展 INF、组件 INF 和 DLL 的 CAT 成员核对通过。逐项比较 ZIP 内载荷与 `SIGNING-REPORT.json` 的 SHA-256，全部一致：Win10 `4CA407BAC71DA3EF28562E5A78BCAD0B168FD418AE5AA9399C6B0911708C97D7`，Win11 `9C22C295CCC4A655FA3FE9A22D277690C70A67C3A379187E94015305BD29F938`。报告与包位于本地 `build-vs-verify/apo-test-signed/0b0ac07-TEST_ONLY-20261123/`，仅含公开证书，不含私钥。四个 INF（每个系统包两个）在本机 Windows 10 build `19044.7846` 的只读 `SetupVerifyInfFileW` 检查均返回 `0xE0000241`，管理器按安全门禁拒绝暂存；未导入证书、启用 TESTSIGNING、触发 UAC、安装/暂存驱动或改动设备。物理安装、AudioDG 加载、独立输出增益、恢复及 Windows 11 实机验证仍为 `NOT_RUN`。新增其他 Windows 10 配置或 Windows 11 适配范围前，仍需对应机器的基线报告和后续分层验收。
+
+2026-11-23 将只读设备基线报告升级为 schema 2，采集 HKLM 音频策略 `DisableProtectedAudioDG` 的 DWORD 值；键/值缺失表示未配置，读取错误以 Win32 状态码呈现，不把缺失误报为零。新增序列化回归覆盖值为 1 和值缺失两种情况。该字段供对照不同 Windows 10/11 机器上的 APO 加载策略，不会修改策略，也不放宽当前硬件白名单。当前测试机读得值为 `1`，build `19044`、x64、31 个端点；其他机器仍需各自运行并提交实际报告后纳入支持矩阵。跨机采集包 `build-vs-verify/MeetingAudioNormalizer-DeviceBaseline-schema2-20261123-win-x64.zip` 的 SHA-256 为 `98FE45A77082C83851B0E3144DA88203612C7812AE4CBC60981F712BDFFB8BE6`。

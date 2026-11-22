@@ -15,6 +15,9 @@ bool TestPseudonymizedUtf8Report() {
     meeting_audio::DeviceBaselineReport report;
     report.osBuild = 19044;
     report.architecture = L"x64";
+    report.audioPolicySnapshotAvailable = true;
+    report.disableProtectedAudioDgPresent = true;
+    report.disableProtectedAudioDgValue = 1;
     meeting_audio::DeviceBaselineEndpoint endpoint;
     endpoint.alias = L"P01";
     endpoint.direction = L"playback";
@@ -51,8 +54,11 @@ bool TestPseudonymizedUtf8Report() {
     const std::string json =
         meeting_audio::SerializeDeviceBaselineReportJson(report);
     return Expect(!json.empty(), "serialize the baseline to UTF-8") &&
-        Expect(json.starts_with("{\n  \"schema_version\": 1"),
+        Expect(json.starts_with("{\n  \"schema_version\": 2"),
             "write the versioned JSON envelope") &&
+        Expect(json.find("\"audio_policy\": {\"snapshot_available\": true, \"disable_protected_audio_dg\": 1, \"read_error\": 0}") !=
+                std::string::npos,
+            "include the readable AudioDG policy value") &&
         Expect(json.find("\"friendly_name\": \"Meeting \\\"Headset\\\"\\nSecond line\"") !=
                 std::string::npos,
             "escape quotes and line breaks") &&
@@ -73,8 +79,19 @@ bool TestPseudonymizedUtf8Report() {
             "keep local endpoint, PnP, container, and transaction identifiers out of the export");
 }
 
+bool TestMissingAudioPolicyValueIsDistinct() {
+    meeting_audio::DeviceBaselineReport report;
+    report.audioPolicySnapshotAvailable = true;
+    const std::string json =
+        meeting_audio::SerializeDeviceBaselineReportJson(report);
+    return Expect(json.find("\"audio_policy\": {\"snapshot_available\": true, \"disable_protected_audio_dg\": null, \"read_error\": 0}") !=
+            std::string::npos,
+        "distinguish an absent policy value from DWORD zero");
+}
+
 }  // namespace
 
 int main() {
-    return TestPseudonymizedUtf8Report() ? 0 : 1;
+    return TestPseudonymizedUtf8Report() &&
+        TestMissingAudioPolicyValueIsDistinct() ? 0 : 1;
 }

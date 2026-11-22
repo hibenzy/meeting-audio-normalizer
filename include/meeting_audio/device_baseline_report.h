@@ -71,9 +71,13 @@ struct DeviceBaselineEndpoint {
 };
 
 struct DeviceBaselineReport {
-    std::uint32_t schemaVersion = 1;
+    std::uint32_t schemaVersion = 2;
     std::uint32_t osBuild = 0;
     std::wstring architecture;
+    bool audioPolicySnapshotAvailable = false;
+    bool disableProtectedAudioDgPresent = false;
+    std::uint32_t disableProtectedAudioDgValue = 0;
+    std::uint32_t audioPolicyError = 0;
     std::vector<DeviceBaselineEndpoint> endpoints;
     std::vector<std::wstring> warnings;
 };

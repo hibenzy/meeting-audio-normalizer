@@ -83,6 +83,51 @@ bool ReadWindowsBuild(std::uint32_t* build) {
     return true;
 }
 
+bool ReadAudioPolicy(DeviceBaselineReport* report) {
+    if (report == nullptr) return false;
+
+    HKEY audioPolicyKey = nullptr;
+    constexpr wchar_t kAudioPolicyKey[] =
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Audio";
+    const LSTATUS openStatus = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+        kAudioPolicyKey, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+        &audioPolicyKey);
+    if (openStatus == ERROR_FILE_NOT_FOUND) {
+        report->audioPolicySnapshotAvailable = true;
+        return true;
+    }
+    if (openStatus != ERROR_SUCCESS) {
+        report->audioPolicyError = static_cast<std::uint32_t>(openStatus);
+        return false;
+    }
+
+    DWORD value = 0;
+    DWORD valueSize = sizeof(value);
+    DWORD valueType = 0;
+    const LSTATUS queryStatus = RegQueryValueExW(audioPolicyKey,
+        L"DisableProtectedAudioDG", nullptr, &valueType,
+        reinterpret_cast<BYTE*>(&value), &valueSize);
+    RegCloseKey(audioPolicyKey);
+
+    if (queryStatus == ERROR_FILE_NOT_FOUND) {
+        report->audioPolicySnapshotAvailable = true;
+        return true;
+    }
+    if (queryStatus != ERROR_SUCCESS) {
+        report->audioPolicyError = static_cast<std::uint32_t>(queryStatus);
+        return false;
+    }
+    if (valueType != REG_DWORD || valueSize != sizeof(value)) {
+        report->audioPolicyError = ERROR_DATATYPE_MISMATCH;
+        return false;
+    }
+
+    report->audioPolicySnapshotAvailable = true;
+    report->disableProtectedAudioDgPresent = true;
+    report->disableProtectedAudioDgValue = value;
+    return true;
+}
+
 void ReadMixFormat(IAudioClient* audioClient,
     meeting_audio::DeviceBaselineAudioFormat* format) {
     if (audioClient == nullptr || format == nullptr) return;
@@ -247,6 +292,10 @@ int ExportBaseline(const std::filesystem::path& outputPath) {
     report.architecture = ArchitectureName(systemInfo.wProcessorArchitecture);
     if (!ReadWindowsBuild(&report.osBuild)) {
         report.warnings.push_back(L"Windows build could not be read.");
+    }
+    if (!ReadAudioPolicy(&report)) {
+        report.warnings.push_back(
+            L"Audio policy could not be read; see audio_policy.read_error.");
     }
 
     std::vector<AudioEndpointInfo> endpoints;
