@@ -511,9 +511,33 @@ bool TestPnpProvisionRequiresCleanEndpointEffectChains() {
         "empty endpoint effect-chain set is not accepted");
 }
 
+int VerifySignedInfReadOnly(const char* infPath) {
+    if (infPath == nullptr || *infPath == '\0') return 2;
+    ApoPnpDriverPackageIdentity identity;
+    std::filesystem::path catalogPath;
+    std::wstring error;
+    if (!ReadSignedApoDriverPackageIdentity(std::filesystem::path(infPath),
+            &identity, &catalogPath, &error)) {
+        std::wcerr << L"FAIL: " << error << L'\n';
+        return 1;
+    }
+    std::wcout << L"Verified signed INF: " << identity.infName << L'\n'
+               << L"Catalog: " << catalogPath.native() << L'\n'
+               << L"INF SHA-256: " << identity.infSha256 << L'\n'
+               << L"CAT SHA-256: " << identity.catalogSha256 << L'\n';
+    return 0;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char* argv[]) {
+    if (argc == 3 && std::string(argv[1]) == "--verify-signed-inf") {
+        return VerifySignedInfReadOnly(argv[2]);
+    }
+    if (argc != 1) {
+        std::cerr << "Usage: apo_pnp_provision_executor_tests [--verify-signed-inf <path>]\n";
+        return 2;
+    }
     const bool passed = TestSetupVerifyInfSignatureResultClassification() &&
         TestOrderedExecutionAndDurableIntent() &&
         TestRetryAndRecoveryAfterLostCompletion() &&
