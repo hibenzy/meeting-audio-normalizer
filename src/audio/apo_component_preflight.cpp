@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <utility>
@@ -545,9 +546,16 @@ bool CanSelectApoEndpointForGain(ApoInstallPreflightStatus endpointStatus,
 
 bool IsApoInstallParentHardwareIdSupported(
     std::span<const std::wstring> hardwareAndCompatibleIds) noexcept {
+    constexpr std::wstring_view supportedHardwareIds[]{
+        kApoRealtek0298ParentHardwareId,
+        kApoIntelDisplayAudioParentHardwareId,
+        kApoNvidiaDisplayAudioParentHardwareId};
     return std::any_of(hardwareAndCompatibleIds.begin(),
-        hardwareAndCompatibleIds.end(), [](const std::wstring& id) {
-            return SameText(id, kApoInitialSupportedParentHardwareId);
+        hardwareAndCompatibleIds.end(), [&](const std::wstring& id) {
+            return std::any_of(std::begin(supportedHardwareIds),
+                std::end(supportedHardwareIds), [&id](std::wstring_view supported) {
+                    return SameText(id, supported);
+                });
         });
 }
 

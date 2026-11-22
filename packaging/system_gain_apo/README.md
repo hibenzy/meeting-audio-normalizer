@@ -7,10 +7,12 @@ Windows 10 uses `Class=SoftwareComponent`; Windows 11 21H2 and later uses
 extension INF adds the componentized CLSID to the Composite EFX list; that CLSID
 is intentionally distinct from the legacy machine-wide APO CLSID.
 
-`AudioDeviceExtension.inf` adds that component to candidate HDAUDIO,
-INTELAUDIO, and Bluetooth A2DP audio families. Those compatible IDs identify
-candidates; they do not mean that every vendor driver or endpoint has passed
-runtime testing. The extension installs the APO component under the matching
+`AudioDeviceExtension.inf` contains three exact HDAUDIO parent profiles
+observed on the Windows 10 19044 test computer: Realtek 0298 subsystem
+10280774, Intel Display Audio 280B subsystem 80860101, and NVIDIA High
+Definition Audio 0083 subsystem 102807C0. They are candidate package matches.
+They do not mean those devices, driver versions, or Windows 11 have passed
+runtime testing. The extension installs the APO component under a matching
 audio parent but does not attach it to the parent's shared effect interfaces.
 The selected playback endpoint is associated later through its own MMDevice
 `FxProperties` transaction, so sibling render/capture endpoints are not

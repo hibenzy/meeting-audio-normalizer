@@ -16,8 +16,12 @@ inline constexpr wchar_t kSystemGainApoComponentHardwareId[] =
 inline constexpr wchar_t kSystemGainApoComponentInfName[] =
     L"MeetingAudioNormalizerSystemGainAPO.inf";
 inline constexpr wchar_t kSystemGainApoComponentDriverVersion[] = L"1.0.0.0";
-inline constexpr wchar_t kApoInitialSupportedParentHardwareId[] =
+inline constexpr wchar_t kApoRealtek0298ParentHardwareId[] =
     L"HDAUDIO\\FUNC_01&VEN_10EC&DEV_0298&SUBSYS_10280774";
+inline constexpr wchar_t kApoIntelDisplayAudioParentHardwareId[] =
+    L"HDAUDIO\\FUNC_01&VEN_8086&DEV_280B&SUBSYS_80860101";
+inline constexpr wchar_t kApoNvidiaDisplayAudioParentHardwareId[] =
+    L"HDAUDIO\\FUNC_01&VEN_10DE&DEV_0083&SUBSYS_102807C0";
 
 struct ApoComponentDeviceSnapshot {
     std::wstring instanceId;

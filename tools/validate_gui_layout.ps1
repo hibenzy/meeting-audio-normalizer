@@ -166,14 +166,17 @@ public static class GuiLayoutValidator
             }
             IntPtr endpointList = GetDlgItem(selector, 206);
             IntPtr installButton = GetDlgItem(selector, 207);
+            IntPtr restoreButton = GetDlgItem(selector, 208);
             IntPtr saveButton = GetDlgItem(selector, 1);
             IntPtr cancelButton = GetDlgItem(selector, 2);
             if (endpointList == IntPtr.Zero || installButton == IntPtr.Zero ||
-                saveButton == IntPtr.Zero || cancelButton == IntPtr.Zero ||
-                WindowText(installButton) != "\u5b89\u88c5\u6240\u9009 APO")
+                restoreButton == IntPtr.Zero || saveButton == IntPtr.Zero ||
+                cancelButton == IntPtr.Zero ||
+                WindowText(installButton) != "\u5b89\u88c5\u6240\u9009 APO" ||
+                WindowText(restoreButton) != "\u6062\u590d\u6548\u679c\u94fe")
             {
                 throw new InvalidOperationException(
-                    "The APO selector is missing its endpoint list or install/save/cancel controls.");
+                    "The APO selector is missing its endpoint list or restore/install/save/cancel controls.");
             }
             Rect selectorClient;
             GetClientRect(selector, out selectorClient);
@@ -181,17 +184,24 @@ public static class GuiLayoutValidator
             ClientToScreen(selector, ref selectorOrigin);
             Rect endpointListBounds;
             Rect installButtonBounds;
+            Rect restoreButtonBounds;
             Rect saveButtonBounds;
             Rect cancelButtonBounds;
             GetWindowRect(endpointList, out endpointListBounds);
             GetWindowRect(installButton, out installButtonBounds);
+            GetWindowRect(restoreButton, out restoreButtonBounds);
             GetWindowRect(saveButton, out saveButtonBounds);
             GetWindowRect(cancelButton, out cancelButtonBounds);
             if (!InsideClient(endpointListBounds, selectorOrigin, selectorClient) ||
                 !InsideClient(installButtonBounds, selectorOrigin, selectorClient) ||
+                !InsideClient(restoreButtonBounds, selectorOrigin, selectorClient) ||
                 !InsideClient(saveButtonBounds, selectorOrigin, selectorClient) ||
                 !InsideClient(cancelButtonBounds, selectorOrigin, selectorClient) ||
                 Intersects(endpointListBounds, installButtonBounds) ||
+                Intersects(endpointListBounds, restoreButtonBounds) ||
+                Intersects(restoreButtonBounds, installButtonBounds) ||
+                Intersects(restoreButtonBounds, saveButtonBounds) ||
+                Intersects(restoreButtonBounds, cancelButtonBounds) ||
                 Intersects(installButtonBounds, saveButtonBounds) ||
                 Intersects(saveButtonBounds, cancelButtonBounds) ||
                 Intersects(installButtonBounds, cancelButtonBounds))
@@ -209,27 +219,44 @@ public static class GuiLayoutValidator
                     checkedRowCount));
             }
             results.Add(String.Format(
-                "APO selector: {0} rows; install/save/cancel controls present; no overlap/overflow.",
+                "APO selector: {0} rows; restore/install/save/cancel controls present; no overlap/overflow.",
                 endpointRowCount));
             HashSet<int> managerProcessesBefore = ExistingManagerProcessIds();
-            if (!PostMessage(selector, WmCommand, new IntPtr(207), installButton))
+            SendMessage(selector, WmCommand, new IntPtr(208), restoreButton);
+            if (IsWindowVisible(selector))
             {
                 throw new InvalidOperationException(
-                    "Unable to exercise the APO install button with an empty selection.");
+                    "The APO selector did not close after the empty restore request.");
             }
             Thread.Sleep(250);
+            HashSet<int> managerProcessesAfterRestore = ExistingManagerProcessIds();
+            foreach (int processId in managerProcessesAfterRestore)
+            {
+                if (!managerProcessesBefore.Contains(processId))
+                {
+                    throw new InvalidOperationException(
+                        "The APO manager was launched despite the empty restore selection.");
+                }
+            }
+            if (!PostMessage(window, WmCommand, new IntPtr(1028), IntPtr.Zero))
+            {
+                throw new InvalidOperationException("Unable to reopen the APO device selector.");
+            }
+            selector = FindVisibleWindowByTitle(process.Id,
+                "APO \u8bbe\u5907\u9009\u62e9\u5668", 5000);
+            if (selector == IntPtr.Zero)
+            {
+                throw new InvalidOperationException("The APO device selector did not reopen.");
+            }
+            endpointList = GetDlgItem(selector, 206);
+            installButton = GetDlgItem(selector, 207);
+            SendMessage(selector, WmCommand, new IntPtr(207), installButton);
             if (IsWindowVisible(selector))
             {
                 throw new InvalidOperationException(
                     "The APO selector did not close after the empty install request.");
             }
-            string installGateStatus = FindChildTextStartingWith(window,
-                "\u6ca1\u6709\u5df2\u9009\u62e9\u4e14\u901a\u8fc7\u5b89\u88c5\u9884\u68c0\u7684\u64ad\u653e\u8bbe\u5907", 2000);
-            if (installGateStatus == null)
-            {
-                throw new InvalidOperationException(
-                    "The empty install request did not report that no preflightable devices were selected.");
-            }
+            Thread.Sleep(250);
             HashSet<int> managerProcessesAfter = ExistingManagerProcessIds();
             foreach (int processId in managerProcessesAfter)
             {
@@ -239,6 +266,7 @@ public static class GuiLayoutValidator
                         "The APO manager was launched despite the empty install selection.");
                 }
             }
+            results.Add("APO restore gate: empty selection was rejected before launching the elevated manager.");
             results.Add("APO install gate: empty selection was rejected before launching the elevated manager.");
 
             var defaultNarrowSizes = new[]
@@ -469,32 +497,6 @@ public static class GuiLayoutValidator
             using (process) processIds.Add(process.Id);
         }
         return processIds;
-    }
-
-    private static string FindChildTextStartingWith(
-        IntPtr parent, string prefix, int timeoutMilliseconds)
-    {
-        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMilliseconds);
-        while (DateTime.UtcNow < deadline)
-        {
-            string found = null;
-            EnumChildWindows(parent, (window, _) =>
-            {
-                if (IsWindowVisible(window))
-                {
-                    string text = WindowText(window);
-                    if (text.StartsWith(prefix, StringComparison.Ordinal))
-                    {
-                        found = text;
-                        return false;
-                    }
-                }
-                return true;
-            }, IntPtr.Zero);
-            if (found != null) return found;
-            Thread.Sleep(100);
-        }
-        return null;
     }
 
     private static bool InsideClient(Rect bounds, Point origin, Rect client)

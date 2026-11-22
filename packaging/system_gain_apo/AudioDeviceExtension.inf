@@ -12,7 +12,9 @@ PnpLockDown = 1
 %MfgName% = DeviceExtensions,NTamd64.10.0...19041
 
 [DeviceExtensions.NTamd64.10.0...19041]
-%Device.ExtensionDesc% = DeviceExtension_Install,HDAUDIO\FUNC_01&VEN_10EC&DEV_0298&SUBSYS_10280774
+%Device.ExtensionDesc.Realtek0298% = DeviceExtension_Install,HDAUDIO\FUNC_01&VEN_10EC&DEV_0298&SUBSYS_10280774
+%Device.ExtensionDesc.IntelDisplay280B% = DeviceExtension_Install,HDAUDIO\FUNC_01&VEN_8086&DEV_280B&SUBSYS_80860101
+%Device.ExtensionDesc.NvidiaDisplay0083% = DeviceExtension_Install,HDAUDIO\FUNC_01&VEN_10DE&DEV_0083&SUBSYS_102807C0
 
 [DeviceExtension_Install]
 
@@ -26,5 +28,7 @@ Description = %Apo.ComponentDesc%
 [Strings]
 ProviderName = "Meeting Audio Normalizer"
 MfgName = "Meeting Audio Normalizer"
-Device.ExtensionDesc = "Meeting Audio Normalizer Realtek 0298 audio device extension"
+Device.ExtensionDesc.Realtek0298 = "Meeting Audio Normalizer Realtek 0298 audio device extension"
+Device.ExtensionDesc.IntelDisplay280B = "Meeting Audio Normalizer Intel Display Audio 280B device extension"
+Device.ExtensionDesc.NvidiaDisplay0083 = "Meeting Audio Normalizer NVIDIA High Definition Audio 0083 device extension"
 Apo.ComponentDesc = "Meeting Audio Normalizer system gain APO"

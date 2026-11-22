@@ -84,8 +84,31 @@ bool ParseApoInstallManagerRequest(
             SetError(errorMessage, L"--resume 参数必须是带大括号的父事务 GUID");
             return false;
         }
+    } else if (SameName(arguments.front(), L"--restore")) {
+        if (arguments.size() != 2) {
+            SetError(errorMessage, L"--restore 只接受一个播放端点 GUID");
+            return false;
+        }
+        parsed.action = ApoInstallManagerAction::RestoreSelectedEndpoint;
+        std::wstring canonical;
+        if (!ParseCanonicalGuid(arguments[1], &canonical)) {
+            SetError(errorMessage, L"--restore 参数必须是带大括号的端点 GUID");
+            return false;
+        }
+        parsed.endpointGuids.push_back(std::move(canonical));
+    } else if (SameName(arguments.front(), L"--resume-restore")) {
+        if (arguments.size() != 2) {
+            SetError(errorMessage, L"--resume-restore 只接受一个恢复事务 GUID");
+            return false;
+        }
+        parsed.action = ApoInstallManagerAction::ResumeRestoreTransaction;
+        if (!ParseCanonicalGuid(arguments[1], &parsed.transactionId)) {
+            SetError(errorMessage, L"--resume-restore 参数必须是带大括号的恢复事务 GUID");
+            return false;
+        }
     } else {
-        SetError(errorMessage, L"只支持 --install 或 --resume 请求");
+        SetError(errorMessage,
+            L"只支持 --install、--resume、--restore 或 --resume-restore 请求");
         return false;
     }
 

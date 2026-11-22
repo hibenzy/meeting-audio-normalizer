@@ -41,6 +41,25 @@ int main() {
             request.endpointGuids.empty(),
         "resume requests accept exactly one transaction GUID");
 
+    const std::vector<std::wstring_view> restoreArguments{
+        L"--restore", L"{01234567-89ab-cdef-0123-456789abcdef}"};
+    failures += !Expect(ParseApoInstallManagerRequest(
+            restoreArguments, &request, &error) &&
+            request.action == ApoInstallManagerAction::RestoreSelectedEndpoint &&
+            request.endpointGuids.size() == 1 &&
+            request.endpointGuids.front() == L"{01234567-89AB-CDEF-0123-456789ABCDEF}" &&
+            request.transactionId.empty(),
+        "restore requests accept and canonicalize exactly one endpoint GUID");
+
+    const std::vector<std::wstring_view> resumeRestoreArguments{
+        L"--resume-restore", L"{AAAAAAAA-1111-2222-3333-444444444444}"};
+    failures += !Expect(ParseApoInstallManagerRequest(
+            resumeRestoreArguments, &request, &error) &&
+            request.action == ApoInstallManagerAction::ResumeRestoreTransaction &&
+            request.transactionId == L"{AAAAAAAA-1111-2222-3333-444444444444}" &&
+            request.endpointGuids.empty(),
+        "restore recovery requests accept exactly one restore transaction GUID");
+
     const std::vector<std::wstring_view> duplicateArguments{
         L"--install",
         L"{01234567-89AB-CDEF-0123-456789ABCDEF}",
@@ -62,10 +81,16 @@ int main() {
             extraResumeArguments, &request, &error),
         "resume requests reject extra path or command arguments");
 
+    const std::vector<std::wstring_view> extraRestoreArguments{
+        L"--restore", L"{AAAAAAAA-1111-2222-3333-444444444444}", L"C:\\ProgramData"};
+    failures += !Expect(!ParseApoInstallManagerRequest(
+            extraRestoreArguments, &request, &error),
+        "restore requests reject extra path or command arguments");
+
     const std::vector<std::wstring_view> unknownArguments{L"--execute-anything"};
     failures += !Expect(!ParseApoInstallManagerRequest(
             unknownArguments, &request, &error),
-        "only the fixed install and resume actions are accepted");
+        "only the fixed install, resume, and restore actions are accepted");
 
     if (failures == 0) std::cout << "All APO install-manager request tests passed.\n";
     return failures == 0 ? 0 : 1;

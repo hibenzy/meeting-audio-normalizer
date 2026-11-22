@@ -93,7 +93,21 @@ int main() {
         L"HDAUDIO\\FUNC_01", L"INTELAUDIO\\FUNC_01",
         L"BTHENUM\\{0000110B-0000-1000-8000-00805F9B34FB}"};
     failures += !Expect(!IsApoInstallParentHardwareIdSupported(genericParentIds),
-        "generic audio families and Bluetooth do not match the narrow first profile");
+        "generic audio families and Bluetooth do not match explicit device profiles");
+    const std::vector<std::wstring> intelDisplayParentIds{
+        L"HDAUDIO\\FUNC_01&VEN_8086&DEV_280B&SUBSYS_80860101&REV_1000",
+        L"HDAUDIO\\FUNC_01&VEN_8086&DEV_280B&SUBSYS_80860101"};
+    failures += !Expect(IsApoInstallParentHardwareIdSupported(intelDisplayParentIds),
+        "the inventoried Intel Display Audio hardware profile is recognized");
+    const std::vector<std::wstring> nvidiaDisplayParentIds{
+        L"HDAUDIO\\FUNC_01&VEN_10DE&DEV_0083&SUBSYS_102807C0&REV_1001",
+        L"HDAUDIO\\FUNC_01&VEN_10DE&DEV_0083&SUBSYS_102807C0"};
+    failures += !Expect(IsApoInstallParentHardwareIdSupported(nvidiaDisplayParentIds),
+        "the inventoried NVIDIA High Definition Audio hardware profile is recognized");
+    const std::vector<std::wstring> differentSubsystem{
+        L"HDAUDIO\\FUNC_01&VEN_10DE&DEV_0083&SUBSYS_00000000"};
+    failures += !Expect(!IsApoInstallParentHardwareIdSupported(differentSubsystem),
+        "a different HDMI subsystem does not inherit a profile");
 
     const auto MakeComponentSnapshot = [] {
         ApoEndpointComponentSnapshot componentSnapshot;
@@ -106,7 +120,7 @@ int main() {
         componentSnapshot.endpointPresent = true;
         componentSnapshot.supportedAudioParentFound = true;
         componentSnapshot.audioParentMatchingIds = {
-            meeting_audio::kApoInitialSupportedParentHardwareId};
+            meeting_audio::kApoRealtek0298ParentHardwareId};
 
         ApoComponentDeviceSnapshot component;
         component.instanceId = L"SWD\\SYSTEMGAINAPO\\0000";

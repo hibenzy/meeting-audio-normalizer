@@ -26,18 +26,27 @@ function Assert-Contains([string]$Text, [string]$Pattern, [string]$Message) {
 }
 
 Assert-Contains $extension '(?m)^Class\s*=\s*Extension\s*$' 'The device extension must use the Extension class.'
-Assert-Contains $extension '(?m)^%Device\.ExtensionDesc%\s*=\s*DeviceExtension_Install,HDAUDIO\\FUNC_01&VEN_10EC&DEV_0298&SUBSYS_10280774\s*$' 'The first supported profile must match the verified Realtek 0298 subsystem only.'
+$expectedParentHardwareIds = @(
+    'HDAUDIO\FUNC_01&VEN_10EC&DEV_0298&SUBSYS_10280774',
+    'HDAUDIO\FUNC_01&VEN_8086&DEV_280B&SUBSYS_80860101',
+    'HDAUDIO\FUNC_01&VEN_10DE&DEV_0083&SUBSYS_102807C0'
+)
+foreach ($hardwareId in $expectedParentHardwareIds) {
+    $pattern = '(?m)^%Device\.ExtensionDesc\.[A-Za-z0-9]+%\s*=\s*DeviceExtension_Install,' +
+        [regex]::Escape($hardwareId) + '\s*$'
+    Assert-Contains $extension $pattern "The package is missing its explicit parent hardware profile: $hardwareId"
+}
 $deviceMatchLines = @($extension -split "`r?`n" | Where-Object { $_ -match '^%Device\..*=\s*[^,]+,[^,]+\s*$' })
-if ($deviceMatchLines.Count -ne 1) {
-    throw 'The extension must declare exactly one explicitly supported parent hardware ID.'
+if ($deviceMatchLines.Count -ne 3) {
+    throw 'The extension must declare only the explicitly supported parent hardware IDs.'
 }
 Assert-Contains $extension '(?m)^AddComponent\s*=\s*SystemGainApo,,SystemGainApo_Component\s*$' 'The extension must add the product APO child component.'
 Assert-Contains $extension '(?m)^ComponentIDs\s*=\s*VEN_MAN&CID_SYSTEM_GAIN_APO\s*$' 'The extension component ID does not match the APO package.'
 if ($extension -match '(?i)AddInterface|PKEY_CompositeFX_EndpointEffectClsid|HKR,FX\\0|DeviceExtensions\.I\.APO') {
     throw 'The parent-scoped extension must not associate the APO with effects; selected-endpoint FxProperties are applied by the journaled endpoint transaction.'
 }
-if ($extension -match '(?i)INTELAUDIO\\FUNC_01|BTHENUM|HDAUDIO\\FUNC_01\s*$') {
-    throw 'Unverified generic Intel, Bluetooth, or HDAUDIO matches are not allowed in this profile.'
+if ($extension -match '(?i)INTELAUDIO\\FUNC_01|BTHENUM|HDAUDIO\\FUNC_01(?:\s|$)') {
+    throw 'Generic Intel, Bluetooth, or HDAUDIO matches are not allowed in this profile.'
 }
 
 foreach ($profile in @(

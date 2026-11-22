@@ -23,6 +23,7 @@
 #include <wintrust.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -668,6 +669,7 @@ INT_PTR CALLBACK ApoDeviceSelectorDialogProc(
     if (message == WM_COMMAND) {
         switch (LOWORD(wParam)) {
         case IDOK:
+        case IDC_APO_RESTORE_SELECTED:
         case IDC_APO_INSTALL_SELECTED: {
             HWND list = GetDlgItem(dialog, IDC_APO_DEVICE_LIST);
             const auto initialSelections = context->initialSelections;
@@ -2020,10 +2022,98 @@ void GuiApp::ShowApoDeviceSelector() {
         SetStatus(L"无法打开 APO 设备选择器。");
         return;
     }
-    if (result != IDOK && result != IDC_APO_INSTALL_SELECTED) {
+    if (result != IDOK && result != IDC_APO_INSTALL_SELECTED &&
+        result != IDC_APO_RESTORE_SELECTED) {
         return;
     }
     const bool installRequested = result == IDC_APO_INSTALL_SELECTED;
+    const bool restoreRequested = result == IDC_APO_RESTORE_SELECTED;
+
+    if (restoreRequested) {
+        if (context.selections.size() != 1) {
+            SetStatus(L"恢复效果链一次只能选择一个播放设备；未申请管理员权限。");
+            return;
+        }
+        const auto selectedRow = std::find_if(context.rows.begin(),
+            context.rows.end(), [&context](const ApoDeviceSelectorRow& row) {
+                return row.endpoint.id == context.selections.front();
+            });
+        if (selectedRow == context.rows.end() || !selectedRow->selectable ||
+            selectedRow->endpoint.direction != AudioEndpointDirection::Playback ||
+            selectedRow->missingEndpoint) {
+            SetStatus(L"所选设备当前不可用或尚未通过 APO 端点预检；未申请管理员权限。");
+            return;
+        }
+        const std::size_t guidMarker = selectedRow->endpoint.id.rfind(L".{");
+        if (guidMarker == std::wstring::npos ||
+            selectedRow->endpoint.id.back() != L'}') {
+            SetStatus(L"无法从所选端点取得 GUID；未申请管理员权限。");
+            return;
+        }
+        const std::wstring_view endpointGuid(
+            selectedRow->endpoint.id.data() + guidMarker + 1,
+            selectedRow->endpoint.id.size() - guidMarker - 1);
+        const std::array<std::wstring_view, 2> requestArguments{
+            L"--restore", endpointGuid};
+        meeting_audio::ApoInstallManagerRequest request;
+        std::wstring requestError;
+        if (!meeting_audio::ParseApoInstallManagerRequest(
+                requestArguments, &request, &requestError)) {
+            SetStatus(L"无法构造受限恢复请求；未申请管理员权限。\r\n" + requestError);
+            return;
+        }
+        const auto executableDirectory = ApplicationDirectory();
+        if (!executableDirectory.has_value()) {
+            SetStatus(L"无法定位程序目录；未申请管理员权限。");
+            return;
+        }
+        const auto managerPath = *executableDirectory /
+            L"meeting_normalizer_apo_manager.exe";
+        std::error_code fileError;
+        if (!std::filesystem::is_regular_file(managerPath, fileError) || fileError) {
+            SetStatus(L"找不到 APO 安装管理器；未申请管理员权限。");
+            return;
+        }
+        if (!IsTrustedAuthenticodeFile(managerPath)) {
+            SetStatus(L"APO 安装管理器没有 Windows 信任的 Authenticode 签名；未申请管理员权限。");
+            return;
+        }
+        const auto settingsPath = SettingsFilePath();
+        meeting_audio::Preset settings;
+        std::wstring settingsError;
+        if (!ReadSettingsFromControls(&settings)) {
+            SetStatus(L"无法读取当前 APO 补偿设置；未申请管理员权限。");
+            return;
+        }
+        settings.apoCompensationEnabled = false;
+        if (!meeting_audio::SavePreset(
+                settingsPath.c_str(), settings, &settingsError)) {
+            SetStatus(L"无法保存关闭 APO 补偿的设置；未申请管理员权限。\r\n" +
+                settingsError);
+            return;
+        }
+        SendMessageW(apoCompensationCheck_, BM_SETCHECK, BST_UNCHECKED, 0);
+        ApplyRuntimeSliderChanges();
+        const std::wstring parameters = L"--restore " +
+            request.endpointGuids.front();
+        SHELLEXECUTEINFOW launch{};
+        launch.cbSize = sizeof(launch);
+        launch.hwnd = window_;
+        launch.lpVerb = L"runas";
+        launch.lpFile = managerPath.c_str();
+        launch.lpParameters = parameters.c_str();
+        launch.lpDirectory = executableDirectory->c_str();
+        launch.nShow = SW_SHOWNORMAL;
+        if (!ShellExecuteExW(&launch)) {
+            const DWORD errorCode = GetLastError();
+            SetStatus(errorCode == ERROR_CANCELLED
+                ? L"已取消管理员授权；没有提交恢复请求。"
+                : std::format(L"无法启动 APO 安装管理器（Windows 错误 {}）。", errorCode));
+            return;
+        }
+        SetStatus(L"已启动管理员恢复管理器；请核对端点、事务与恢复范围后确认或取消。");
+        return;
+    }
 
     std::vector<ApoPnpProvisionTarget> provisioningTargets;
     for (const auto& row : context.rows) {

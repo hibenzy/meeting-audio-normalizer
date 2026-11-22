@@ -1,4 +1,5 @@
 #include "meeting_audio/apo_component_preflight.h"
+#include "meeting_audio/apo_install_journal_executor.h"
 #include "meeting_audio/apo_install_manager_request.h"
 #include "meeting_audio/apo_install_workflow_store.h"
 #include "meeting_audio/session_manager.h"
@@ -17,6 +18,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -561,6 +563,403 @@ ManagerResult RunResumeRequest(const ApoInstallManagerRequest& request) {
         executableDirectory / L"apo-packages", request.transactionId);
 }
 
+bool GuidToken(std::wstring_view canonicalGuid, std::wstring* token) {
+    if (token == nullptr || canonicalGuid.size() != 38 ||
+        canonicalGuid.front() != L'{' || canonicalGuid.back() != L'}') {
+        return false;
+    }
+    token->clear();
+    token->reserve(32);
+    for (std::size_t index = 1; index + 1 < canonicalGuid.size(); ++index) {
+        if (canonicalGuid[index] != L'-') token->push_back(canonicalGuid[index]);
+    }
+    return token->size() == 32;
+}
+
+bool IsEndpointJournalForGuid(const std::filesystem::path& path,
+    std::wstring_view endpointToken) {
+    const std::wstring name = path.filename().wstring();
+    constexpr std::wstring_view prefix = L"endpoint-";
+    constexpr std::wstring_view suffix = L".apo-journal";
+    if (name.size() != prefix.size() + 32 + 1 + endpointToken.size() + suffix.size() ||
+        !std::wstring_view(name).starts_with(prefix) ||
+        !std::wstring_view(name).ends_with(suffix)) {
+        return false;
+    }
+    const std::size_t tokenStart = name.size() - suffix.size() - endpointToken.size();
+    return tokenStart > 0 && name[tokenStart - 1] == L'-' &&
+        SameName(std::wstring_view(name).substr(tokenStart, endpointToken.size()),
+            endpointToken);
+}
+
+bool FindExistingRestoreJournal(
+    const std::filesystem::path& storageDirectory,
+    const std::wstring& relatedTransactionId,
+    const std::wstring& endpointGuid,
+    ApoInstallJournal* restoreJournal,
+    bool* found,
+    std::wstring* errorMessage);
+
+bool FindCompletedInstallationForEndpoint(
+    const std::filesystem::path& storageDirectory,
+    const std::wstring& endpointGuid,
+    ApoInstallJournal* installation,
+    bool* alreadyRestored,
+    std::wstring* errorMessage) {
+    if (installation == nullptr || alreadyRestored == nullptr) {
+        if (errorMessage != nullptr) *errorMessage = L"恢复目标输出为空";
+        return false;
+    }
+    *alreadyRestored = false;
+    std::wstring endpointToken;
+    if (!GuidToken(endpointGuid, &endpointToken)) {
+        if (errorMessage != nullptr) *errorMessage = L"恢复端点 GUID 无效";
+        return false;
+    }
+
+    std::error_code iterationError;
+    std::filesystem::directory_iterator entry(storageDirectory, iterationError);
+    const std::filesystem::directory_iterator end;
+    if (iterationError) {
+        if (errorMessage != nullptr) *errorMessage = L"无法枚举受保护的端点事务日志";
+        return false;
+    }
+    std::size_t inspected = 0;
+    bool found = false;
+    bool completedRestoreFound = false;
+    for (; entry != end; entry.increment(iterationError)) {
+        if (iterationError) {
+            if (errorMessage != nullptr) *errorMessage = L"枚举端点事务日志时发生文件系统错误";
+            return false;
+        }
+        if (!IsEndpointJournalForGuid(entry->path(), endpointToken)) continue;
+        if (++inspected > 64) {
+            if (errorMessage != nullptr) *errorMessage = L"同一端点存在过多事务记录，已拒绝恢复";
+            return false;
+        }
+
+        ApoInstallJournal candidate;
+        if (!LoadApoInstallJournal(entry->path().wstring(), &candidate, errorMessage)) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"端点恢复日志损坏或无法读取: " + *errorMessage;
+            }
+            return false;
+        }
+        if (!SameName(candidate.endpointGuid, endpointGuid)) {
+            if (errorMessage != nullptr) *errorMessage = L"端点日志文件名与其记录的 GUID 不一致";
+            return false;
+        }
+        if (candidate.phase == ApoInstallJournalPhase::Restored) continue;
+        if (candidate.phase != ApoInstallJournalPhase::AppliedPendingValidation) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"目标端点存在未完成或冲突的安装事务，请先用 --resume 处理其父事务";
+            }
+            return false;
+        }
+        ApoInstallJournal previousRestore;
+        bool hasPreviousRestore = false;
+        if (!FindExistingRestoreJournal(storageDirectory, candidate.transactionId,
+                candidate.endpointGuid, &previousRestore, &hasPreviousRestore,
+                errorMessage)) {
+            return false;
+        }
+        if (hasPreviousRestore &&
+            previousRestore.phase == ApoInstallJournalPhase::Restored) {
+            completedRestoreFound = true;
+            continue;
+        }
+        if (hasPreviousRestore &&
+            previousRestore.phase != ApoInstallJournalPhase::RestorePending &&
+            previousRestore.phase != ApoInstallJournalPhase::Restoring) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"端点存在冲突状态的恢复事务，已拒绝继续";
+            }
+            return false;
+        }
+
+        ApoInstallWorkflowJournalSet candidateWorkflow;
+        if (!LoadApoInstallWorkflowJournalSet(storageDirectory,
+                candidate.relatedTransactionId, &candidateWorkflow, errorMessage) ||
+            candidateWorkflow.pnpJournal.phase != ApoPnpProvisionPhase::ComponentReady) {
+            if (errorMessage != nullptr && errorMessage->empty()) {
+                *errorMessage = L"目标 APO 组件父事务未处于已就绪状态";
+            }
+            return false;
+        }
+        const auto linked = std::find_if(candidateWorkflow.endpointJournals.begin(),
+            candidateWorkflow.endpointJournals.end(), [&candidate](const auto& stored) {
+                return SameName(stored.journal.transactionId, candidate.transactionId) &&
+                    SameName(stored.journal.endpointGuid, candidate.endpointGuid);
+            });
+        if (linked == candidateWorkflow.endpointJournals.end()) {
+            if (errorMessage != nullptr) *errorMessage = L"无法将安装日志绑定到受保护的父设备事务";
+            return false;
+        }
+        if (found) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"同一端点存在多个已完成 APO 安装日志，恢复目标不唯一";
+            }
+            return false;
+        }
+        found = true;
+        *installation = std::move(candidate);
+    }
+    if (iterationError) {
+        if (errorMessage != nullptr) *errorMessage = L"枚举端点事务日志时发生文件系统错误";
+        return false;
+    }
+    if (!found && completedRestoreFound) {
+        *alreadyRestored = true;
+        return true;
+    }
+    if (!found && errorMessage != nullptr) {
+        *errorMessage = L"找不到该端点唯一且已完成的 APO 安装日志";
+    }
+    return found;
+}
+
+bool FindExistingRestoreJournal(
+    const std::filesystem::path& storageDirectory,
+    const std::wstring& relatedTransactionId,
+    const std::wstring& endpointGuid,
+    ApoInstallJournal* restoreJournal,
+    bool* found,
+    std::wstring* errorMessage) {
+    if (restoreJournal == nullptr || found == nullptr) {
+        if (errorMessage != nullptr) *errorMessage = L"恢复日志查找输出为空";
+        return false;
+    }
+    *found = false;
+    std::error_code iterationError;
+    std::filesystem::directory_iterator entry(storageDirectory, iterationError);
+    const std::filesystem::directory_iterator end;
+    if (iterationError) {
+        if (errorMessage != nullptr) *errorMessage = L"无法枚举恢复事务日志";
+        return false;
+    }
+    std::size_t inspected = 0;
+    for (; entry != end; entry.increment(iterationError)) {
+        if (iterationError) {
+            if (errorMessage != nullptr) *errorMessage = L"枚举恢复事务日志时发生文件系统错误";
+            return false;
+        }
+        const std::wstring name = entry->path().filename().wstring();
+        if (!std::wstring_view(name).starts_with(L"restore-") ||
+            !std::wstring_view(name).ends_with(L".apo-journal")) continue;
+        if (++inspected > 4096) {
+            if (errorMessage != nullptr) *errorMessage = L"恢复事务日志数量超过安全上限";
+            return false;
+        }
+        ApoInstallJournal candidate;
+        if (!LoadApoInstallJournal(entry->path().wstring(), &candidate, errorMessage)) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"受保护恢复事务日志损坏或无法读取: " + *errorMessage;
+            }
+            return false;
+        }
+        if (!SameName(name,
+                L"restore-" + candidate.transactionId + L".apo-journal")) {
+            if (errorMessage != nullptr) *errorMessage = L"恢复日志文件名与事务 GUID 不一致";
+            return false;
+        }
+        if (!SameName(candidate.relatedTransactionId, relatedTransactionId) ||
+            !SameName(candidate.endpointGuid, endpointGuid)) continue;
+        if (*found) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"该安装事务存在多个恢复日志，已拒绝新建恢复";
+            }
+            return false;
+        }
+        *found = true;
+        *restoreJournal = std::move(candidate);
+    }
+    if (iterationError) {
+        if (errorMessage != nullptr) *errorMessage = L"枚举恢复事务日志时发生文件系统错误";
+        return false;
+    }
+    return true;
+}
+
+ManagerResult ExecuteRestoreJournal(const std::filesystem::path& path,
+    ApoInstallJournal* journal) {
+    if (journal == nullptr) return {kExitBlocked, L"恢复事务日志为空。"};
+    if (journal->phase == ApoInstallJournalPhase::Restored) {
+        return {0, L"该端点的 FxProperties 已与安装前状态一致；没有执行新的设备写入。"};
+    }
+    Win32ApoInstallJournalDeviceStore deviceStore(journal->endpointId);
+    const unsigned int maximumSteps =
+        static_cast<unsigned int>(journal->operations.size()) + 1;
+    for (unsigned int step = 0; step < maximumSteps; ++step) {
+        const auto result = ExecuteNextApoInstallJournalOperation(
+            path.wstring(), journal, deviceStore);
+        switch (result.status) {
+        case ApoInstallJournalExecutionStatus::Applied:
+        case ApoInstallJournalExecutionStatus::RecoveredApplied:
+            continue;
+        case ApoInstallJournalExecutionStatus::AlreadyComplete:
+            return {0, L"已恢复该端点安装前的 FxProperties 状态。\n\nAPO 软件组件和 Driver Store 包仍保留；本次操作只恢复所选端点的效果链。"};
+        case ApoInstallJournalExecutionStatus::PendingRetry:
+        case ApoInstallJournalExecutionStatus::DeviceUnavailable:
+            return {kExitPending,
+                L"恢复事务已安全暂停，可用 --resume-restore 恢复。\n\n恢复事务：" +
+                    journal->transactionId + L"\n\n" + result.reason};
+        case ApoInstallJournalExecutionStatus::Conflict:
+        case ApoInstallJournalExecutionStatus::PackageRejected:
+        case ApoInstallJournalExecutionStatus::JournalInvalid:
+        case ApoInstallJournalExecutionStatus::PersistenceFailure:
+        case ApoInstallJournalExecutionStatus::OutOfOrder:
+            return {kExitBlocked,
+                L"恢复事务已停止，未越过设备状态冲突或日志门禁。\n\n" + result.reason};
+        }
+    }
+    return {kExitBlocked, L"恢复事务步骤数超过安全上限，已停止。"};
+}
+
+bool GetExistingProtectedStorageDirectory(std::filesystem::path* directory,
+    std::wstring* errorMessage) {
+    if (!GetProgramDataDirectory(directory, errorMessage)) return false;
+    std::error_code error;
+    if (!std::filesystem::is_directory(*directory, error) || error) {
+        if (errorMessage != nullptr) {
+            *errorMessage = L"尚无 APO 事务日志目录；所选端点没有可恢复的安装记录。";
+        }
+        return false;
+    }
+    return CreateOrVerifyApoInstallWorkflowStorageDirectory(*directory, errorMessage);
+}
+
+ManagerResult RunRestoreRequest(const ApoInstallManagerRequest& request) {
+    if (request.endpointGuids.size() != 1) {
+        return {kExitUsage, L"恢复请求必须且只能包含一个播放端点 GUID。"};
+    }
+    std::filesystem::path storageDirectory;
+    std::wstring error;
+    if (!GetExistingProtectedStorageDirectory(&storageDirectory, &error)) {
+        return {kExitBlocked, L"没有可安全读取的受保护 APO 安装事务目录。\n\n" + error};
+    }
+    ApoInstallJournal installation;
+    bool alreadyRestored = false;
+    if (!FindCompletedInstallationForEndpoint(storageDirectory,
+            request.endpointGuids.front(), &installation, &alreadyRestored,
+            &error)) {
+        return {kExitBlocked, L"无法安全恢复所选端点。\n\n" + error};
+    }
+    if (alreadyRestored) {
+        return {0, L"该端点已有已完成的恢复事务；没有执行新的设备写入。"};
+    }
+
+    ApoInstallJournal existingRestore;
+    bool hasExistingRestore = false;
+    if (!FindExistingRestoreJournal(storageDirectory, installation.transactionId,
+            installation.endpointGuid, &existingRestore,
+            &hasExistingRestore, &error)) {
+        return {kExitBlocked, L"无法核验该端点的既有恢复事务。\n\n" + error};
+    }
+    if (hasExistingRestore) {
+        if (existingRestore.phase == ApoInstallJournalPhase::Restored) {
+            return {0, L"该端点的 FxProperties 已恢复；APO 软件组件和 Driver Store 包仍保留。"};
+        }
+        if (existingRestore.phase == ApoInstallJournalPhase::RestorePending ||
+            existingRestore.phase == ApoInstallJournalPhase::Restoring) {
+            const std::wstring confirmation =
+                L"该端点已有未完成的 FxProperties 恢复事务。将按原写前日志继续逐项核验并恢复：\n\n" +
+                installation.endpointId + L"\n\n恢复事务：" +
+                existingRestore.transactionId + L"\n\n继续吗？";
+            if (!Confirm(confirmation, L"Meeting Audio Normalizer APO 恢复")) {
+                return {kExitCancelled, L"用户取消了 APO 恢复事务继续操作。"};
+            }
+            const auto existingRestorePath = storageDirectory /
+                (L"restore-" + existingRestore.transactionId + L".apo-journal");
+            return ExecuteRestoreJournal(existingRestorePath, &existingRestore);
+        }
+        return {kExitBlocked, L"该端点的既有恢复事务处于冲突状态，请先检查日志。"};
+    }
+
+    Win32ApoInstallJournalDeviceStore deviceStore(installation.endpointId);
+    ApoInstallJournalDeviceSnapshot current;
+    if (!deviceStore.Capture(&current, &error)) {
+        return {kExitBlocked, L"无法取得稳定的端点恢复快照；没有修改设备。\n\n" + error};
+    }
+    std::wstring restoreTransactionId;
+    if (!CreateGuid(&restoreTransactionId)) {
+        return {kExitBlocked, L"无法创建恢复事务 GUID；没有修改设备。"};
+    }
+    ApoInstallJournal restoreJournal;
+    if (!BuildApoInstallRestoreJournal(installation, current,
+            restoreTransactionId, &restoreJournal, &error)) {
+        return {kExitBlocked,
+            L"当前 FxProperties 与可恢复的安装状态不匹配；没有修改设备。\n\n" + error};
+    }
+    if (restoreJournal.phase == ApoInstallJournalPhase::Restored) {
+        const std::filesystem::path restorePath = storageDirectory /
+            (L"restore-" + restoreJournal.transactionId + L".apo-journal");
+        std::error_code pathError;
+        if (std::filesystem::exists(restorePath, pathError) || pathError) {
+            return {kExitBlocked, L"恢复日志路径已存在或无法检查；没有修改设备。"};
+        }
+        if (!SaveApoInstallJournal(restorePath.wstring(), restoreJournal, &error)) {
+            return {kExitBlocked,
+                L"无法记录端点已恢复到安装前状态；没有执行设备写入。\n\n" + error};
+        }
+        return {0, L"当前端点已经与安装前的 FxProperties 状态一致；没有执行设备写入。"};
+    }
+
+    const std::wstring confirmation =
+        L"将把以下播放端点的 FxProperties 恢复到本次 APO 安装前记录的状态：\n\n" +
+        installation.endpointId +
+        L"\n\n只恢复该端点的效果链。APO 软件组件和 Driver Store 包会保留。\n\n继续吗？";
+    if (!Confirm(confirmation, L"Meeting Audio Normalizer APO 恢复")) {
+        return {kExitCancelled, L"用户取消了 APO 效果链恢复。"};
+    }
+
+    const std::filesystem::path restorePath = storageDirectory /
+        (L"restore-" + restoreJournal.transactionId + L".apo-journal");
+    std::error_code pathError;
+    if (std::filesystem::exists(restorePath, pathError) || pathError) {
+        return {kExitBlocked, L"恢复日志路径已存在或无法检查；没有修改设备。"};
+    }
+    if (!SaveApoInstallJournal(restorePath.wstring(), restoreJournal, &error)) {
+        return {kExitBlocked, L"无法先行保存恢复写前日志；没有修改设备。\n\n" + error};
+    }
+    return ExecuteRestoreJournal(restorePath, &restoreJournal);
+}
+
+ManagerResult RunResumeRestoreRequest(const ApoInstallManagerRequest& request) {
+    std::filesystem::path storageDirectory;
+    std::wstring error;
+    if (!GetExistingProtectedStorageDirectory(&storageDirectory, &error)) {
+        return {kExitBlocked, L"无法核验受保护恢复事务目录。\n\n" + error};
+    }
+    const std::filesystem::path restorePath = storageDirectory /
+        (L"restore-" + request.transactionId + L".apo-journal");
+    ApoInstallJournal restoreJournal;
+    if (!LoadApoInstallJournal(restorePath.wstring(), &restoreJournal, &error) ||
+        !SameName(restoreJournal.transactionId, request.transactionId) ||
+        (restoreJournal.phase != ApoInstallJournalPhase::RestorePending &&
+            restoreJournal.phase != ApoInstallJournalPhase::Restoring &&
+            restoreJournal.phase != ApoInstallJournalPhase::Restored)) {
+        return {kExitBlocked, L"恢复事务 GUID、文件或阶段无效。\n\n" + error};
+    }
+    if (restoreJournal.phase == ApoInstallJournalPhase::Restored) {
+        return {0, L"该恢复事务已完成；APO 软件组件和 Driver Store 包仍保留。"};
+    }
+    ApoInstallJournal installation;
+    bool alreadyRestored = false;
+    if (!FindCompletedInstallationForEndpoint(storageDirectory,
+            restoreJournal.endpointGuid, &installation, &alreadyRestored,
+            &error) || alreadyRestored ||
+        !SameName(installation.transactionId, restoreJournal.relatedTransactionId)) {
+        return {kExitBlocked, L"恢复事务无法绑定到仍有效的已完成端点安装日志。"};
+    }
+    if (!Confirm(L"将继续执行受保护恢复日志中的单个端点 FxProperties 操作。\n\n恢复事务：" +
+            request.transactionId +
+            L"\n\nAPO 软件组件和 Driver Store 包仍会保留。继续吗？",
+            L"Meeting Audio Normalizer APO 恢复")) {
+        return {kExitCancelled, L"用户取消了 APO 恢复事务继续操作。"};
+    }
+    return ExecuteRestoreJournal(restorePath, &restoreJournal);
+}
+
 ManagerResult RunRequest(const ApoInstallManagerRequest& request) {
     std::wstring elevationError;
     if (!IsProcessElevated(&elevationError)) {
@@ -569,7 +968,13 @@ ManagerResult RunRequest(const ApoInstallManagerRequest& request) {
     if (request.action == ApoInstallManagerAction::InstallSelectedEndpoints) {
         return RunInstallRequest(request);
     }
-    return RunResumeRequest(request);
+    if (request.action == ApoInstallManagerAction::ResumeTransaction) {
+        return RunResumeRequest(request);
+    }
+    if (request.action == ApoInstallManagerAction::RestoreSelectedEndpoint) {
+        return RunRestoreRequest(request);
+    }
+    return RunResumeRestoreRequest(request);
 }
 
 }  // namespace
@@ -595,7 +1000,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     std::wstring error;
     if (!ParseApoInstallManagerRequest(arguments, &request, &error)) {
         MessageBoxW(nullptr,
-            (error + L"\n\n支持的请求：--install {endpoint-guid} [...] 或 --resume {transaction-guid}")
+            (error + L"\n\n支持的请求：--install {endpoint-guid} [...]、--resume {transaction-guid}、--restore {endpoint-guid} 或 --resume-restore {restore-guid}")
                 .c_str(),
             L"APO 安装管理器请求无效",
             MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
