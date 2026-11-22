@@ -6,7 +6,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $resolvedGuiPath = (Resolve-Path -LiteralPath $GuiPath).Path
-$guiName = [System.IO.Path]::GetFileNameWithoutExtension($resolvedGuiPath)
+$validationRoot = Join-Path ([System.IO.Path]::GetTempPath()) (
+    'MeetingAudioNormalizerGuiValidation-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $validationRoot | Out-Null
+$validationGuiPath = Join-Path $validationRoot (
+    'meeting_normalizer_gui_validation_' + [guid]::NewGuid().ToString('N') + '.exe')
+Copy-Item -LiteralPath $resolvedGuiPath -Destination $validationGuiPath
+$guiName = [System.IO.Path]::GetFileNameWithoutExtension($validationGuiPath)
 
 $existingInstance = Get-Process -Name $guiName -ErrorAction SilentlyContinue
 if ($existingInstance) {
@@ -195,16 +201,45 @@ public static class GuiLayoutValidator
             }
             int endpointRowCount = SendMessage(endpointList, 0x1004,
                 IntPtr.Zero, IntPtr.Zero).ToInt32();
+            int checkedRowCount = CountCheckedRows(endpointList, endpointRowCount);
+            if (checkedRowCount != 0)
+            {
+                throw new InvalidOperationException(String.Format(
+                    "The isolated GUI copy unexpectedly started with {0} selected APO endpoints.",
+                    checkedRowCount));
+            }
             results.Add(String.Format(
                 "APO selector: {0} rows; install/save/cancel controls present; no overlap/overflow.",
                 endpointRowCount));
-            SendMessage(selector, WmCommand, new IntPtr(2), IntPtr.Zero);
-            Thread.Sleep(100);
+            HashSet<int> managerProcessesBefore = ExistingManagerProcessIds();
+            if (!PostMessage(selector, WmCommand, new IntPtr(207), installButton))
+            {
+                throw new InvalidOperationException(
+                    "Unable to exercise the APO install button with an empty selection.");
+            }
+            Thread.Sleep(250);
             if (IsWindowVisible(selector))
             {
                 throw new InvalidOperationException(
-                    "The APO selector did not close after cancel; user selections were not saved.");
+                    "The APO selector did not close after the empty install request.");
             }
+            string installGateStatus = FindChildTextStartingWith(window,
+                "\u6ca1\u6709\u5df2\u9009\u62e9\u4e14\u901a\u8fc7\u5b89\u88c5\u9884\u68c0\u7684\u64ad\u653e\u8bbe\u5907", 2000);
+            if (installGateStatus == null)
+            {
+                throw new InvalidOperationException(
+                    "The empty install request did not report that no preflightable devices were selected.");
+            }
+            HashSet<int> managerProcessesAfter = ExistingManagerProcessIds();
+            foreach (int processId in managerProcessesAfter)
+            {
+                if (!managerProcessesBefore.Contains(processId))
+                {
+                    throw new InvalidOperationException(
+                        "The APO manager was launched despite the empty install selection.");
+                }
+            }
+            results.Add("APO install gate: empty selection was rejected before launching the elevated manager.");
 
             var defaultNarrowSizes = new[]
             {
@@ -388,6 +423,78 @@ public static class GuiLayoutValidator
         var text = new StringBuilder(256);
         GetWindowTextW(window, text, text.Capacity);
         return text.ToString();
+    }
+
+    private static int CountCheckedRows(IntPtr list, int rowCount)
+    {
+        const uint LvmGetItemState = 0x102C;
+        const int LvIsStateImageMask = 0xF000;
+        int checkedRows = 0;
+        int checkboxRows = 0;
+        for (int index = 0; index < rowCount; index++)
+        {
+            int state = SendMessage(list, LvmGetItemState, new IntPtr(index),
+                new IntPtr(LvIsStateImageMask)).ToInt32();
+            int image = (state & LvIsStateImageMask) >> 12;
+            if (image == 2)
+            {
+                checkedRows++;
+                checkboxRows++;
+            }
+            else if (image == 1)
+            {
+                checkboxRows++;
+            }
+            else if (image != 0)
+            {
+                throw new InvalidOperationException(String.Format(
+                    "Unable to determine the APO checkbox state for row {0} (state image {1}).",
+                    index, image));
+            }
+        }
+        if (checkboxRows == 0)
+        {
+            throw new InvalidOperationException(
+                "The APO selector contains no rows with readable playback checkboxes.");
+        }
+        return checkedRows;
+    }
+
+    private static HashSet<int> ExistingManagerProcessIds()
+    {
+        var processIds = new HashSet<int>();
+        foreach (Process process in Process.GetProcessesByName(
+            "meeting_normalizer_apo_manager"))
+        {
+            using (process) processIds.Add(process.Id);
+        }
+        return processIds;
+    }
+
+    private static string FindChildTextStartingWith(
+        IntPtr parent, string prefix, int timeoutMilliseconds)
+    {
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMilliseconds);
+        while (DateTime.UtcNow < deadline)
+        {
+            string found = null;
+            EnumChildWindows(parent, (window, _) =>
+            {
+                if (IsWindowVisible(window))
+                {
+                    string text = WindowText(window);
+                    if (text.StartsWith(prefix, StringComparison.Ordinal))
+                    {
+                        found = text;
+                        return false;
+                    }
+                }
+                return true;
+            }, IntPtr.Zero);
+            if (found != null) return found;
+            Thread.Sleep(100);
+        }
+        return null;
     }
 
     private static bool InsideClient(Rect bounds, Point origin, Rect client)
@@ -596,4 +703,4 @@ public static class GuiLayoutValidator
 '@
 
 Add-Type -TypeDefinition $nativeCode
-[GuiLayoutValidator]::Run($resolvedGuiPath)
+[GuiLayoutValidator]::Run($validationGuiPath)
