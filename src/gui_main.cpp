@@ -329,7 +329,7 @@ private:
     void ShowApoDeviceSelector();
     void WorkerMain(DWORD processId, std::wstring imagePath,
                     RuntimeNormalizationSettings settings);
-    void ProbeMain(DWORD processId, RuntimeNormalizationSettings settings);
+    void ProbeMain(Target target, RuntimeNormalizationSettings settings);
     void ShowVoiceBandSettingsDialog();
     static INT_PTR CALLBACK VoiceBandSettingsDialogProc(
         HWND dialog, UINT message, WPARAM wParam, LPARAM lParam);
@@ -3613,7 +3613,7 @@ void GuiApp::ProbeSelectedTarget() {
     probeWorker_ = std::thread(
         &GuiApp::ProbeMain,
         this,
-        targets_[selected].processId,
+        targets_[selected],
         settings);
     UpdateUi();
 }
@@ -3627,7 +3627,7 @@ void GuiApp::StopProbe() {
 }
 
 void GuiApp::ProbeMain(
-    DWORD processId,
+    Target target,
     RuntimeNormalizationSettings settings) {
     const HRESULT comResult = RoInitialize(RO_INIT_MULTITHREADED);
     if (FAILED(comResult)) {
@@ -3643,14 +3643,99 @@ void GuiApp::ProbeMain(
     LoopbackCapture capture;
     std::wstring error;
     capture.SetVoiceBandSettings(settings.voiceBand);
-    if (!capture.InitializeForProcess(processId, &error) || !capture.Start(&error)) {
-        std::lock_guard lock(snapshotMutex_);
-        snapshot_.error = L"检测失败：" + error;
-        snapshot_.state = L"检测结束";
+    bool processScopedCapture = true;
+    bool mixedCaptureInvalid = false;
+    SessionManager endpointManager;
+    ProcessTracker processTracker;
+    std::vector<DWORD> targetProcessIds;
+    std::uint64_t targetCreationTime = 0;
+    auto FailProbe = [&](const std::wstring& message) {
+        {
+            std::lock_guard lock(snapshotMutex_);
+            snapshot_.error = L"检测失败：" + message;
+            snapshot_.state = L"检测结束";
+        }
         probeRunning_ = false;
         RoUninitialize();
         PostMessageW(window_, WM_APP_STATE, 0, 0);
-        return;
+    };
+    auto RefreshMixedCaptureGate = [&]() {
+        if (!processTracker.GetProcessTreeForIdentity(
+                target.processId, target.processPath, targetCreationTime,
+                &targetProcessIds, &error)) {
+            return false;
+        }
+        if (!endpointManager.RefreshForEndpoint(
+                settings.outputEndpointId, &error)) {
+            return false;
+        }
+        std::vector<AudioSessionInfo> targetSessions;
+        if (!endpointManager.GetSessionVolumesByProcessIds(
+                targetProcessIds, &targetSessions, &error)) {
+            return false;
+        }
+        const bool targetSessionActive = std::any_of(
+            targetSessions.begin(), targetSessions.end(),
+            [](const AudioSessionInfo& session) {
+                return session.state == AudioSessionStateActive &&
+                    !session.muted && session.volumeScalar > 0.001f;
+            });
+        if (!targetSessionActive) {
+            error = L"所选端点上没有可确认的目标进程活动会话";
+            return false;
+        }
+        if (HasPotentiallyAudibleSessionOutsideProcessTree(
+                endpointManager.sessions(), targetProcessIds)) {
+            error = L"所选端点存在目标进程树之外的活动声音";
+            return false;
+        }
+        return true;
+    };
+
+    std::wstring processCaptureError;
+    if (!capture.InitializeForProcess(target.processId, &processCaptureError) ||
+        !capture.Start(&processCaptureError)) {
+        if (target.processPath.empty()) {
+            FailProbe(L"进程回环不可用，且无法确认目标进程路径");
+            return;
+        }
+        std::vector<ProcessRecord> matchingProcesses;
+        if (!processTracker.FindRecordsByImagePath(
+                target.processPath, &matchingProcesses, &error)) {
+            FailProbe(L"进程回环失败: " + processCaptureError +
+                L"；无法建立兼容模式进程清单: " + error);
+            return;
+        }
+        const auto root = std::find_if(
+            matchingProcesses.begin(), matchingProcesses.end(),
+            [&](const ProcessRecord& process) {
+                return process.processId == target.processId;
+            });
+        if (root == matchingProcesses.end() || root->creationTime == 0) {
+            FailProbe(L"进程回环不可用，且无法验证目标进程实例");
+            return;
+        }
+        targetCreationTime = root->creationTime;
+        if (!RefreshMixedCaptureGate()) {
+            FailProbe(L"进程回环失败: " + processCaptureError +
+                L"；旧版兼容模式未通过端点会话门禁: " + error);
+            return;
+        }
+        std::wstring endpointCaptureError;
+        if (!capture.InitializeForEndpoint(
+                settings.outputEndpointId, &endpointCaptureError) ||
+            !capture.Start(&endpointCaptureError)) {
+            FailProbe(L"进程回环失败: " + processCaptureError +
+                L"；所选端点混音捕获失败: " + endpointCaptureError);
+            return;
+        }
+        processScopedCapture = false;
+    }
+
+    auto nextMixedCaptureCheck = std::chrono::steady_clock::now();
+    if (!processScopedCapture) {
+        std::lock_guard lock(snapshotMutex_);
+        snapshot_.state = L"旧版兼容模式：检测期间请保持其他播放应用静音或关闭";
     }
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
@@ -3660,6 +3745,15 @@ void GuiApp::ProbeMain(
     float latestRmsDbfs = -96.0f;
     bool sawAudio = false;
     while (!stopProbeRequested_ && std::chrono::steady_clock::now() < deadline) {
+        if (!processScopedCapture &&
+            std::chrono::steady_clock::now() >= nextMixedCaptureCheck) {
+            if (!RefreshMixedCaptureGate()) {
+                mixedCaptureInvalid = true;
+                break;
+            }
+            nextMixedCaptureCheck = std::chrono::steady_clock::now() +
+                std::chrono::milliseconds(100);
+        }
         AudioStats stats;
         bool hadPacket = false;
         if (!capture.ReadNext(&stats, &hadPacket, &error)) {
@@ -3704,16 +3798,24 @@ void GuiApp::ProbeMain(
         snapshot_.probeRmsDbfs = snapshot_.rmsDbfs;
         snapshot_.probeLufs = averagedLufs;
         snapshot_.probeLufsValid = averagedLufsValid;
-        const bool resultReady = targetMetric == TargetMetric::MomentaryLufs
-            ? averagedLufsValid
-            : snapshot_.rmsDbfs > -95.5f;
+        const bool resultReady = !mixedCaptureInvalid &&
+            (targetMetric == TargetMetric::MomentaryLufs
+                ? averagedLufsValid
+                : snapshot_.rmsDbfs > -95.5f);
         snapshot_.probeResultReady = resultReady;
-        snapshot_.state = resultReady
-            ? std::format(L"检测完成，已计算 3 秒平均 {}。", targetMetric == TargetMetric::MomentaryLufs ? L"Momentary LUFS" : L"RMS dBFS")
-            : (sawAudio && targetMetric == TargetMetric::MomentaryLufs
-                ? L"3 秒内未形成有效 Momentary LUFS，请保持会议声音连续后重试。"
-                : L"3 秒内未检测到明显音频，请在会议播放声音后重试。");
-        snapshot_.error = (!error.empty() && !resultReady) ? L"检测失败：" + error : L"";
+        snapshot_.state = mixedCaptureInvalid
+            ? L"检测已停止：所选端点出现其他活动声音或会话信息不可用。"
+            : (resultReady
+                ? std::format(L"检测完成，已计算 3 秒平均 {}{}。",
+                    targetMetric == TargetMetric::MomentaryLufs
+                        ? L"Momentary LUFS" : L"RMS dBFS",
+                    processScopedCapture ? L"" : L"（旧版端点混音兼容模式）")
+                : (sawAudio && targetMetric == TargetMetric::MomentaryLufs
+                    ? L"3 秒内未形成有效 Momentary LUFS，请保持会议声音连续后重试。"
+                    : L"3 秒内未检测到明显音频，请在会议播放声音后重试。"));
+        snapshot_.error = mixedCaptureInvalid
+            ? L"检测期间目标进程树外的端点会话变为活动，或目标会话/进程信息失效。"
+            : ((!error.empty() && !resultReady) ? L"检测失败：" + error : L"");
     }
     probeRunning_ = false;
     RoUninitialize();
@@ -3866,6 +3968,9 @@ void GuiApp::WorkerMain(
         return manager.GetSessionVolumesByProcessIds(*processIds, sessions, localError);
     };
 
+    bool processScopedCapture = true;
+    std::chrono::steady_clock::time_point nextEndpointScan{};
+
     auto BindProcess = [&](DWORD rootId,
                            std::uint64_t creationTime,
                            const std::vector<DWORD>& processIds,
@@ -3888,9 +3993,21 @@ void GuiApp::WorkerMain(
         auto nextCapture = std::make_unique<LoopbackCapture>();
         nextCapture->SetVoiceBandSettings(
             GetRuntimeNormalizationSettings().voiceBand);
-        if (!nextCapture->InitializeForProcess(rootId, localError) ||
-            !nextCapture->Start(localError)) {
-            return false;
+        std::wstring processCaptureError;
+        if (!nextCapture->InitializeForProcess(rootId, &processCaptureError) ||
+            !nextCapture->Start(&processCaptureError)) {
+            std::wstring endpointCaptureError;
+            if (!nextCapture->InitializeForEndpoint(
+                    endpointId, &endpointCaptureError) ||
+                !nextCapture->Start(&endpointCaptureError)) {
+                if (localError != nullptr) {
+                    *localError = L"Process-scoped capture failed: " +
+                        processCaptureError +
+                        L"; selected-endpoint mixed capture failed: " +
+                        endpointCaptureError;
+                }
+                return false;
+            }
         }
 
         NormalizationEngine nextEngine(config);
@@ -3900,6 +4017,10 @@ void GuiApp::WorkerMain(
         }
 
         capture = std::move(nextCapture);
+        processScopedCapture = capture->isProcessScoped();
+        nextEndpointScan = std::chrono::steady_clock::now() +
+            (processScopedCapture ? std::chrono::milliseconds(500)
+                                  : std::chrono::milliseconds(100));
         engine = std::move(nextEngine);
         trackedRootId = rootId;
         trackedCreationTime = creationTime;
@@ -4042,7 +4163,6 @@ void GuiApp::WorkerMain(
     auto nextControl = std::chrono::steady_clock::now();
     auto nextProcessCheck = nextControl;
     auto nextReplacementAttempt = nextControl;
-    auto nextEndpointScan = nextControl + std::chrono::milliseconds(500);
     bool endpointInventoryReady = true;
     AudioStats latest{};
     AudioStatsAccumulator statsWindow;
@@ -4064,7 +4184,19 @@ void GuiApp::WorkerMain(
             if (!endpointInventoryReady) {
                 error = endpointError;
             }
-            nextEndpointScan = now + std::chrono::milliseconds(500);
+            nextEndpointScan = now +
+                (processScopedCapture ? std::chrono::milliseconds(500)
+                                      : std::chrono::milliseconds(100));
+            if (!processScopedCapture &&
+                (!endpointInventoryReady ||
+                 HasPotentiallyAudibleSessionOutsideProcessTree(
+                     manager.sessions(), trackedProcessIds))) {
+                statsWindow.Reset();
+                HoldApoAtZero(endpointInventoryReady
+                    ? L"旧版兼容捕获检测到其他活动声音，APO 保持 0 dB"
+                    : L"旧版兼容捕获无法读取端点会话，APO 保持 0 dB");
+                PostMessageW(window_, WM_APP_STATE, 0, 0);
+            }
         }
         if (capture == nullptr) {
             HoldApoAtZero(L"音频捕获暂停，APO 已请求退回 0 dB");
@@ -4161,6 +4293,9 @@ void GuiApp::WorkerMain(
                     trackedProcessIds,
                     &current,
                     &sessionError)) {
+                if (!processScopedCapture) {
+                    statsWindow.Reset();
+                }
                 HoldApoAtZero(L"会话读数不可用，APO 已请求退回 0 dB");
                 SetWorkerState(L"已跟踪会议进程，等待其产生音频会话");
                 nextControl = now + std::chrono::milliseconds(250);
@@ -4170,8 +4305,29 @@ void GuiApp::WorkerMain(
                 continue;
             }
             if (current.empty()) {
-                HoldApoAtZero(L"所选播放设备没有会议会话，APO 已请求退回 0 dB");
+                if (!processScopedCapture) {
+                    statsWindow.Reset();
+                }
+                HoldApoAtZero(processScopedCapture
+                    ? L"所选播放设备没有会议会话，APO 已请求退回 0 dB"
+                    : L"旧版端点混音兼容模式没有目标会话，APO 保持 0 dB");
                 SetWorkerState(L"所选播放设备上没有会议会话，APO 保持 0 dB");
+                nextControl = now + liveControlInterval;
+                continue;
+            }
+            const bool otherActiveOutputSession =
+                endpointInventoryReady && HasPotentiallyAudibleSessionOutsideProcessTree(
+                    manager.sessions(), trackedProcessIds);
+            if (!processScopedCapture &&
+                (!endpointInventoryReady || otherActiveOutputSession)) {
+                statsWindow.Reset();
+                HoldApoAtZero(endpointInventoryReady
+                    ? L"旧版端点混音兼容模式检测到其他活动声音，APO 保持 0 dB"
+                    : L"旧版端点混音兼容模式无法读取会话清单，APO 保持 0 dB");
+                SetWorkerState(endpointInventoryReady
+                    ? L"端点上有其他活动声音；旧版兼容模式已暂停会话控制和 APO 增益"
+                    : L"无法确认端点会话；旧版兼容模式已暂停会话控制和 APO 增益",
+                    endpointInventoryReady ? L"" : error);
                 nextControl = now + liveControlInterval;
                 continue;
             }
@@ -4200,18 +4356,6 @@ void GuiApp::WorkerMain(
                     break;
                 }
             }
-            bool otherActiveOutputSession = false;
-            if (endpointInventoryReady) {
-                otherActiveOutputSession = std::any_of(
-                    manager.sessions().begin(), manager.sessions().end(),
-                    [&](const AudioSessionInfo& session) {
-                        return session.state == AudioSessionStateActive &&
-                            !session.muted && session.volumeScalar > 0.001f &&
-                            std::find(trackedProcessIds.begin(), trackedProcessIds.end(),
-                                session.processId) == trackedProcessIds.end();
-                    });
-            }
-
             SystemGainEndpointMeasurement endpointMeasurement;
             SystemGainSnapshot apoSnapshot;
             bool apoTelemetryFresh = false;
@@ -4299,6 +4443,11 @@ void GuiApp::WorkerMain(
                         apoSnapshot.appliedGainDb,
                         apoSnapshot.peakLimited ? L"（限幅）" : L"");
                 }
+            }
+            if (!processScopedCapture) {
+                apoStatus = apoStatus.empty()
+                    ? L"旧版 Windows 端点混音兼容模式；其他应用活动时自动暂停"
+                    : L"端点混音兼容模式；" + apoStatus;
             }
             {
                 std::lock_guard lock(snapshotMutex_);

@@ -6,6 +6,7 @@
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
 #include <vector>
@@ -22,6 +23,19 @@ struct AudioSessionInfo {
     float volumeScalar = 0.0f;
     bool muted = false;
 };
+
+inline bool HasPotentiallyAudibleSessionOutsideProcessTree(
+    const std::vector<AudioSessionInfo>& endpointSessions,
+    const std::vector<DWORD>& targetProcessIds) {
+    return std::any_of(
+        endpointSessions.begin(), endpointSessions.end(),
+        [&targetProcessIds](const AudioSessionInfo& session) {
+            return session.state == AudioSessionStateActive &&
+                !session.muted && session.volumeScalar > 0.001f &&
+                std::find(targetProcessIds.begin(), targetProcessIds.end(),
+                    session.processId) == targetProcessIds.end();
+        });
+}
 
 enum class AudioEndpointDirection {
     Playback,

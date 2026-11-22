@@ -19,6 +19,8 @@ public:
     LoopbackCapture& operator=(const LoopbackCapture&) = delete;
 
     bool Initialize(std::wstring* errorMessage);
+    bool InitializeForEndpoint(const std::wstring& endpointId,
+                               std::wstring* errorMessage);
     bool InitializeForProcess(DWORD processId, std::wstring* errorMessage);
     void SetVoiceBandSettings(VoiceBandSettings settings) { voiceBandSettings_ = settings; }
     bool Start(std::wstring* errorMessage);
@@ -27,6 +29,7 @@ public:
     bool ReadNext(AudioStats* stats, bool* hadPacket, std::wstring* errorMessage);
 
     const WAVEFORMATEX* format() const { return mixFormat_; }
+    bool isProcessScoped() const { return processLoopback_; }
 
 private:
     bool CompleteInitialization(std::wstring* errorMessage);

@@ -131,6 +131,12 @@ void LoopbackCapture::Reset() {
 }
 
 bool LoopbackCapture::Initialize(std::wstring* errorMessage) {
+    return InitializeForEndpoint(L"", errorMessage);
+}
+
+bool LoopbackCapture::InitializeForEndpoint(
+    const std::wstring& endpointId,
+    std::wstring* errorMessage) {
     Reset();
 
     Microsoft::WRL::ComPtr<IMMDeviceEnumerator> enumerator;
@@ -144,9 +150,13 @@ bool LoopbackCapture::Initialize(std::wstring* errorMessage) {
         return false;
     }
 
-    hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device_);
+    hr = endpointId.empty()
+        ? enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device_)
+        : enumerator->GetDevice(endpointId.c_str(), &device_);
     if (FAILED(hr)) {
-        SetError(errorMessage, L"GetDefaultAudioEndpoint", hr);
+        SetError(errorMessage, endpointId.empty()
+            ? L"GetDefaultAudioEndpoint"
+            : L"IMMDeviceEnumerator::GetDevice", hr);
         return false;
     }
 

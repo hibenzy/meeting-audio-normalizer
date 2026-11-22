@@ -304,6 +304,25 @@ if(BUILD_TESTING)
 
     add_test(NAME normalization_engine_tests COMMAND normalization_engine_tests)
 
+    add_executable(session_manager_policy_tests
+        tests/session_manager_policy_tests.cpp
+    )
+
+    target_include_directories(session_manager_policy_tests PRIVATE include)
+
+    target_compile_definitions(session_manager_policy_tests PRIVATE
+        UNICODE
+        _UNICODE
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+    )
+
+    if(MSVC)
+        target_compile_options(session_manager_policy_tests PRIVATE /W4 /permissive- /EHsc)
+    endif()
+
+    add_test(NAME session_manager_policy_tests COMMAND session_manager_policy_tests)
+
     add_executable(system_gain_stage_tests
         tests/system_gain_stage_tests.cpp
     )

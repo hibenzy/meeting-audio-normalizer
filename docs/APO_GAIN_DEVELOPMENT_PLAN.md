@@ -1,6 +1,6 @@
 # 会话音量到顶后的 APO 增益与播放设备选择
 
-**当前进度（2026-11-23）**　目标是在不同配置的 Windows 10 和 Windows 11 电脑上，按播放端点启用会话音量到顶后的增益。设备选择器、两级控制、APO DLL、提权安装管理器和安装事务已进入开发分支。已生成并核验 Win10 x64、Win11 x64 两套本地测试签名制品。当前安装器的 SetupAPI 签名预检仍会拒绝这批制品。扩展 INF 现有三个从本机 Windows 10 清单取得的精确硬件匹配候选，但其驱动组合与实机效果尚未验收。已有测试机的旧 R6 效果链待核实，M0 安装就绪为 `INCONCLUSIVE`，两代系统的实机安装、增益和恢复均为 `NOT_RUN`。[解除阻塞和跨机验收方案](#apo-cross-windows-plan)
+**当前进度（2026-11-23）**　目标是在不同配置的 Windows 10 和 Windows 11 电脑上，按播放端点启用会话音量到顶后的增益。设备选择器、两级控制、APO DLL、提权安装管理器和安装事务已进入开发分支。主控制与 3 秒目标电平检测在旧版系统上均可回退到所选端点混音；混音来源无法确认时暂停控制、保持 APO 为 0 dB 或使检测结果无效。已生成并核验 Win10 x64、Win11 x64 两套本地测试签名制品。当前安装器的 SetupAPI 签名预检仍会拒绝这批制品。扩展 INF 现有三个从本机 Windows 10 清单取得的精确硬件匹配候选，但其驱动组合与实机效果尚未验收。已有测试机的旧 R6 效果链待核实，M0 安装就绪为 `INCONCLUSIVE`，两代系统的实机安装、增益和恢复均为 `NOT_RUN`。[解除阻塞和跨机验收方案](#apo-cross-windows-plan)
 
 方案始于 2026-11-21，基于 GitHub `v1.0.0`（`d901ae4`），工作分支为 `codex/apo-device-gain-plan`。本文中的增益、时间和测量容差为首轮验收建议值。
 
@@ -88,7 +88,7 @@ GUI 与 APO 复用 R6 的按端点共享状态。每次控制会话取得新的�
 | USB 耳机/外置声卡 | 先选一个可识别的具体硬件/驱动包，验证拔插、同名双设备、44.1/48 kHz | 按验证过的硬件与驱动范围开放，通用 USB 类名仅作展示 |
 | AudioRelay、DroidCam、RDP 等虚拟输出，禁用/未连接设备及所有麦克风 | 检查列表能解释状态。虚拟输出须有独立可测的处理链和接收端，远程重定向与实体输出分别辨识 | 虚拟输出须取得回调及下游实测证据。缺少可测试配置的设备和所有捕获端点只读 |
 
-Windows 10 x64 与 Windows 11 x64 分别验收。Windows 10 用 `SoftwareComponent`、Windows 11 21H2 起用 `AudioProcessingObject` 的正式部署要求分别审查。R6 已记录 Win10 `InfVerif 2661` 与测试签名限制，正式包须解决。目标进程捕获也要单独验证，微软给出的进程回环最低版本为 build 20348。对 19044 等较早环境先测试进程捕获并记录结果，目标无法可靠测量时在 GUI 说明原因并保持 0 dB。[微软 APO 部署要求](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/deploying-audio-processing-objects) · [进程回环 API 要求](https://learn.microsoft.com/en-us/windows/win32/api/audioclientactivationparams/ns-audioclientactivationparams-audioclient_process_loopback_params)
+Windows 10 x64 与 Windows 11 x64 分别验收。Windows 10 用 `SoftwareComponent`、Windows 11 21H2 起用 `AudioProcessingObject` 的正式部署要求分别审查。R6 已记录 Win10 `InfVerif 2661` 与测试签名限制，正式包须解决。目标进程捕获也要单独验证，微软给出的进程回环最低 build 为 20348。低于该版本或进程回环启动失败时，主工作线程改用用户所选端点的共享模式混音；只有端点会话清单可读且目标进程树外没有未静音、非零音量的活动会话时才继续反馈。其他活动声音出现、或会话清单不可读时清空累计测量、暂停会话控制并将 APO 退回 0 dB。此处用会话活动状态作保守门禁，不把端点级峰值冒充为会话级电平；极短提示音仍需实机检查。[进程回环最低系统版本](https://learn.microsoft.com/en-us/windows/win32/api/audioclientactivationparams/ns-audioclientactivationparams-audioclient_activation_params) · [微软峰值计量说明](https://learn.microsoft.com/en-us/windows/win32/coreaudio/peak-meters) · [微软 APO 部署要求](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/deploying-audio-processing-objects)
 
 首条支持路径定为 Windows 音频引擎共享模式。RAW、硬件卸载、独占、ASIO 和关闭增强分别记录，按实际处理位置与回调判定。RAW 的表现取决于效果所在层级。无法证明所选路由正在处理时，显示原因并保持 0 dB。[微软 APO 放置位置](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/audio-processing-object-architecture) · [硬件卸载效果](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/implementing-hardware-offloaded-apo-effects)
 
@@ -249,3 +249,8 @@ Release GUI 的只读检查关联到当前 Realtek 默认端点及受支持音�
 2026-11-23 将管理器的只读安装/恢复 journal 选择逻辑提取到 `apo_install_manager_journal`，用现有端点与父事务 fixture 覆盖：唯一安装发现、完成恢复后的重复调用、较新安装优先、待安装事务拒绝、待续恢复识别及重复恢复 journal 拒绝。回归测试发现恢复扫描把 GUID 去掉连字符后按 32 字符匹配，但工作流存储文件名保留连字符并使用 36 字符 GUID 片段；现在按同一 GUID 解析/格式化规则扫描，消除合法安装记录漏检。Visual Studio Debug/Release 全量构建通过，CTest 均 `19/19`，Release CLI `self-test` 通过，Graphify 已更新。该验证只访问临时文件和假端点 fixture；SetupAPI 对测试包的 `0xE0000241` 拒绝仍阻止真实设备安装，未启用测试模式、触发 UAC、写设备状态或操作驱动。
 
 2026-11-23 新增普通权限 `meeting_audio_device_baseline.exe <output.json>`，导出匿名 `Pxx/Cxx` 端点清单：包含 OS build/架构、方向/友好名/form factor/状态/默认角色、活动端点混音格式、System Effects 开关、效果链类别与计数、完整 PnP 祖先硬件/兼容 ID 和可读取的 provider/version/INF，以及关联 APO 组件状态。报告模型不包含端点 ID、PnP instance ID、容器 GUID、事务 GUID 或注册表原始字节；字段不可读时保留 unknown/null，PnP 整组不可用时附通用告警。实际运行生成并由 PowerShell JSON parser 读回 Win10 build 19044 x64 报告，共 31 个端点、别名无重复、未发现敏感标识字段，3 个活动端点带 PnP 祖先链；Release 嵌入清单已抽取验证为 `asInvoker`、`uiAccess=false`。新增序列化/转义/隐私字段测试；Visual Studio Debug/Release 全量构建通过，CTest 均 `20/20`，Release CLI `self-test` 通过，Graphify 已更新。工具只读枚举设备、端点属性及 FxProperties 并写入用户指定报告文件；未请求 UAC、未写设备/注册表或操作驱动。跨机分享前仍需人工审阅友好名称；受信驱动签名与 Win10/11 实机增益验收未解决。
+
+
+2026-11-23 为低于 Windows 10 build 20348、或进程回环启动失败的环境增加主工作线程兼容捕获：先尝试目标进程树回环；失败后仅对当前用户选择的播放端点初始化共享模式端点回环。此模式每 100 ms 刷新端点会话，要求清单可读且目标进程树之外无未静音、非零音量的活动会话才驱动反馈；一旦出现其他声音或读取失败，清空混音测量、暂停会话音量控制并把 APO 目标退回 0 dB。状态显示兼容模式；新增策略测试覆盖目标树排除、其他活动会话阻断、静音/零音量/非活动忽略和空目标树 fail-closed。官方文档确认进程回环最低为 Win10 build 20348，IAudioMeterInformation 是端点级峰值接口，故不把端点峰值描述为会话独立电平。Visual Studio x64 Debug/Release 全量构建通过，CTest 均 21/21，Release CLI self-test 通过。当前 Windows 10 build 19044 的新回退路径尚未做运行/音频设备验收；100 ms 轮询可能漏过极短提示音，后续需结合 APO 限幅和硬件 A/B 验收。没有安装、暂存驱动、触发 UAC、写系统注册表或改动设备。
+
+2026-11-23 补充旧版兼容模式目标电平检测：当进程回环不可用时，检测器改用当前选择端点的混音，但需复核目标映像、PID 创建时间、进程树、目标活动会话和其他活动会话；100 ms 轮询中任何身份或会话门禁失效都会中止检测且不标记结果有效。Debug/Release 全量构建通过，CTest 各 21/21，Release CLI self-test 通过。该探测回退仍未在 Win10 19044 实机进行音频验证。
