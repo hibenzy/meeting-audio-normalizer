@@ -337,6 +337,54 @@ bool TestCurrentDriverCandidateMustBeUniqueAndExact() {
             "empty current driver list is rejected");
 }
 
+bool TestPreflightTargetsMustBeBoundToOneParent() {
+    ApoPnpProvisionTarget target{
+        kEndpointId,
+        kEndpointGuid,
+        L"SWD\\MMDEVAPI\\{01234567-89AB-CDEF-0123-456789ABCDEF}",
+        kParentInstanceId,
+        true};
+    std::vector<ApoPnpProvisionTarget> targets{target};
+    if (!Expect(detail::AreApoPnpProvisionTargetsBound(kParentInstanceId, targets),
+            "selected render endpoint is bound to its parent")) {
+        return false;
+    }
+
+    targets.front().renderEndpoint = false;
+    if (!Expect(!detail::AreApoPnpProvisionTargetsBound(kParentInstanceId, targets),
+            "capture endpoints cannot enter the provisioning preflight")) {
+        return false;
+    }
+    targets.front() = target;
+    targets.front().parentInstanceId = L"HDAUDIO\\FUNC_01&VEN_10EC&DEV_1234";
+    if (!Expect(!detail::AreApoPnpProvisionTargetsBound(kParentInstanceId, targets),
+            "endpoint from another parent is rejected")) {
+        return false;
+    }
+    targets.front() = target;
+    targets.push_back(target);
+    return Expect(!detail::AreApoPnpProvisionTargetsBound(kParentInstanceId, targets),
+        "duplicate endpoint identities are rejected");
+}
+
+bool TestInitialPreflightRejectsUnsignedPackage() {
+    TempPackageDirectory directory;
+    if (!Expect(directory.Create(), "create unsigned package fixture")) return false;
+    const ApoPnpProvisionTarget target{
+        kEndpointId,
+        kEndpointGuid,
+        L"SWD\\MMDEVAPI\\{01234567-89AB-CDEF-0123-456789ABCDEF}",
+        kParentInstanceId,
+        true};
+    ApoPnpProvisionPreflightResult result;
+    std::wstring error;
+    const bool accepted = CaptureApoPnpProvisionPreflight(kParentInstanceId,
+        19044, std::span<const ApoPnpProvisionTarget>(&target, 1),
+        directory.Path(), &result, &error);
+    return Expect(!accepted && !error.empty(),
+        "initial preflight rejects unsigned INF before device enumeration");
+}
+
 }  // namespace
 
 int main() {
@@ -344,7 +392,9 @@ int main() {
         TestRetryAndRecoveryAfterLostCompletion() &&
         TestUntrustedPackageStopsBeforeApply() &&
         TestPackageStagerRejectsMismatchedSourceHash() &&
-        TestCurrentDriverCandidateMustBeUniqueAndExact();
+        TestCurrentDriverCandidateMustBeUniqueAndExact() &&
+        TestPreflightTargetsMustBeBoundToOneParent() &&
+        TestInitialPreflightRejectsUnsignedPackage();
     if (passed) std::cout << "All APO PnP provisioning executor tests passed.\n";
     return passed ? 0 : 1;
 }

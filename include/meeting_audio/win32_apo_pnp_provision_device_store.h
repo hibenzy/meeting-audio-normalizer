@@ -3,6 +3,7 @@
 #include "meeting_audio/apo_pnp_provision_executor.h"
 #include "meeting_audio/win32_apo_pnp_package_stager.h"
 
+#include <cstdint>
 #include <filesystem>
 #include <span>
 #include <string>
@@ -10,6 +11,12 @@
 #include <vector>
 
 namespace meeting_audio {
+
+struct ApoPnpProvisionPreflightResult {
+    ApoPnpDriverPackageIdentity extensionPackage;
+    ApoPnpDriverPackageIdentity componentPackage;
+    ApoPnpProvisionSnapshot snapshot;
+};
 
 namespace detail {
 
@@ -20,7 +27,23 @@ bool HasExactCurrentBaseDriverCandidate(
     std::wstring_view currentPublishedInfPath,
     std::wstring_view expectedInfName);
 
+bool AreApoPnpProvisionTargetsBound(
+    std::wstring_view parentInstanceId,
+    std::span<const ApoPnpProvisionTarget> targets);
+
 }  // namespace detail
+
+// Performs the initial read-only preflight needed before a durable transaction
+// can be built. The package directories must contain trusted signed packages
+// with the product INF/CAT names. This function does not stage packages or
+// change device or registry state.
+bool CaptureApoPnpProvisionPreflight(
+    const std::wstring& parentInstanceId,
+    std::uint32_t osBuild,
+    std::span<const ApoPnpProvisionTarget> targets,
+    const std::filesystem::path& packageDirectory,
+    ApoPnpProvisionPreflightResult* result,
+    std::wstring* errorMessage);
 
 // Windows adapter for one immutable PnP transaction identity. Construction is
 // inert; callers must route mutations through the write-ahead provisioning

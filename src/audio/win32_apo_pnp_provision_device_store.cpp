@@ -309,7 +309,7 @@ ApoPnpPackageObservation ObserveDriverStorePackage(
 
 bool ObserveParentBaseDriver(HDEVINFO deviceInfoSet,
     SP_DEVINFO_DATA* parentDevice,
-    const ApoPnpDriverPackageIdentity& expected,
+    const ApoPnpDriverPackageIdentity* expected,
     ApoPnpProvisionSnapshot* snapshot,
     std::wstring* errorMessage) {
     std::wstring publishedInfPath;
@@ -331,7 +331,8 @@ bool ObserveParentBaseDriver(HDEVINFO deviceInfoSet,
         return true;
     }
     snapshot->observedParentBaseDriverPackage = observed;
-    snapshot->parentBaseDriverPackage = SamePackageIdentity(observed, expected)
+    snapshot->parentBaseDriverPackage = expected == nullptr ||
+            SamePackageIdentity(observed, *expected)
         ? ApoPnpPackageObservation::ExactTrusted
         : ApoPnpPackageObservation::Different;
     return true;
@@ -349,15 +350,17 @@ bool SameComponent(const ApoComponentDeviceSnapshot& left,
         left.present == right.present && left.started == right.started;
 }
 
-bool ObserveComponents(const ApoPnpProvisionJournal& journal,
+bool ObserveComponents(std::wstring_view parentInstanceId, std::uint32_t osBuild,
+    std::span<const ApoPnpProvisionTarget> targets,
+    const ApoPnpDriverPackageIdentity& componentPackage,
     ApoPnpProvisionSnapshot* provisionSnapshot,
     std::wstring* errorMessage) {
     std::vector<std::wstring> endpointIds;
-    endpointIds.reserve(journal.targets.size());
-    for (const auto& target : journal.targets) endpointIds.push_back(target.endpointId);
+    endpointIds.reserve(targets.size());
+    for (const auto& target : targets) endpointIds.push_back(target.endpointId);
     std::vector<ApoEndpointComponentSnapshot> endpointSnapshots;
     if (!CaptureApoEndpointComponentSnapshots(endpointIds, &endpointSnapshots,
-            errorMessage) || endpointSnapshots.size() != journal.targets.size()) {
+            errorMessage) || endpointSnapshots.size() != targets.size()) {
         return false;
     }
 
@@ -367,14 +370,14 @@ bool ObserveComponents(const ApoPnpProvisionJournal& journal,
     std::size_t targetsWithComponent = 0;
     for (std::size_t index = 0; index < endpointSnapshots.size(); ++index) {
         const auto& endpoint = endpointSnapshots[index];
-        const auto& target = journal.targets[index];
+        const auto& target = targets[index];
         if (!endpoint.endpointPresent ||
             !SameName(endpoint.endpointInstanceId, target.endpointInstanceId)) {
             anyTargetMissing = true;
             continue;
         }
         if (!endpoint.supportedAudioParentFound ||
-            !SameName(endpoint.audioParentInstanceId, journal.parentInstanceId)) {
+            !SameName(endpoint.audioParentInstanceId, parentInstanceId)) {
             provisionSnapshot->component = ApoPnpComponentObservation::Different;
             return true;
         }
@@ -417,10 +420,10 @@ bool ObserveComponents(const ApoPnpProvisionJournal& journal,
         return true;
     }
 
-    const std::wstring_view expectedClass = journal.osBuild >= 22000
+    const std::wstring_view expectedClass = osBuild >= 22000
         ? L"AudioProcessingObject" : L"SoftwareComponent";
     if (!commonComponent->present || !commonComponent->parentMatchesEndpointPath ||
-        !SameName(commonComponent->parentInstanceId, journal.parentInstanceId) ||
+        !SameName(commonComponent->parentInstanceId, parentInstanceId) ||
         !SameName(commonComponent->hardwareId,
             kSystemGainApoComponentHardwareId) ||
         !SameName(commonComponent->deviceClass, expectedClass) ||
@@ -440,13 +443,62 @@ bool ObserveComponents(const ApoPnpProvisionJournal& journal,
     ApoPnpDriverPackageIdentity componentIdentity;
     if (!ReadSignedApoDriverPackageIdentity(componentInf, &componentIdentity,
             nullptr, &packageError) ||
-        !SamePackageIdentity(componentIdentity, journal.componentPackage)) {
+        !SamePackageIdentity(componentIdentity, componentPackage)) {
         provisionSnapshot->component = ApoPnpComponentObservation::Different;
         return true;
     }
     provisionSnapshot->component = commonComponent->started
         ? ApoPnpComponentObservation::ExactReady
         : ApoPnpComponentObservation::ExactNotStarted;
+    return true;
+}
+
+bool CaptureProvisioningSnapshot(std::wstring_view parentInstanceId,
+    std::uint32_t osBuild, std::span<const ApoPnpProvisionTarget> targets,
+    const ApoPnpDriverPackageIdentity& extensionPackage,
+    const ApoPnpDriverPackageIdentity& componentPackage,
+    const ApoPnpDriverPackageIdentity* expectedParentBaseDriverPackage,
+    ApoPnpProvisionSnapshot* snapshot, std::wstring* errorMessage) {
+    if (snapshot == nullptr) {
+        SetError(errorMessage, L"PnP 快照输出为空。");
+        return false;
+    }
+    *snapshot = {};
+
+    DeviceInfoSet set(SetupDiGetClassDevsW(nullptr, nullptr, nullptr,
+        DIGCF_ALLCLASSES | DIGCF_PRESENT));
+    if (set.get() == INVALID_HANDLE_VALUE) {
+        SetError(errorMessage, L"枚举当前 PnP 设备失败: " +
+            Win32ErrorText(GetLastError()));
+        return false;
+    }
+    SP_DEVINFO_DATA parentDevice{};
+    parentDevice.cbSize = sizeof(parentDevice);
+    bool parentFound = false;
+    if (!FindPresentDevice(set.get(), parentInstanceId, &parentDevice,
+            &parentFound, errorMessage)) {
+        return false;
+    }
+    snapshot->parentPresent = parentFound;
+    if (parentFound) {
+        snapshot->parentInstanceId = parentInstanceId;
+        if (!ObserveParentBaseDriver(set.get(), &parentDevice,
+                expectedParentBaseDriverPackage, snapshot, errorMessage)) {
+            return false;
+        }
+    }
+
+    snapshot->extensionPackage = ObserveDriverStorePackage(extensionPackage,
+        &snapshot->observedExtensionPackage, errorMessage);
+    if (snapshot->extensionPackage == ApoPnpPackageObservation::Unknown) return false;
+    snapshot->componentPackage = ObserveDriverStorePackage(componentPackage,
+        &snapshot->observedComponentPackage, errorMessage);
+    if (snapshot->componentPackage == ApoPnpPackageObservation::Unknown) return false;
+
+    if (parentFound && !ObserveComponents(parentInstanceId, osBuild, targets,
+            componentPackage, snapshot, errorMessage)) {
+        return false;
+    }
     return true;
 }
 
@@ -624,7 +676,94 @@ bool HasExactCurrentBaseDriverCandidate(
         SameName(candidateName, expectedName);
 }
 
+bool AreApoPnpProvisionTargetsBound(
+    std::wstring_view parentInstanceId,
+    std::span<const ApoPnpProvisionTarget> targets) {
+    if (parentInstanceId.empty() || targets.empty() || targets.size() > 128) {
+        return false;
+    }
+    for (std::size_t index = 0; index < targets.size(); ++index) {
+        const auto& target = targets[index];
+        if (target.endpointId.empty() || target.endpointGuid.empty() ||
+            target.endpointInstanceId.empty() || target.parentInstanceId.empty() ||
+            !target.renderEndpoint ||
+            !SameName(target.parentInstanceId, parentInstanceId)) {
+            return false;
+        }
+        for (std::size_t prior = 0; prior < index; ++prior) {
+            const auto& previous = targets[prior];
+            if (SameName(previous.endpointId, target.endpointId) ||
+                SameName(previous.endpointGuid, target.endpointGuid) ||
+                SameName(previous.endpointInstanceId, target.endpointInstanceId)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 }  // namespace detail
+
+bool CaptureApoPnpProvisionPreflight(
+    const std::wstring& parentInstanceId,
+    std::uint32_t osBuild,
+    std::span<const ApoPnpProvisionTarget> targets,
+    const std::filesystem::path& packageDirectory,
+    ApoPnpProvisionPreflightResult* result,
+    std::wstring* errorMessage) {
+    if (errorMessage != nullptr) errorMessage->clear();
+    const auto fail = [errorMessage](const wchar_t* message) {
+        SetError(errorMessage, message);
+        return false;
+    };
+    if (result == nullptr || packageDirectory.empty()) {
+        return fail(L"PnP 初始预检输入或输出无效。");
+    }
+    if (osBuild < 19041) {
+        return fail(L"当前 Windows build 不在已定义的 APO 包支持范围内。");
+    }
+    if (!detail::AreApoPnpProvisionTargetsBound(parentInstanceId, targets)) {
+        return fail(L"PnP 初始预检目标必须是唯一且绑定到所选父设备的 Render 端点。");
+    }
+
+    ApoPnpProvisionPreflightResult candidate;
+    if (!ReadSignedApoDriverPackageIdentity(
+            packageDirectory / L"AudioDeviceExtension.inf",
+            &candidate.extensionPackage, nullptr, errorMessage) ||
+        !SameName(candidate.extensionPackage.catalogName,
+            L"MeetingAudioNormalizerAudioExtension.cat")) {
+        if (errorMessage != nullptr && errorMessage->empty()) {
+            *errorMessage = L"Extension 包的签名目录名称与产品包不匹配。";
+        }
+        return false;
+    }
+    Win32ApoPnpPackageStager packageStager(packageDirectory);
+    if (!packageStager.VerifySourcePackage(candidate.extensionPackage,
+            errorMessage)) {
+        return false;
+    }
+    if (!ReadSignedApoDriverPackageIdentity(
+            packageDirectory / L"MeetingAudioNormalizerSystemGainAPO.inf",
+            &candidate.componentPackage, nullptr, errorMessage) ||
+        !SameName(candidate.componentPackage.catalogName,
+            L"MeetingAudioNormalizerSystemGainAPO.cat")) {
+        if (errorMessage != nullptr && errorMessage->empty()) {
+            *errorMessage = L"APO 组件包的签名目录名称与产品包不匹配。";
+        }
+        return false;
+    }
+    if (!packageStager.VerifySourcePackage(candidate.componentPackage,
+            errorMessage)) {
+        return false;
+    }
+    if (!CaptureProvisioningSnapshot(parentInstanceId, osBuild, targets,
+            candidate.extensionPackage, candidate.componentPackage, nullptr,
+            &candidate.snapshot, errorMessage)) {
+        return false;
+    }
+    *result = std::move(candidate);
+    return true;
+}
 
 Win32ApoPnpProvisionDeviceStore::Win32ApoPnpProvisionDeviceStore(
     const ApoPnpProvisionJournal& journal,
@@ -641,44 +780,10 @@ bool Win32ApoPnpProvisionDeviceStore::Capture(
         SetError(errorMessage, L"PnP 设备存储绑定的事务日志无效。");
         return false;
     }
-    *snapshot = {};
-
-    DeviceInfoSet set(SetupDiGetClassDevsW(nullptr, nullptr, nullptr,
-        DIGCF_ALLCLASSES | DIGCF_PRESENT));
-    if (set.get() == INVALID_HANDLE_VALUE) {
-        SetError(errorMessage, L"枚举当前 PnP 设备失败: " +
-            Win32ErrorText(GetLastError()));
-        return false;
-    }
-    SP_DEVINFO_DATA parentDevice{};
-    parentDevice.cbSize = sizeof(parentDevice);
-    bool parentFound = false;
-    if (!FindPresentDevice(set.get(), boundJournal_.parentInstanceId,
-            &parentDevice, &parentFound, errorMessage)) {
-        return false;
-    }
-    snapshot->parentPresent = parentFound;
-    if (parentFound) {
-        snapshot->parentInstanceId = boundJournal_.parentInstanceId;
-        if (!ObserveParentBaseDriver(set.get(), &parentDevice,
-                boundJournal_.parentBaseDriverPackage, snapshot, errorMessage)) {
-            return false;
-        }
-    }
-
-    snapshot->extensionPackage = ObserveDriverStorePackage(
-        boundJournal_.extensionPackage, &snapshot->observedExtensionPackage,
-        errorMessage);
-    if (snapshot->extensionPackage == ApoPnpPackageObservation::Unknown) return false;
-    snapshot->componentPackage = ObserveDriverStorePackage(
-        boundJournal_.componentPackage, &snapshot->observedComponentPackage,
-        errorMessage);
-    if (snapshot->componentPackage == ApoPnpPackageObservation::Unknown) return false;
-
-    if (parentFound && !ObserveComponents(boundJournal_, snapshot, errorMessage)) {
-        return false;
-    }
-    return true;
+    return CaptureProvisioningSnapshot(boundJournal_.parentInstanceId,
+        boundJournal_.osBuild, boundJournal_.targets,
+        boundJournal_.extensionPackage, boundJournal_.componentPackage,
+        &boundJournal_.parentBaseDriverPackage, snapshot, errorMessage);
 }
 
 bool Win32ApoPnpProvisionDeviceStore::VerifyPackagesForOperation(
