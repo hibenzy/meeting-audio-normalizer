@@ -23,6 +23,7 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace meeting_audio {
 namespace {
@@ -702,6 +703,60 @@ bool AreApoPnpProvisionTargetsBound(
     return true;
 }
 
+bool MatchesApoComponentInfProfile(
+    const std::filesystem::path& componentInfPath,
+    std::uint32_t osBuild) {
+    if (componentInfPath.empty() || osBuild < 19041) return false;
+    const HINF inf = SetupOpenInfFileW(componentInfPath.c_str(), nullptr,
+        INF_STYLE_WIN4, nullptr);
+    if (inf == INVALID_HANDLE_VALUE) return false;
+    struct InfCloser final {
+        HINF value;
+        ~InfCloser() { SetupCloseInfFile(value); }
+    } closer{inf};
+
+    const auto readVersionField = [inf](PCWSTR key, std::wstring* value) {
+        INFCONTEXT context{};
+        if (value == nullptr || !SetupFindFirstLineW(inf, L"Version", key,
+                &context)) {
+            return false;
+        }
+        DWORD required = 0;
+        if (!SetupGetStringFieldW(&context, 1, nullptr, 0, &required) ||
+            required == 0 || required > 4096) {
+            return false;
+        }
+        std::vector<wchar_t> buffer(required, L'\0');
+        if (!SetupGetStringFieldW(&context, 1, buffer.data(), required, nullptr)) {
+            return false;
+        }
+        value->assign(buffer.data());
+        return true;
+    };
+
+    std::wstring componentClass;
+    std::wstring classGuid;
+    if (!readVersionField(L"Class", &componentClass) ||
+        !readVersionField(L"ClassGuid", &classGuid)) {
+        return false;
+    }
+    if (osBuild >= 22000) {
+        return SameName(componentClass, L"AudioProcessingObject") &&
+            SameName(classGuid,
+                L"{5989fce8-9cd0-467d-8a6a-5419e31529d4}");
+    }
+    return SameName(componentClass, L"SoftwareComponent") &&
+        SameName(classGuid, L"{5c4c3332-344d-483c-8739-259e934c9cc8}");
+}
+
+bool AreApoPnpProvisionEndpointFxStatesReady(
+    std::span<const ApoInstallPreflightResult> endpointStates) {
+    return !endpointStates.empty() && std::all_of(endpointStates.begin(),
+        endpointStates.end(), [](const ApoInstallPreflightResult& state) {
+            return state.status == ApoInstallPreflightStatus::ReadyForPackage;
+        });
+}
+
 }  // namespace detail
 
 bool CaptureApoPnpProvisionPreflight(
@@ -756,10 +811,36 @@ bool CaptureApoPnpProvisionPreflight(
             errorMessage)) {
         return false;
     }
+    if (!detail::MatchesApoComponentInfProfile(
+            packageDirectory / L"MeetingAudioNormalizerSystemGainAPO.inf",
+            osBuild)) {
+        return fail(L"APO 组件 INF 的 Class/ClassGuid 与当前 Windows build 不匹配。");
+    }
     if (!CaptureProvisioningSnapshot(parentInstanceId, osBuild, targets,
             candidate.extensionPackage, candidate.componentPackage, nullptr,
             &candidate.snapshot, errorMessage)) {
         return false;
+    }
+    std::vector<ApoInstallPreflightResult> endpointFxStates;
+    endpointFxStates.reserve(targets.size());
+    for (const auto& target : targets) {
+        ApoEndpointFxSnapshot endpointFx;
+        if (!CaptureApoEndpointFxSnapshot(target.endpointId, &endpointFx,
+                errorMessage)) {
+            return false;
+        }
+        endpointFxStates.push_back(ClassifyApoEndpointFxSnapshot(endpointFx));
+    }
+    if (!detail::AreApoPnpProvisionEndpointFxStatesReady(endpointFxStates)) {
+        for (std::size_t index = 0; index < endpointFxStates.size(); ++index) {
+            const auto& state = endpointFxStates[index];
+            if (state.status != ApoInstallPreflightStatus::ReadyForPackage) {
+                SetError(errorMessage, L"所选端点 " + targets[index].endpointId +
+                    L" 的现有 FxProperties 效果链尚未确认安全：" + state.reason);
+                return false;
+            }
+        }
+        return fail(L"PnP 初始预检未能确认所有目标端点的 FxProperties 效果链。");
     }
     *result = std::move(candidate);
     return true;

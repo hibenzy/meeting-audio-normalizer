@@ -1,5 +1,6 @@
 #pragma once
 
+#include "meeting_audio/apo_install_preflight.h"
 #include "meeting_audio/apo_pnp_provision_executor.h"
 #include "meeting_audio/win32_apo_pnp_package_stager.h"
 
@@ -30,6 +31,13 @@ bool HasExactCurrentBaseDriverCandidate(
 bool AreApoPnpProvisionTargetsBound(
     std::wstring_view parentInstanceId,
     std::span<const ApoPnpProvisionTarget> targets);
+
+bool MatchesApoComponentInfProfile(
+    const std::filesystem::path& componentInfPath,
+    std::uint32_t osBuild);
+
+bool AreApoPnpProvisionEndpointFxStatesReady(
+    std::span<const ApoInstallPreflightResult> endpointStates);
 
 }  // namespace detail
 

@@ -206,6 +206,8 @@ public:
         ignored.clear();
         std::filesystem::remove(path_ / L"MeetingAudioNormalizerAudioExtension.cat", ignored);
         ignored.clear();
+        std::filesystem::remove(path_ / L"MeetingAudioNormalizerSystemGainAPO.inf", ignored);
+        ignored.clear();
         std::filesystem::remove(path_, ignored);
     }
 
@@ -218,6 +220,16 @@ public:
         inf << "[Version]\r\nCatalogFile=MeetingAudioNormalizerAudioExtension.cat\r\n";
         cat << "unsigned fixture";
         return inf.good() && cat.good();
+    }
+
+    bool WriteComponentInf(const char* componentClass, const char* classGuid) const {
+        std::ofstream inf(path_ / L"MeetingAudioNormalizerSystemGainAPO.inf",
+            std::ios::binary);
+        inf << "[Version]\r\n"
+            << "Signature = \"$WINDOWS NT$\"\r\n"
+            << "Class = " << componentClass << "\r\n"
+            << "ClassGuid = " << classGuid << "\r\n";
+        return inf.good();
     }
 
     const std::filesystem::path& Path() const noexcept { return path_; }
@@ -385,6 +397,57 @@ bool TestInitialPreflightRejectsUnsignedPackage() {
         "initial preflight rejects unsigned INF before device enumeration");
 }
 
+bool TestComponentInfProfileMustMatchOsBuild() {
+    TempPackageDirectory directory;
+    if (!Expect(directory.Create(), "create INF profile fixture") ||
+        !Expect(directory.WriteComponentInf("SoftwareComponent",
+            "{5c4c3332-344d-483c-8739-259e934c9cc8}"),
+            "write Windows 10 component profile")) {
+        return false;
+    }
+    const auto componentInf = directory.Path() /
+        L"MeetingAudioNormalizerSystemGainAPO.inf";
+    if (!Expect(detail::MatchesApoComponentInfProfile(componentInf, 19044),
+            "Windows 10 build accepts the SoftwareComponent INF")) {
+        return false;
+    }
+    if (!Expect(!detail::MatchesApoComponentInfProfile(componentInf, 22621),
+            "Windows 11 build rejects the Windows 10 component INF")) {
+        return false;
+    }
+    if (!Expect(directory.WriteComponentInf("AudioProcessingObject",
+            "{5989fce8-9cd0-467d-8a6a-5419e31529d4}"),
+            "write Windows 11 component profile")) {
+        return false;
+    }
+    return Expect(detail::MatchesApoComponentInfProfile(componentInf, 22621),
+        "Windows 11 build accepts the AudioProcessingObject INF");
+}
+
+bool TestPnpProvisionRequiresCleanEndpointEffectChains() {
+    ApoInstallPreflightResult ready;
+    ready.status = ApoInstallPreflightStatus::ReadyForPackage;
+    std::vector<ApoInstallPreflightResult> states{ready};
+    if (!Expect(detail::AreApoPnpProvisionEndpointFxStatesReady(states),
+            "clean endpoint effect chains permit a first-install preflight")) {
+        return false;
+    }
+    states.front().status = ApoInstallPreflightStatus::LegacyR6ReferenceNeedsRecovery;
+    if (!Expect(!detail::AreApoPnpProvisionEndpointFxStatesReady(states),
+            "legacy R6 reference blocks PnP provisioning")) {
+        return false;
+    }
+    states.front() = ready;
+    states.push_back({ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation,
+        L"third-party effect chain"});
+    if (!Expect(!detail::AreApoPnpProvisionEndpointFxStatesReady(states),
+            "unvalidated third-party effect chain blocks PnP provisioning")) {
+        return false;
+    }
+    return Expect(!detail::AreApoPnpProvisionEndpointFxStatesReady({}),
+        "empty endpoint effect-chain set is not accepted");
+}
+
 }  // namespace
 
 int main() {
@@ -394,7 +457,9 @@ int main() {
         TestPackageStagerRejectsMismatchedSourceHash() &&
         TestCurrentDriverCandidateMustBeUniqueAndExact() &&
         TestPreflightTargetsMustBeBoundToOneParent() &&
-        TestInitialPreflightRejectsUnsignedPackage();
+        TestInitialPreflightRejectsUnsignedPackage() &&
+        TestComponentInfProfileMustMatchOsBuild() &&
+        TestPnpProvisionRequiresCleanEndpointEffectChains();
     if (passed) std::cout << "All APO PnP provisioning executor tests passed.\n";
     return passed ? 0 : 1;
 }
