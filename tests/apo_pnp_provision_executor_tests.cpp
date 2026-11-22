@@ -1,8 +1,10 @@
 #include "meeting_audio/apo_pnp_provision_executor.h"
+#include "meeting_audio/win32_apo_pnp_package_stager.h"
 
 #include <Windows.h>
 
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <system_error>
@@ -185,6 +187,43 @@ private:
     ApoPnpProvisionSnapshot snapshot_;
 };
 
+class TempPackageDirectory final {
+public:
+    TempPackageDirectory() {
+        static unsigned int sequence = 0;
+        path_ = std::filesystem::temp_directory_path() /
+            (L"MeetingAudioNormalizer-PnpPackage-" +
+             std::to_wstring(GetCurrentProcessId()) + L"-" +
+             std::to_wstring(GetTickCount64()) + L"-" +
+             std::to_wstring(++sequence));
+    }
+
+    ~TempPackageDirectory() {
+        std::error_code ignored;
+        std::filesystem::remove(path_ / L"AudioDeviceExtension.inf", ignored);
+        ignored.clear();
+        std::filesystem::remove(path_ / L"MeetingAudioNormalizerAudioExtension.cat", ignored);
+        ignored.clear();
+        std::filesystem::remove(path_, ignored);
+    }
+
+    bool Create() {
+        std::error_code error;
+        if (!std::filesystem::create_directory(path_, error) || error) return false;
+        std::ofstream inf(path_ / L"AudioDeviceExtension.inf", std::ios::binary);
+        std::ofstream cat(path_ / L"MeetingAudioNormalizerAudioExtension.cat",
+            std::ios::binary);
+        inf << "[Version]\r\nCatalogFile=MeetingAudioNormalizerAudioExtension.cat\r\n";
+        cat << "unsigned fixture";
+        return inf.good() && cat.good();
+    }
+
+    const std::filesystem::path& Path() const noexcept { return path_; }
+
+private:
+    std::filesystem::path path_;
+};
+
 bool TestOrderedExecutionAndDurableIntent() {
     auto current = MakeInitialSnapshot();
     auto journal = MakeJournal(current);
@@ -257,12 +296,25 @@ bool TestUntrustedPackageStopsBeforeApply() {
         "untrusted package must be persisted as a conflict without applying it");
 }
 
+bool TestPackageStagerRejectsMismatchedSourceHash() {
+    TempPackageDirectory directory;
+    if (!Expect(directory.Create(), "create package fixture files")) return false;
+    Win32ApoPnpPackageStager stager(directory.Path());
+    auto package = MakeExtensionPackage();
+    package.infSha256 = std::wstring(64, L'0');
+    std::wstring error;
+    const bool accepted = stager.VerifySourcePackage(package, &error);
+    return Expect(!accepted && !error.empty(),
+        "source INF hash mismatch must stop before SetupCopyOEMInf");
+}
+
 }  // namespace
 
 int main() {
     const bool passed = TestOrderedExecutionAndDurableIntent() &&
         TestRetryAndRecoveryAfterLostCompletion() &&
-        TestUntrustedPackageStopsBeforeApply();
+        TestUntrustedPackageStopsBeforeApply() &&
+        TestPackageStagerRejectsMismatchedSourceHash();
     if (passed) std::cout << "All APO PnP provisioning executor tests passed.\n";
     return passed ? 0 : 1;
 }

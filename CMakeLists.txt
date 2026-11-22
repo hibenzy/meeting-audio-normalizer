@@ -74,7 +74,9 @@ add_library(meeting_audio_system_gain STATIC
     src/audio/apo_install_preflight.cpp
     src/audio/apo_pnp_provision_journal.cpp
     src/audio/apo_pnp_provision_executor.cpp
+    src/audio/win32_apo_driver_package.cpp
     src/audio/win32_apo_install_journal_device_store.cpp
+    src/audio/win32_apo_pnp_package_stager.cpp
     src/audio/system_gain_control.cpp
     src/audio/system_gain_meter.cpp
     src/audio/system_gain_stage.cpp
