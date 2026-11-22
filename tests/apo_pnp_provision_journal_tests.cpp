@@ -1,0 +1,262 @@
+#include "meeting_audio/apo_pnp_provision_journal.h"
+
+#include <Windows.h>
+
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <string>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+namespace {
+
+constexpr wchar_t kEndpointGuid[] = L"{01234567-89AB-CDEF-0123-456789ABCDEF}";
+constexpr wchar_t kEndpointId[] =
+    L"{0.0.0.00000000}.{01234567-89AB-CDEF-0123-456789ABCDEF}";
+constexpr wchar_t kParentInstanceId[] = L"HDAUDIO\\FUNC_01&VEN_10EC&DEV_0662";
+
+bool Expect(bool condition, const char* message) {
+    if (condition) return true;
+    std::cerr << "FAIL: " << message << '\n';
+    return false;
+}
+
+meeting_audio::ApoPnpDriverPackageIdentity MakeExtensionPackage() {
+    return {
+        L"AudioDeviceExtension.inf",
+        L"MeetingAudioNormalizerAudioExtension.cat",
+        std::wstring(64, L'A'),
+        std::wstring(64, L'B'),
+    };
+}
+
+meeting_audio::ApoPnpDriverPackageIdentity MakeComponentPackage() {
+    return {
+        L"MeetingAudioNormalizerSystemGainAPO.inf",
+        L"MeetingAudioNormalizerSystemGainAPO.cat",
+        std::wstring(64, L'C'),
+        std::wstring(64, L'D'),
+    };
+}
+
+meeting_audio::ApoPnpProvisionTarget MakeTarget() {
+    meeting_audio::ApoPnpProvisionTarget target;
+    target.endpointId = kEndpointId;
+    target.endpointGuid = kEndpointGuid;
+    target.endpointInstanceId =
+        L"SWD\\MMDEVAPI\\{01234567-89AB-CDEF-0123-456789ABCDEF}";
+    target.parentInstanceId = kParentInstanceId;
+    target.renderEndpoint = true;
+    return target;
+}
+
+meeting_audio::ApoPnpProvisionSnapshot MakeMissingSnapshot() {
+    meeting_audio::ApoPnpProvisionSnapshot snapshot;
+    snapshot.parentInstanceId = kParentInstanceId;
+    snapshot.parentPresent = true;
+    snapshot.extensionPackage = meeting_audio::ApoPnpPackageObservation::Missing;
+    snapshot.componentPackage = meeting_audio::ApoPnpPackageObservation::Missing;
+    snapshot.component = meeting_audio::ApoPnpComponentObservation::Missing;
+    return snapshot;
+}
+
+void MarkExtensionTrusted(meeting_audio::ApoPnpProvisionSnapshot* snapshot) {
+    snapshot->extensionPackage = meeting_audio::ApoPnpPackageObservation::ExactTrusted;
+    snapshot->observedExtensionPackage = MakeExtensionPackage();
+}
+
+void MarkComponentPackageTrusted(meeting_audio::ApoPnpProvisionSnapshot* snapshot) {
+    snapshot->componentPackage = meeting_audio::ApoPnpPackageObservation::ExactTrusted;
+    snapshot->observedComponentPackage = MakeComponentPackage();
+}
+
+bool MakeJournal(const meeting_audio::ApoPnpProvisionSnapshot& snapshot,
+    meeting_audio::ApoPnpProvisionJournal* journal) {
+    return meeting_audio::BuildApoPnpProvisionJournal(
+        L"{AAAAAAAA-1111-2222-3333-444444444444}", L"windows-10-x64",
+        kParentInstanceId, 19044, MakeExtensionPackage(), MakeComponentPackage(),
+        {MakeTarget()}, snapshot, journal);
+}
+
+class JournalFiles final {
+public:
+    JournalFiles() {
+        const auto root = std::filesystem::temp_directory_path();
+        static unsigned int sequence = 0;
+        const auto name = L"MeetingAudioNormalizer-PnpJournal-" +
+            std::to_wstring(GetCurrentProcessId()) + L"-" +
+            std::to_wstring(GetTickCount64()) + L"-" +
+            std::to_wstring(++sequence) + L".bin";
+        path_ = (root / name).wstring();
+        corruptPath_ = path_ + L".corrupt";
+    }
+
+    ~JournalFiles() {
+        std::error_code ignored;
+        std::filesystem::remove(std::filesystem::path(path_), ignored);
+        ignored.clear();
+        std::filesystem::remove(std::filesystem::path(path_ + L".lock"), ignored);
+        ignored.clear();
+        std::filesystem::remove(std::filesystem::path(corruptPath_), ignored);
+    }
+
+    const std::wstring& Path() const noexcept { return path_; }
+    const std::wstring& CorruptPath() const noexcept { return corruptPath_; }
+
+private:
+    std::wstring path_;
+    std::wstring corruptPath_;
+};
+
+bool TestOrderedProvisioningAndCrashRecovery() {
+    using namespace meeting_audio;
+    auto current = MakeMissingSnapshot();
+    ApoPnpProvisionJournal journal;
+    if (!Expect(MakeJournal(current, &journal), "build a new Windows 10 journal")) return false;
+    if (!Expect(journal.operations.size() == 3 &&
+            journal.operations[0].kind == ApoPnpProvisionOperationKind::StageExtensionPackage &&
+            journal.operations[1].kind == ApoPnpProvisionOperationKind::StageComponentPackage &&
+            journal.operations[2].kind == ApoPnpProvisionOperationKind::InstallParentExtension,
+            "journal must use the fixed safe operation order")) return false;
+
+    if (!Expect(PlanApoPnpProvisionRecovery(journal, 0, current).action ==
+            ApoPnpProvisionRecoveryAction::Execute,
+            "missing extension package should be executable")) return false;
+    if (!Expect(BeginApoPnpProvisionOperation(&journal, 0, current),
+            "persist intent state for extension staging")) return false;
+    if (!Expect(PlanApoPnpProvisionRecovery(journal, 0, current).action ==
+            ApoPnpProvisionRecoveryAction::RetryAfterCrash,
+            "a durable intent with the before-state should be retryable")) return false;
+
+    MarkExtensionTrusted(&current);
+    if (!Expect(RecordApoPnpProvisionOperationRecovered(&journal, 0, current),
+            "record exact extension package after restart")) return false;
+    if (!Expect(PlanApoPnpProvisionRecovery(journal, 1, current).action ==
+            ApoPnpProvisionRecoveryAction::Execute,
+            "component staging waits for the exact extension package")) return false;
+    if (!Expect(BeginApoPnpProvisionOperation(&journal, 1, current),
+            "persist intent state for component staging")) return false;
+    MarkComponentPackageTrusted(&current);
+    if (!Expect(CompleteApoPnpProvisionOperation(&journal, 1, current),
+            "complete component staging only after fresh exact readback")) return false;
+    if (!Expect(PlanApoPnpProvisionRecovery(journal, 2, current).action ==
+            ApoPnpProvisionRecoveryAction::Execute,
+            "parent installation follows both trusted packages")) return false;
+    if (!Expect(BeginApoPnpProvisionOperation(&journal, 2, current),
+            "persist intent state before parent installation")) return false;
+    current.component = ApoPnpComponentObservation::ExactReady;
+    if (!Expect(CompleteApoPnpProvisionOperation(&journal, 2, current),
+            "parent install completes only after exact component readback")) return false;
+    return Expect(journal.phase == ApoPnpProvisionPhase::ComponentReady &&
+            ValidateApoPnpProvisionJournal(journal),
+        "all operations should leave a valid ComponentReady journal");
+}
+
+bool TestSnapshotIdentityAndWaitStates() {
+    using namespace meeting_audio;
+    auto current = MakeMissingSnapshot();
+    ApoPnpProvisionJournal journal;
+    if (!Expect(MakeJournal(current, &journal), "build journal for snapshot checks")) return false;
+
+    current.extensionPackage = ApoPnpPackageObservation::Unknown;
+    if (!Expect(PlanApoPnpProvisionRecovery(journal, 0, current).action ==
+            ApoPnpProvisionRecoveryAction::AwaitingSnapshot,
+            "unknown package status should wait for a fresh snapshot")) return false;
+
+    current = MakeMissingSnapshot();
+    current.parentInstanceId = L"HDAUDIO\\FUNC_01&VEN_1234&DEV_5678";
+    if (!Expect(PlanApoPnpProvisionRecovery(journal, 0, current).action ==
+            ApoPnpProvisionRecoveryAction::ParentMismatch,
+            "a different audio parent must be rejected")) return false;
+
+    current = MakeMissingSnapshot();
+    current.extensionPackage = ApoPnpPackageObservation::ExactTrusted;
+    current.observedExtensionPackage = MakeExtensionPackage();
+    current.observedExtensionPackage.infSha256[0] = L'F';
+    if (!Expect(!MakeJournal(current, &journal),
+            "journal creation must reject a trusted but different package hash")) return false;
+
+    current = MakeMissingSnapshot();
+    MarkExtensionTrusted(&current);
+    MarkComponentPackageTrusted(&current);
+    current.component = ApoPnpComponentObservation::ExactNotStarted;
+    if (!Expect(MakeJournal(current, &journal),
+            "an installed but not-started component may be journaled for observation")) return false;
+    return Expect(PlanApoPnpProvisionRecovery(journal, 2, current).action ==
+            ApoPnpProvisionRecoveryAction::AwaitingDevice,
+            "an exact component that has not started should wait for re-enumeration");
+}
+
+bool TestConflictAndTargetValidation() {
+    using namespace meeting_audio;
+    auto current = MakeMissingSnapshot();
+    ApoPnpProvisionJournal journal;
+    if (!Expect(MakeJournal(current, &journal), "build journal for conflict checks")) return false;
+    current.extensionPackage = ApoPnpPackageObservation::Untrusted;
+    if (!Expect(PlanApoPnpProvisionRecovery(journal, 0, current).action ==
+            ApoPnpProvisionRecoveryAction::Conflict,
+            "an untrusted package must stop recovery")) return false;
+
+    current = MakeMissingSnapshot();
+    auto target = MakeTarget();
+    target.renderEndpoint = false;
+    return Expect(!BuildApoPnpProvisionJournal(
+            L"{BBBBBBBB-1111-2222-3333-444444444444}", L"windows-10-x64",
+            kParentInstanceId, 19044, MakeExtensionPackage(), MakeComponentPackage(),
+            {target}, current, &journal),
+        "capture targets cannot enter a provisioning journal");
+}
+
+bool TestPersistenceChecksumAndRevision() {
+    using namespace meeting_audio;
+    auto current = MakeMissingSnapshot();
+    ApoPnpProvisionJournal journal;
+    if (!Expect(MakeJournal(current, &journal), "build journal for persistence tests")) return false;
+    JournalFiles files;
+    std::wstring error;
+    if (!Expect(SaveApoPnpProvisionJournal(files.Path(), journal, &error),
+            "save initial PnP journal")) return false;
+
+    ApoPnpProvisionJournal loaded;
+    if (!Expect(LoadApoPnpProvisionJournal(files.Path(), &loaded, &error),
+            "load saved PnP journal")) return false;
+    if (!Expect(loaded.transactionId == journal.transactionId &&
+            loaded.extensionPackage.infSha256 == journal.extensionPackage.infSha256 &&
+            loaded.targets.size() == 1 && loaded.operations.size() == 3,
+            "serialized journal should round-trip package and endpoint identity")) return false;
+    if (!Expect(!SaveApoPnpProvisionJournal(files.Path(), journal, &error),
+            "same or older revision must not overwrite a journal")) return false;
+
+    std::ifstream input(std::filesystem::path(files.Path()), std::ios::binary);
+    std::vector<char> bytes((std::istreambuf_iterator<char>(input)),
+        std::istreambuf_iterator<char>());
+    if (!Expect(bytes.size() > 20, "saved journal should contain a payload")) return false;
+    bytes.back() ^= 0x01;
+    std::ofstream output(std::filesystem::path(files.CorruptPath()),
+        std::ios::binary | std::ios::trunc);
+    output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    output.close();
+    if (!Expect(output.good(), "write a corrupted journal copy")) return false;
+    return Expect(!LoadApoPnpProvisionJournal(files.CorruptPath(), &loaded, &error),
+        "CRC mismatch must reject a corrupted journal");
+}
+
+int RunTests() {
+    int failures = 0;
+    failures += TestOrderedProvisioningAndCrashRecovery() ? 0 : 1;
+    failures += TestSnapshotIdentityAndWaitStates() ? 0 : 1;
+    failures += TestConflictAndTargetValidation() ? 0 : 1;
+    failures += TestPersistenceChecksumAndRevision() ? 0 : 1;
+    if (failures == 0) std::cout << "All APO PnP provisioning journal tests passed.\n";
+    return failures == 0 ? 0 : 1;
+}
+
+}  // namespace
+
+int main() {
+    return RunTests();
+}
