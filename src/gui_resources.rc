@@ -33,8 +33,9 @@ BEGIN
     CONTROL         "", IDC_APO_DEVICE_LIST, "SysListView32",
                     WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SHOWSELALWAYS,
                     8, 30, 464, 250
-    LTEXT           "保存只记录设备选择；当前版本没有设备安装包，不会更改系统或设备。",
-                    -1, 8, 286, 340, 32
+    LTEXT           "安装会先核验签名包，再请求管理员确认；缺少包时不会更改系统。",
+                    -1, 8, 286, 246, 32
+    PUSHBUTTON      "安装所选 APO", IDC_APO_INSTALL_SELECTED, 258, 296, 96, 22
     DEFPUSHBUTTON   "保存选择", IDOK, 360, 296, 54, 22
     PUSHBUTTON      "取消", IDCANCEL, 420, 296, 52, 22
 END

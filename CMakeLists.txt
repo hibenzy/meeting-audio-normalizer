@@ -159,6 +159,7 @@ target_link_libraries(meeting_normalizer_gui PRIVATE
     shell32
     comctl32
     comdlg32
+    wintrust
 )
 
 add_executable(meeting_normalizer_apo_manager WIN32

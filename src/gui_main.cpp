@@ -1,7 +1,9 @@
 #include "meeting_audio/feedback_controller.h"
 #include "meeting_audio/apo_component_preflight.h"
+#include "meeting_audio/apo_install_manager_request.h"
 #include "meeting_audio/apo_install_preflight.h"
 #include "meeting_audio/apo_pnp_provision_journal.h"
+#include "meeting_audio/win32_apo_pnp_provision_device_store.h"
 #include "meeting_audio/loopback_capture.h"
 #include "meeting_audio/normalization_engine.h"
 #include "meeting_audio/process_tracker.h"
@@ -17,6 +19,8 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <softpub.h>
+#include <wintrust.h>
 
 #include <algorithm>
 #include <atomic>
@@ -663,7 +667,8 @@ INT_PTR CALLBACK ApoDeviceSelectorDialogProc(
     }
     if (message == WM_COMMAND) {
         switch (LOWORD(wParam)) {
-        case IDOK: {
+        case IDOK:
+        case IDC_APO_INSTALL_SELECTED: {
             HWND list = GetDlgItem(dialog, IDC_APO_DEVICE_LIST);
             const auto initialSelections = context->initialSelections;
             context->selections.clear();
@@ -689,7 +694,7 @@ INT_PTR CALLBACK ApoDeviceSelectorDialogProc(
             std::sort(context->selections.begin(), context->selections.end());
             context->selections.erase(std::unique(context->selections.begin(),
                 context->selections.end()), context->selections.end());
-            EndDialog(dialog, IDOK);
+            EndDialog(dialog, LOWORD(wParam));
             return TRUE;
         }
         case IDCANCEL:
@@ -732,11 +737,40 @@ std::filesystem::path QuickGuideFilePath() {
         kQuickGuideFileName;
 }
 
+std::optional<std::filesystem::path> ApplicationDirectory() {
+    std::wstring modulePath(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, modulePath.data(),
+        static_cast<DWORD>(modulePath.size()));
+    if (length == 0 || length >= modulePath.size()) return std::nullopt;
+    return std::filesystem::path(modulePath.substr(0, length)).parent_path();
+}
+
+bool IsTrustedAuthenticodeFile(const std::filesystem::path& path) {
+    WINTRUST_FILE_INFO fileInfo{};
+    fileInfo.cbStruct = sizeof(fileInfo);
+    fileInfo.pcwszFilePath = path.c_str();
+
+    WINTRUST_DATA trustData{};
+    trustData.cbStruct = sizeof(trustData);
+    trustData.dwUIChoice = WTD_UI_NONE;
+    trustData.fdwRevocationChecks = WTD_REVOKE_NONE;
+    trustData.dwUnionChoice = WTD_CHOICE_FILE;
+    trustData.pFile = &fileInfo;
+    trustData.dwStateAction = WTD_STATEACTION_VERIFY;
+    trustData.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+
+    GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    const LONG verification = WinVerifyTrust(nullptr, &action, &trustData);
+    trustData.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust(nullptr, &action, &trustData);
+    return verification == ERROR_SUCCESS;
+}
+
 std::wstring DefaultQuickGuideText() {
     return L"在应用工作状态下（有声音时），将系统音量调整合适。\r\n"
            L"依次点“刷新”、“检测3秒并设置目标”、“开始均衡”。\r\n"
            L"之后也可以更改“目标控制音量”调整。\r\n"
-           L"“播放设备”选择应用实际输出。APO 补偿需要设备已安装本程序 APO；当前开发分支尚无设备安装器，未检测到回调时保持 0 dB，且会影响该设备的所有声音。\r\n"
+           L"“播放设备”选择应用实际输出。“APO 设备”可查看并安装到受支持的播放设备；安装需要 Windows 信任的签名包和管理员确认。未检测到 APO 回调时补偿保持 0 dB，且会影响该设备的所有声音。\r\n"
            L"停止均衡后，可以重新执行上述操作。";
 }
 
@@ -1205,7 +1239,7 @@ void GuiApp::LayoutControls() {
         NeedsSeparateOutputEndpointRow(clientWidth);
     const bool apoStatusBelowToggle = NeedsSeparateApoStatusRow(clientWidth);
     const int outputRowOffset = separateOutputEndpointRow ? 38 : 0;
-    const int apoStatusRowOffset = apoStatusBelowToggle ? 38 : 0;
+    const int apoStatusRowOffset = apoStatusBelowToggle ? 38 : 12;
     const int advancedRowOffset = outputRowOffset + (narrowLayout ? 38 : 0) +
         apoStatusRowOffset;
     const int sliderX = 140;
@@ -1215,7 +1249,7 @@ void GuiApp::LayoutControls() {
     const int outputComboX = separateOutputEndpointRow
         ? 100 : std::max(380, refreshX - 245);
     const int outputLabelX = separateOutputEndpointRow
-        ? kWindowMargin : outputComboX - 65;
+        ? kWindowMargin : outputComboX - 75;
     const int outputComboWidth = separateOutputEndpointRow
         ? std::max(80, right - outputComboX)
         : std::max(80, refreshX - outputComboX - 10);
@@ -1262,7 +1296,7 @@ void GuiApp::LayoutControls() {
         (narrowLayout ? 150 : 118) + outputRowOffset, 255, 24, true);
     place(apoDeviceStatusLabel_, apoStatusBelowToggle ? kWindowMargin : 400,
         (narrowLayout ? 150 : 118) + outputRowOffset +
-            (apoStatusBelowToggle ? 26 : 0),
+            (apoStatusBelowToggle ? 32 : 0),
         apoStatusBelowToggle ? explanationWidth : right - 400,
         36, true);
     place(advancedButton_, right - 108, 12, 108, 28, true);
@@ -1986,9 +2020,10 @@ void GuiApp::ShowApoDeviceSelector() {
         SetStatus(L"无法打开 APO 设备选择器。");
         return;
     }
-    if (result != IDOK) {
+    if (result != IDOK && result != IDC_APO_INSTALL_SELECTED) {
         return;
     }
+    const bool installRequested = result == IDC_APO_INSTALL_SELECTED;
 
     std::vector<ApoPnpProvisionTarget> provisioningTargets;
     for (const auto& row : context.rows) {
@@ -2025,10 +2060,99 @@ void GuiApp::ShowApoDeviceSelector() {
     apoSelectedRenderEndpointIds_ = std::move(context.selections);
     RefreshApoPreflightStatus(true);
     ApplyRuntimeSliderChanges();
-    SetStatus(std::format(
-        L"已保存 {} 个播放设备选择；{} 个可预检安装目标分为 {} 个父设备事务。当前版本不会安装或更改设备。",
-        apoSelectedRenderEndpointIds_.size(), provisioningTargets.size(),
-        provisioningGroups.size()));
+    if (!installRequested) {
+        SetStatus(std::format(
+            L"已保存 {} 个播放设备选择；{} 个可预检安装目标分为 {} 个父设备事务。",
+            apoSelectedRenderEndpointIds_.size(), provisioningTargets.size(),
+            provisioningGroups.size()));
+        return;
+    }
+
+    if (provisioningTargets.empty() || provisioningGroups.empty()) {
+        SetStatus(L"没有已选择且通过安装预检的播放设备；未申请管理员权限。");
+        return;
+    }
+    if (provisioningTargets.size() > 128) {
+        SetStatus(L"单次最多安装 128 个播放设备；未申请管理员权限。");
+        return;
+    }
+
+    const auto executableDirectory = ApplicationDirectory();
+    if (!executableDirectory.has_value()) {
+        SetStatus(L"无法定位程序目录；未申请管理员权限。");
+        return;
+    }
+    const auto packageDirectory = *executableDirectory / L"apo-packages";
+    for (const auto& group : provisioningGroups) {
+        std::uint32_t osBuild = 0;
+        for (const auto& target : group.targets) {
+            const auto snapshot = std::find_if(componentSnapshots.begin(),
+                componentSnapshots.end(), [&target](const auto& candidate) {
+                    return candidate.endpointId == target.endpointId;
+                });
+            if (snapshot == componentSnapshots.end() || snapshot->osBuild == 0 ||
+                (osBuild != 0 && osBuild != snapshot->osBuild)) {
+                SetStatus(L"无法确认所选设备的 Windows build；未申请管理员权限。");
+                return;
+            }
+            osBuild = snapshot->osBuild;
+        }
+        meeting_audio::ApoPnpProvisionPreflightResult packagePreflight;
+        std::wstring preflightError;
+        if (!meeting_audio::CaptureApoPnpProvisionPreflight(
+                group.parentInstanceId, osBuild, group.targets,
+                packageDirectory, &packagePreflight, &preflightError)) {
+            SetStatus(L"安装包或设备预检未通过；未申请管理员权限。\r\n" +
+                preflightError);
+            return;
+        }
+    }
+
+    const auto managerPath = *executableDirectory /
+        L"meeting_normalizer_apo_manager.exe";
+    std::error_code fileError;
+    if (!std::filesystem::is_regular_file(managerPath, fileError) || fileError) {
+        SetStatus(L"找不到 APO 安装管理器；未申请管理员权限。");
+        return;
+    }
+    if (!IsTrustedAuthenticodeFile(managerPath)) {
+        SetStatus(L"APO 安装管理器没有 Windows 信任的 Authenticode 签名；未申请管理员权限。");
+        return;
+    }
+
+    std::vector<std::wstring_view> requestArguments{L"--install"};
+    requestArguments.reserve(provisioningTargets.size() + 1);
+    for (const auto& target : provisioningTargets) {
+        requestArguments.push_back(target.endpointGuid);
+    }
+    meeting_audio::ApoInstallManagerRequest request;
+    std::wstring requestError;
+    if (!meeting_audio::ParseApoInstallManagerRequest(
+            requestArguments, &request, &requestError)) {
+        SetStatus(L"无法构造受限安装请求；未申请管理员权限。\r\n" +
+            requestError);
+        return;
+    }
+    std::wstring parameters = L"--install";
+    for (const auto& endpointGuid : request.endpointGuids) {
+        parameters += L" " + endpointGuid;
+    }
+    SHELLEXECUTEINFOW launch{};
+    launch.cbSize = sizeof(launch);
+    launch.hwnd = window_;
+    launch.lpVerb = L"runas";
+    launch.lpFile = managerPath.c_str();
+    launch.lpParameters = parameters.c_str();
+    launch.lpDirectory = executableDirectory->c_str();
+    launch.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&launch)) {
+        const DWORD errorCode = GetLastError();
+        SetStatus(errorCode == ERROR_CANCELLED
+            ? L"已取消管理员授权；没有提交安装请求。"
+            : std::format(L"无法启动 APO 安装管理器（Windows 错误 {}）。", errorCode));
+        return;
+    }
+    SetStatus(L"已启动管理员安装管理器；请核对其中的设备清单并确认或取消。安装结果会由管理器单独报告。");
 }
 
 void GuiApp::RefreshTargets(bool announce) {
@@ -4321,7 +4445,7 @@ LRESULT GuiApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 }
                 ApplyRuntimeSliderChanges();
                 if (SendMessageW(apoCompensationCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED) {
-                    SetStatus(L"该功能需要所选设备已安装并加载本程序 APO，且会增大该设备上的所有声音；此开发分支尚无设备安装器，未检测到有效回调时保持 0 dB。");
+                    SetStatus(L"该功能需要所选设备已安装并加载本程序 APO，且会增大该设备上的所有声音；安装须有 Windows 信任的签名包和签名管理器。未检测到有效回调时保持 0 dB。");
                 }
             }
             break;

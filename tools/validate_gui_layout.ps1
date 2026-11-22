@@ -148,6 +148,64 @@ public static class GuiLayoutValidator
             Thread.Sleep(250);
             results.Add(Audit(window, "default"));
 
+            if (!PostMessage(window, WmCommand, new IntPtr(1028), IntPtr.Zero))
+            {
+                throw new InvalidOperationException("Unable to open the APO device selector.");
+            }
+            IntPtr selector = FindVisibleWindowByTitle(process.Id,
+                "APO \u8bbe\u5907\u9009\u62e9\u5668", 5000);
+            if (selector == IntPtr.Zero)
+            {
+                throw new InvalidOperationException("The APO device selector did not open.");
+            }
+            IntPtr endpointList = GetDlgItem(selector, 206);
+            IntPtr installButton = GetDlgItem(selector, 207);
+            IntPtr saveButton = GetDlgItem(selector, 1);
+            IntPtr cancelButton = GetDlgItem(selector, 2);
+            if (endpointList == IntPtr.Zero || installButton == IntPtr.Zero ||
+                saveButton == IntPtr.Zero || cancelButton == IntPtr.Zero ||
+                WindowText(installButton) != "\u5b89\u88c5\u6240\u9009 APO")
+            {
+                throw new InvalidOperationException(
+                    "The APO selector is missing its endpoint list or install/save/cancel controls.");
+            }
+            Rect selectorClient;
+            GetClientRect(selector, out selectorClient);
+            var selectorOrigin = new Point();
+            ClientToScreen(selector, ref selectorOrigin);
+            Rect endpointListBounds;
+            Rect installButtonBounds;
+            Rect saveButtonBounds;
+            Rect cancelButtonBounds;
+            GetWindowRect(endpointList, out endpointListBounds);
+            GetWindowRect(installButton, out installButtonBounds);
+            GetWindowRect(saveButton, out saveButtonBounds);
+            GetWindowRect(cancelButton, out cancelButtonBounds);
+            if (!InsideClient(endpointListBounds, selectorOrigin, selectorClient) ||
+                !InsideClient(installButtonBounds, selectorOrigin, selectorClient) ||
+                !InsideClient(saveButtonBounds, selectorOrigin, selectorClient) ||
+                !InsideClient(cancelButtonBounds, selectorOrigin, selectorClient) ||
+                Intersects(endpointListBounds, installButtonBounds) ||
+                Intersects(installButtonBounds, saveButtonBounds) ||
+                Intersects(saveButtonBounds, cancelButtonBounds) ||
+                Intersects(installButtonBounds, cancelButtonBounds))
+            {
+                throw new InvalidOperationException(
+                    "The APO selector's device list and action buttons overlap or leave the dialog.");
+            }
+            int endpointRowCount = SendMessage(endpointList, 0x1004,
+                IntPtr.Zero, IntPtr.Zero).ToInt32();
+            results.Add(String.Format(
+                "APO selector: {0} rows; install/save/cancel controls present; no overlap/overflow.",
+                endpointRowCount));
+            SendMessage(selector, WmCommand, new IntPtr(2), IntPtr.Zero);
+            Thread.Sleep(100);
+            if (IsWindowVisible(selector))
+            {
+                throw new InvalidOperationException(
+                    "The APO selector did not close after cancel; user selections were not saved.");
+            }
+
             var defaultNarrowSizes = new[]
             {
                 new Point { X = 700, Y = 660 },
@@ -242,14 +300,14 @@ public static class GuiLayoutValidator
 
             SimulateDpiChange(window, 120, 780, 680);
             Thread.Sleep(250);
-            results.Add(AssertMinimumTrackSize(window, 120, 440, 650,
+            results.Add(AssertMinimumTrackSize(window, 120, 440, 688,
                 "simulated WM_DPICHANGED at 125% (OS DPI unchanged)"));
             results.Add(Audit(window,
                 "simulated WM_DPICHANGED layout at 125% (OS DPI unchanged)"));
 
             SimulateDpiChange(window, 144, 780, 680);
             Thread.Sleep(250);
-            results.Add(AssertMinimumTrackSize(window, 144, 440, 650,
+            results.Add(AssertMinimumTrackSize(window, 144, 440, 688,
                 "simulated WM_DPICHANGED at 150% (OS DPI unchanged)"));
             results.Add(Audit(window,
                 "simulated WM_DPICHANGED layout at 150% (OS DPI unchanged)"));
@@ -298,6 +356,52 @@ public static class GuiLayoutValidator
             Thread.Sleep(100);
         }
         return IntPtr.Zero;
+    }
+
+    private static IntPtr FindVisibleWindowByTitle(
+        int processId, string expectedTitle, int timeoutMilliseconds)
+    {
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMilliseconds);
+        while (DateTime.UtcNow < deadline)
+        {
+            IntPtr found = IntPtr.Zero;
+            EnumWindows((window, _) =>
+            {
+                uint ownerProcessId;
+                GetWindowThreadProcessId(window, out ownerProcessId);
+                if (ownerProcessId == (uint)processId && IsWindowVisible(window) &&
+                    WindowText(window) == expectedTitle)
+                {
+                    found = window;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+            if (found != IntPtr.Zero) return found;
+            Thread.Sleep(100);
+        }
+        return IntPtr.Zero;
+    }
+
+    private static string WindowText(IntPtr window)
+    {
+        var text = new StringBuilder(256);
+        GetWindowTextW(window, text, text.Capacity);
+        return text.ToString();
+    }
+
+    private static bool InsideClient(Rect bounds, Point origin, Rect client)
+    {
+        return bounds.Left >= origin.X + client.Left &&
+            bounds.Top >= origin.Y + client.Top &&
+            bounds.Right <= origin.X + client.Right &&
+            bounds.Bottom <= origin.Y + client.Bottom;
+    }
+
+    private static bool Intersects(Rect first, Rect second)
+    {
+        return first.Left < second.Right && second.Left < first.Right &&
+            first.Top < second.Bottom && second.Top < first.Bottom;
     }
 
     private static string Audit(IntPtr window, string state, bool checkWorkArea = true)
@@ -470,11 +574,8 @@ public static class GuiLayoutValidator
         var monitorInfo = new MonitorInfo { Size = Marshal.SizeOf(typeof(MonitorInfo)) };
         if (GetMonitorInfoW(MonitorFromWindow(window, 2), ref monitorInfo))
         {
-            uint actualDpi = GetDpiForWindow(window);
-            int workWidth = MulDiv(monitorInfo.Work.Right - monitorInfo.Work.Left,
-                (int)actualDpi, 96);
-            int workHeight = MulDiv(monitorInfo.Work.Bottom - monitorInfo.Work.Top,
-                (int)actualDpi, 96);
+            int workWidth = monitorInfo.Work.Right - monitorInfo.Work.Left;
+            int workHeight = monitorInfo.Work.Bottom - monitorInfo.Work.Top;
             expectedWidth = Math.Min(expectedWidth,
                 workWidth);
             expectedHeight = Math.Min(expectedHeight,
