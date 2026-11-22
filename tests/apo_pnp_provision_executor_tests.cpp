@@ -327,6 +327,34 @@ bool TestPackageStagerRejectsMismatchedSourceHash() {
         "source INF hash mismatch must stop before SetupCopyOEMInf");
 }
 
+bool TestPublishedOemInfPathIsValidatedBeforeUsingItsFileName() {
+    std::wstring fileName;
+    if (!Expect(detail::ExtractPublishedOemInfName(
+            L"C:\\Windows\\INF\\oem42.inf", L"C:\\Windows", &fileName),
+            "SetupAPI's fully qualified published INF path is accepted")) {
+        return false;
+    }
+    if (!Expect(fileName == L"oem42.inf",
+            "the extracted name is the published OEM INF basename")) {
+        return false;
+    }
+    if (!Expect(!detail::ExtractPublishedOemInfName(
+            L"C:\\Windows\\System32\\drivers\\oem42.inf",
+            L"C:\\Windows", &fileName),
+            "an OEM-named INF outside the Windows INF directory is rejected")) {
+        return false;
+    }
+    if (!Expect(!detail::ExtractPublishedOemInfName(
+            L"oem42.inf", L"C:\\Windows", &fileName),
+            "a relative OEM INF name is rejected")) {
+        return false;
+    }
+    return Expect(!detail::ExtractPublishedOemInfName(
+            L"C:\\Windows\\INF\\oemsetup.inf",
+            L"C:\\Windows", &fileName),
+        "an invalid published OEM INF basename is rejected");
+}
+
 bool TestCurrentDriverCandidateMustBeUniqueAndExact() {
     const std::vector<std::wstring> exactCandidate{
         L"C:\\Windows\\INF\\oem42.inf"};
@@ -460,6 +488,7 @@ int main() {
         TestRetryAndRecoveryAfterLostCompletion() &&
         TestUntrustedPackageStopsBeforeApply() &&
         TestPackageStagerRejectsMismatchedSourceHash() &&
+        TestPublishedOemInfPathIsValidatedBeforeUsingItsFileName() &&
         TestCurrentDriverCandidateMustBeUniqueAndExact() &&
         TestPreflightTargetsMustBeBoundToOneParent() &&
         TestInitialPreflightRejectsUnsignedPackage() &&

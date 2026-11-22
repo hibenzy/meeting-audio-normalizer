@@ -48,6 +48,28 @@ bool IsPublishedOemInf(std::wstring_view fileName) {
 
 }  // namespace
 
+bool detail::ExtractPublishedOemInfName(std::wstring_view publishedInfPath,
+    std::wstring_view windowsDirectory,
+    std::wstring* fileName) {
+    if (fileName == nullptr) return false;
+    fileName->clear();
+    if (publishedInfPath.empty() || windowsDirectory.empty()) return false;
+
+    const std::filesystem::path destination(publishedInfPath);
+    const std::filesystem::path windowsRoot(windowsDirectory);
+    if (!destination.is_absolute() || !windowsRoot.is_absolute()) return false;
+
+    const auto expectedDirectory = (windowsRoot / L"INF").lexically_normal();
+    const auto destinationPath = destination.lexically_normal();
+    const std::wstring destinationDirectory = destinationPath.parent_path().native();
+    if (!SameName(destinationDirectory, expectedDirectory.native())) return false;
+
+    const std::wstring name = destinationPath.filename().native();
+    if (!IsPublishedOemInf(name)) return false;
+    *fileName = name;
+    return true;
+}
+
 Win32ApoPnpPackageStager::Win32ApoPnpPackageStager(
     std::filesystem::path packageDirectory)
     : packageDirectory_(std::move(packageDirectory)) {}
@@ -128,14 +150,24 @@ bool Win32ApoPnpPackageStager::StagePackage(
             std::to_wstring(GetLastError()));
         return false;
     }
-    const std::wstring publishedName(destinationInf.data());
-    if (!IsPublishedOemInf(publishedName)) {
-        SetError(errorMessage, L"SetupAPI 返回的已发布 INF 名称无效。");
+    const std::wstring publishedPath(destinationInf.data());
+    std::array<wchar_t, MAX_PATH> windowsDirectory{};
+    const UINT windowsDirectoryLength = GetWindowsDirectoryW(
+        windowsDirectory.data(), static_cast<UINT>(windowsDirectory.size()));
+    if (windowsDirectoryLength == 0 || windowsDirectoryLength >= windowsDirectory.size()) {
+        SetError(errorMessage, L"无法读取 Windows 目录以核验暂存 INF 路径。");
+        return false;
+    }
+    std::wstring publishedName;
+    if (!detail::ExtractPublishedOemInfName(publishedPath,
+            std::wstring_view(windowsDirectory.data(), windowsDirectoryLength),
+            &publishedName)) {
+        SetError(errorMessage, L"SetupAPI 返回的已发布 INF 路径不在 Windows\\INF 或名称无效。");
         return false;
     }
 
     std::filesystem::path driverStoreInf;
-    if (!GetApoDriverStoreInfPath(publishedName, &driverStoreInf, errorMessage)) {
+    if (!GetApoDriverStoreInfPath(publishedPath, &driverStoreInf, errorMessage)) {
         return false;
     }
     if (!SameName(driverStoreInf.filename().native(), expected.infName) ||

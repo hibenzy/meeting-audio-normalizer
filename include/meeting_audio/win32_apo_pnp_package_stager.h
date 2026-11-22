@@ -4,6 +4,7 @@
 
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 namespace meeting_audio {
 
@@ -24,5 +25,15 @@ public:
 private:
     std::filesystem::path packageDirectory_;
 };
+
+namespace detail {
+
+// Converts SetupCopyOEMInfW's fully qualified destination path to its
+// published OEM INF filename after validating the Windows INF directory.
+bool ExtractPublishedOemInfName(std::wstring_view publishedInfPath,
+    std::wstring_view windowsDirectory,
+    std::wstring* fileName);
+
+}  // namespace detail
 
 }  // namespace meeting_audio

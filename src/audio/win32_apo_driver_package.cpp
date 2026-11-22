@@ -194,8 +194,16 @@ bool ReadSignedApoDriverPackageIdentity(const std::filesystem::path& infPath,
     SP_INF_SIGNER_INFO_W signerInfo{};
     signerInfo.cbSize = sizeof(signerInfo);
     if (!SetupVerifyInfFileW(infPath.c_str(), nullptr, &signerInfo)) {
-        SetError(errorMessage, L"SetupAPI 未能验证驱动包 INF 对应的受信任签名目录: " +
-            Win32ErrorText(GetLastError()));
+        const DWORD setupError = GetLastError();
+        if (setupError == 0xE0000241UL) {
+            SetError(errorMessage,
+                L"Windows 驱动签名策略未信任此 INF 的目录发布者 "
+                L"(0xE0000241)。文件完整性与目录签名仍须由目标系统策略接受。"
+                L"请使用微软返回的签名包，或在启用适用测试签名策略的隔离测试系统上验证。");
+        } else {
+            SetError(errorMessage, L"SetupAPI 未能验证驱动包 INF 对应的受信任签名目录: " +
+                Win32ErrorText(setupError));
+        }
         return false;
     }
     const wchar_t* catalogEnd = std::find(std::begin(signerInfo.CatalogFile),
