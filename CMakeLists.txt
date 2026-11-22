@@ -72,6 +72,7 @@ add_library(meeting_audio_system_gain STATIC
     src/audio/apo_install_journal.cpp
     src/audio/apo_install_journal_executor.cpp
     src/audio/apo_install_workflow.cpp
+    src/audio/apo_install_workflow_store.cpp
     src/audio/apo_install_preflight.cpp
     src/audio/apo_pnp_provision_journal.cpp
     src/audio/apo_pnp_provision_executor.cpp
@@ -345,6 +346,18 @@ if(BUILD_TESTING)
     endif()
 
     add_test(NAME apo_install_workflow_tests COMMAND apo_install_workflow_tests)
+
+    add_executable(apo_install_workflow_store_tests
+        tests/apo_install_workflow_store_tests.cpp
+    )
+
+    target_link_libraries(apo_install_workflow_store_tests PRIVATE meeting_audio_system_gain)
+
+    if(MSVC)
+        target_compile_options(apo_install_workflow_store_tests PRIVATE /W4 /permissive- /EHsc)
+    endif()
+
+    add_test(NAME apo_install_workflow_store_tests COMMAND apo_install_workflow_store_tests)
 
     find_program(POWERSHELL_EXECUTABLE NAMES pwsh powershell)
     if(POWERSHELL_EXECUTABLE)

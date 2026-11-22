@@ -1,0 +1,288 @@
+#include "meeting_audio/apo_install_workflow_store.h"
+
+#include "meeting_audio/apo_component_preflight.h"
+
+#include <Windows.h>
+
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace meeting_audio;
+
+constexpr wchar_t kParentInstanceId[] = L"HDAUDIO\\FUNC_01&VEN_10EC&DEV_0662";
+constexpr wchar_t kOtherParentInstanceId[] = L"USB\\VID_1234&PID_5678\\AUDIO";
+
+bool Expect(bool condition, const char* message) {
+    if (condition) return true;
+    std::cerr << "FAIL: " << message << '\n';
+    return false;
+}
+
+ApoPnpDriverPackageIdentity MakeParentPackage() {
+    return {L"hdaudio.inf", L"hdaudio.cat", std::wstring(64, L'E'),
+        std::wstring(64, L'F')};
+}
+
+ApoPnpDriverPackageIdentity MakeExtensionPackage() {
+    return {L"AudioDeviceExtension.inf",
+        L"MeetingAudioNormalizerAudioExtension.cat", std::wstring(64, L'A'),
+        std::wstring(64, L'B')};
+}
+
+ApoPnpDriverPackageIdentity MakeComponentPackage() {
+    return {L"MeetingAudioNormalizerSystemGainAPO.inf",
+        L"MeetingAudioNormalizerSystemGainAPO.cat", std::wstring(64, L'C'),
+        std::wstring(64, L'D')};
+}
+
+ApoPnpProvisionTarget MakeTarget(unsigned int index, const wchar_t* parent) {
+    const wchar_t* guid = index == 1
+        ? L"{01234567-89AB-CDEF-0123-456789ABCDEF}"
+        : L"{11234567-89AB-CDEF-0123-456789ABCDEF}";
+    const wchar_t* endpointId = index == 1
+        ? L"{0.0.0.00000000}.{01234567-89AB-CDEF-0123-456789ABCDEF}"
+        : L"{0.0.0.00000000}.{11234567-89AB-CDEF-0123-456789ABCDEF}";
+    const wchar_t* instanceId = index == 1
+        ? L"SWD\\MMDEVAPI\\{01234567-89AB-CDEF-0123-456789ABCDEF}"
+        : L"SWD\\MMDEVAPI\\{11234567-89AB-CDEF-0123-456789ABCDEF}";
+    return {endpointId, guid, instanceId, parent, true};
+}
+
+ApoPnpProvisionSnapshot MakeReadySnapshot(const wchar_t* parent) {
+    ApoPnpProvisionSnapshot snapshot;
+    snapshot.parentInstanceId = parent;
+    snapshot.parentPresent = true;
+    snapshot.parentBaseDriverPackage = ApoPnpPackageObservation::ExactTrusted;
+    snapshot.observedParentBaseDriverPackage = MakeParentPackage();
+    snapshot.extensionPackage = ApoPnpPackageObservation::ExactTrusted;
+    snapshot.observedExtensionPackage = MakeExtensionPackage();
+    snapshot.componentPackage = ApoPnpPackageObservation::ExactTrusted;
+    snapshot.observedComponentPackage = MakeComponentPackage();
+    snapshot.component = ApoPnpComponentObservation::ExactReady;
+    return snapshot;
+}
+
+bool BuildPnpJournal(const std::wstring& transactionId, const wchar_t* parent,
+    std::vector<ApoPnpProvisionTarget> targets, bool componentReady,
+    ApoPnpProvisionJournal* journal) {
+    const auto current = componentReady
+        ? MakeReadySnapshot(parent)
+        : [&] {
+            auto snapshot = MakeReadySnapshot(parent);
+            snapshot.extensionPackage = ApoPnpPackageObservation::Missing;
+            snapshot.observedExtensionPackage = {};
+            snapshot.componentPackage = ApoPnpPackageObservation::Missing;
+            snapshot.observedComponentPackage = {};
+            snapshot.component = ApoPnpComponentObservation::Missing;
+            return snapshot;
+        }();
+    std::wstring error;
+    return BuildApoPnpProvisionJournal(transactionId, L"windows-10-x64",
+        parent, 19044, MakeExtensionPackage(), MakeComponentPackage(),
+        std::move(targets), current, journal, &error);
+}
+
+ApoInstallJournalDeviceSnapshot MakeEndpointSnapshot(
+    const ApoPnpProvisionTarget& target) {
+    ApoInstallJournalDeviceSnapshot snapshot;
+    snapshot.endpointFx.endpointId = target.endpointId;
+    snapshot.endpointFx.endpointGuid = target.endpointGuid;
+    snapshot.endpointFx.keyExists = true;
+    snapshot.endpointInstanceId = target.endpointInstanceId;
+    snapshot.parentInstanceId = target.parentInstanceId;
+    snapshot.componentInstanceId = L"SWD\\SYSTEMGAINAPO\\0000";
+    snapshot.componentHardwareId = kSystemGainApoComponentHardwareId;
+    snapshot.publishedInfPath = L"oem55.inf";
+    snapshot.driverVersion = kSystemGainApoComponentDriverVersion;
+    snapshot.osBuild = 19044;
+    return snapshot;
+}
+
+bool BuildEndpointJournal(const ApoPnpProvisionJournal& pnpJournal,
+    const ApoPnpProvisionTarget& target, const wchar_t* transactionId,
+    ApoInstallJournal* journal) {
+    const auto snapshot = MakeEndpointSnapshot(target);
+    std::wstring error;
+    if (!BuildApoInstallJournalForEndpoint(snapshot, transactionId,
+            pnpJournal.componentPackage.infSha256,
+            pnpJournal.componentPackage.catalogSha256, journal, &error)) {
+        return false;
+    }
+    journal->relatedTransactionId = pnpJournal.transactionId;
+    return true;
+}
+
+class TempDirectory final {
+public:
+    TempDirectory() {
+        static unsigned int sequence = 0;
+        path_ = std::filesystem::temp_directory_path() /
+            (L"MeetingAudioNormalizer-WorkflowStore-" +
+                std::to_wstring(GetCurrentProcessId()) + L"-" +
+                std::to_wstring(GetTickCount64()) + L"-" +
+                std::to_wstring(++sequence));
+    }
+
+    ~TempDirectory() {
+        for (const auto& file : files_) {
+            std::error_code ignored;
+            std::filesystem::remove(file, ignored);
+            ignored.clear();
+            std::filesystem::remove(std::filesystem::path(file.wstring() + L".lock"),
+                ignored);
+        }
+        std::error_code ignored;
+        std::filesystem::remove(path_, ignored);
+    }
+
+    bool Create() {
+        std::error_code error;
+        return std::filesystem::create_directory(path_, error) && !error;
+    }
+
+    void Track(const std::filesystem::path& file) { files_.push_back(file); }
+    const std::filesystem::path& Path() const noexcept { return path_; }
+
+private:
+    std::filesystem::path path_;
+    std::vector<std::filesystem::path> files_;
+};
+
+bool TestMultiParentJournalDiscoveryAndNoOverwrite() {
+    TempDirectory directory;
+    if (!Expect(directory.Create(), "create an isolated test journal directory")) return false;
+
+    const std::vector<ApoPnpProvisionTarget> firstTargets{
+        MakeTarget(1, kParentInstanceId), MakeTarget(2, kParentInstanceId)};
+    ApoPnpProvisionJournal firstPnp;
+    if (!Expect(BuildPnpJournal(L"{AAAAAAAA-1111-2222-3333-444444444444}",
+            kParentInstanceId, firstTargets, true, &firstPnp),
+            "build a completed parent transaction for two selected endpoints")) return false;
+
+    std::filesystem::path firstPnpPath;
+    std::wstring error;
+    if (!Expect(SaveApoInstallWorkflowPnpJournal(directory.Path(), firstPnp,
+            &firstPnpPath, &error), "persist the first parent journal") ||
+        !Expect(firstPnpPath.filename().wstring().starts_with(L"pnp-"),
+            "parent journal file name uses a validated GUID token")) return false;
+    directory.Track(firstPnpPath);
+
+    ApoInstallJournal firstEndpoint;
+    ApoInstallJournal secondEndpoint;
+    if (!Expect(BuildEndpointJournal(firstPnp, firstTargets[0],
+                L"{BBBBBBBB-1111-2222-3333-444444444444}", &firstEndpoint) &&
+            BuildEndpointJournal(firstPnp, firstTargets[1],
+                L"{CCCCCCCC-1111-2222-3333-444444444444}", &secondEndpoint),
+            "build endpoint logs bound to the same parent and package identity")) return false;
+
+    std::filesystem::path firstEndpointPath;
+    std::filesystem::path secondEndpointPath;
+    if (!Expect(SaveApoInstallWorkflowEndpointJournal(directory.Path(), firstPnp,
+                firstEndpoint, &firstEndpointPath, &error) &&
+            SaveApoInstallWorkflowEndpointJournal(directory.Path(), firstPnp,
+                secondEndpoint, &secondEndpointPath, &error),
+            "persist endpoint journals after the parent component is ready")) return false;
+    directory.Track(firstEndpointPath);
+    directory.Track(secondEndpointPath);
+    if (!Expect(firstEndpointPath != secondEndpointPath,
+            "endpoint GUIDs map to separate endpoint journal files")) return false;
+
+    ApoInstallWorkflowJournalSet loaded;
+    if (!Expect(LoadApoInstallWorkflowJournalSet(directory.Path(),
+            firstPnp.transactionId, &loaded, &error) &&
+            loaded.pnpJournal.transactionId == firstPnp.transactionId &&
+            loaded.endpointJournals.size() == 2,
+            "loading one parent transaction discovers only its two endpoint journals")) {
+        return false;
+    }
+
+    ApoPnpProvisionJournal otherParent;
+    const std::vector<ApoPnpProvisionTarget> otherTargets{
+        MakeTarget(1, kOtherParentInstanceId)};
+    if (!Expect(BuildPnpJournal(L"{DDDDDDDD-1111-2222-3333-444444444444}",
+            kOtherParentInstanceId, otherTargets, true, &otherParent),
+            "build a separate parent transaction")) return false;
+    std::filesystem::path otherParentPath;
+    if (!Expect(SaveApoInstallWorkflowPnpJournal(directory.Path(), otherParent,
+            &otherParentPath, &error) && otherParentPath != firstPnpPath,
+            "different parent transactions receive different journal paths")) return false;
+    directory.Track(otherParentPath);
+
+    ApoInstallWorkflowJournalSet otherLoaded;
+    if (!Expect(LoadApoInstallWorkflowJournalSet(directory.Path(),
+            otherParent.transactionId, &otherLoaded, &error) &&
+            otherLoaded.endpointJournals.empty(),
+            "missing endpoint journals remain resumable without cross-parent leakage")) {
+        return false;
+    }
+
+    ApoInstallWorkflowJournalSet duplicateLoad;
+    if (!Expect(!SaveApoInstallWorkflowPnpJournal(directory.Path(), firstPnp,
+                &firstPnpPath, &error) &&
+            LoadApoInstallWorkflowJournalSet(directory.Path(),
+                firstPnp.transactionId, &duplicateLoad, &error),
+            "creation refuses to overwrite an existing journal and resume loads it")) {
+        return false;
+    }
+
+    auto unrelatedEndpoint = firstEndpoint;
+    unrelatedEndpoint.relatedTransactionId = otherParent.transactionId;
+    std::filesystem::path unrelatedPath;
+    const bool unrelatedSaved = SaveApoInstallWorkflowEndpointJournal(
+        directory.Path(), firstPnp, unrelatedEndpoint, &unrelatedPath, &error);
+    return Expect(!unrelatedSaved,
+        "an endpoint journal linked to another parent transaction is rejected");
+}
+
+bool TestPendingParentAndInvalidGuid() {
+    TempDirectory directory;
+    if (!Expect(directory.Create(), "create a second isolated test journal directory")) {
+        return false;
+    }
+    const std::vector<ApoPnpProvisionTarget> targets{MakeTarget(1, kParentInstanceId)};
+    ApoPnpProvisionJournal pending;
+    if (!Expect(BuildPnpJournal(L"{EEEEEEEE-1111-2222-3333-444444444444}",
+            kParentInstanceId, targets, false, &pending),
+            "build a parent transaction with pending package operations")) return false;
+    std::filesystem::path pendingPath;
+    std::wstring error;
+    if (!Expect(SaveApoInstallWorkflowPnpJournal(directory.Path(), pending,
+            &pendingPath, &error), "persist a pending parent transaction")) return false;
+    directory.Track(pendingPath);
+
+    ApoInstallJournal endpoint;
+    if (!Expect(BuildEndpointJournal(pending, targets.front(),
+            L"{FFFFFFFF-1111-2222-3333-444444444444}", &endpoint),
+            "construct endpoint fixture for the ready-phase gate")) return false;
+    std::filesystem::path endpointPath;
+    const bool earlyEndpointSaved = SaveApoInstallWorkflowEndpointJournal(
+        directory.Path(), pending, endpoint, &endpointPath, &error);
+    if (!Expect(!earlyEndpointSaved,
+            "endpoint journals cannot be created before the parent is ComponentReady")) {
+        return false;
+    }
+
+    ApoInstallWorkflowJournalSet loaded;
+    if (!Expect(LoadApoInstallWorkflowJournalSet(directory.Path(),
+            pending.transactionId, &loaded, &error) &&
+            loaded.endpointJournals.empty(),
+            "pending parent recovery tolerates absent endpoint journals")) return false;
+
+    std::filesystem::path invalidPath;
+    return Expect(!BuildApoInstallWorkflowPnpJournalPath(directory.Path(),
+            L"..\\outside", &invalidPath, &error),
+        "path construction rejects transaction IDs that are not GUIDs");
+}
+
+}  // namespace
+
+int main() {
+    return TestMultiParentJournalDiscoveryAndNoOverwrite() &&
+        TestPendingParentAndInvalidGuid() ? 0 : 1;
+}

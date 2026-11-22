@@ -1,0 +1,64 @@
+#pragma once
+
+#include "meeting_audio/apo_install_workflow.h"
+
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace meeting_audio {
+
+struct ApoInstallWorkflowStoredEndpointJournal {
+    std::filesystem::path path;
+    ApoInstallJournal journal;
+};
+
+struct ApoInstallWorkflowJournalSet {
+    std::filesystem::path pnpJournalPath;
+    ApoPnpProvisionJournal pnpJournal;
+    // Missing files are omitted so an interrupted setup can wait for the
+    // selected endpoints whose journals have not yet been prepared.
+    std::vector<ApoInstallWorkflowStoredEndpointJournal> endpointJournals;
+};
+
+// Journal storage must already exist and be protected by its caller, normally
+// an elevated installer using a machine-only ACL. These helpers never create
+// directories or touch devices/system registry state.
+bool BuildApoInstallWorkflowPnpJournalPath(
+    const std::filesystem::path& storageDirectory,
+    const std::wstring& transactionId,
+    std::filesystem::path* path,
+    std::wstring* errorMessage = nullptr);
+
+bool BuildApoInstallWorkflowEndpointJournalPath(
+    const std::filesystem::path& storageDirectory,
+    const std::wstring& relatedTransactionId,
+    const std::wstring& endpointGuid,
+    std::filesystem::path* path,
+    std::wstring* errorMessage = nullptr);
+
+// Creation functions refuse to overwrite an existing transaction. Resume by
+// loading the journal set instead of rebuilding a write-ahead log.
+bool SaveApoInstallWorkflowPnpJournal(
+    const std::filesystem::path& storageDirectory,
+    const ApoPnpProvisionJournal& journal,
+    std::filesystem::path* savedPath,
+    std::wstring* errorMessage = nullptr);
+
+bool SaveApoInstallWorkflowEndpointJournal(
+    const std::filesystem::path& storageDirectory,
+    const ApoPnpProvisionJournal& pnpJournal,
+    const ApoInstallJournal& endpointJournal,
+    std::filesystem::path* savedPath,
+    std::wstring* errorMessage = nullptr);
+
+// Loads the parent journal and all endpoint journals whose GUID-derived paths
+// exist. A missing endpoint journal is normal while setup is being prepared;
+// a present but invalid or unrelated journal fails the entire load.
+bool LoadApoInstallWorkflowJournalSet(
+    const std::filesystem::path& storageDirectory,
+    const std::wstring& transactionId,
+    ApoInstallWorkflowJournalSet* journalSet,
+    std::wstring* errorMessage = nullptr);
+
+}  // namespace meeting_audio
