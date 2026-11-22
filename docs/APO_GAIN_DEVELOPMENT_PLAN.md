@@ -128,7 +128,7 @@ Windows 10 x64 与 Windows 11 x64 分别验收。Windows 10 用 `SoftwareCompone
 
 签名使用本机已有的 `Meeting Audio Normalizer APO Local Test` 自签证书，无外部时间戳，有效期至 2026-12-23。19044.7846 签名机原已信任此证书。每套制品的 EXE、DLL 和两个 CAT 均通过 `SignTool verify /pa`，两个 INF 和 DLL 均通过指定 CAT 的成员校验。交叉使用另一代系统的组件 INF 被拒绝。两套 INF 也通过各自的 `InfVerif /w` 规则。Win11 制品的这些结果取自签名机，Win11 系统运行结果仍待采集。
 
-**现版仍会停在哪里。** 在该 Win10 机器对两个包的四个 INF 调用安装器使用的 `SetupVerifyInfFileW`，均返回 `FALSE / 0xE0000241`（`ERROR_AUTHENTICODE_TRUSTED_PUBLISHER`）。现有代码遇到 `FALSE` 即返回失败。实验签名的完整性已得到验证，设备安装、默认客户机信任和受保护 AudioDG 加载各有自己的验收条件。两个组件 INF 都请求了 `PETrust`。[现有签名预检](../src/audio/win32_apo_driver_package.cpp) · [SetupAPI 签名校验](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupverifyinffilew) · [INF 附加签名属性](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/inf-signatureattributes-section)
+**签名预检语义与剩余门禁。** 微软说明：对于非 WHQL、但具有有效 Authenticode 签名且发布者证书位于 Trusted Publishers 中的 INF，`SetupVerifyInfFileW` 会返回 `FALSE / 0xE0000241`；该码表示发布者已受信，不代表签名被拒绝。代码现将它分类为 `TrustedPublisherAuthenticode`，随后继续核对签名 CAT 路径及 INF/CAT 摘要；`0xE0000242`（发布者信任未建立）和其他错误仍拒绝。此分类不证明目标系统允许驱动安装；包暂存和父设备安装仍由 Windows 策略裁决。当前未执行 `SetupCopyOEMInfW`、`DiInstallDevice`、驱动安装或 AudioDG 验收。[SetupAPI Authenticode 返回语义](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/using-setupapi-to-verify-driver-authenticode-signatures) · [INF 附加签名属性](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/inf-signatureattributes-section)
 
 #### 从一台机器扩展到一类配置
 
@@ -273,3 +273,5 @@ Release GUI 的只读检查关联到当前 Realtek 默认端点及受支持音�
 2026-11-23 根据用户上传的设备截图记录本机基线：Windows 10 Enterprise LTSC 21H2，OS build 19044.7846；默认输出为 Realtek Audio，设备驱动提供方 Microsoft、版本 10.0.19041.1、日期 2019-12-06。Equalizer APO 1.4.2 设备选择器将该 Realtek 播放端点列为默认设备并选择安装，设备测试的预混合和后混合状态均显示通过，系统音量为 100。此证据说明该端点的 Equalizer APO 安装检测通过，不证明本项目 APO 包可暂存、AudioDG 已加载或本项目增益链工作。它是已有测试机证据，不是独立 Windows 10 22H2 或 Windows 11 基线；跨机兼容矩阵仍需其他配置设备的 schema 2 基线 JSON 及分层安装/运行验收。
 
 2026-11-23 只读检查本机 TEST_ONLY 证书（thumbprint `19B10D644AB89D1A57DE9AB607CB08E2E740874C`）：在 LocalMachine 与 CurrentUser 的 Root、TrustedPublisher 四个存储中均存在，证书有效期至 2026-12-22 20:35:46 UTC。尽管证书在这些存储中，SetupAPI 对包仍返回 `0xE0000241`；仅凭证书存储状态不能解释或覆盖目标系统签名策略。当前 shell 读取 BCD 的 `bcdedit /enum` 返回 Access denied，因此 TESTSIGNING/启动策略状态记为 `INCONCLUSIVE`。未提升权限、未更改证书信任/启动策略、未暂存驱动或改动设备。后续由隔离测试系统管理员或正式签名方确认适用签名策略。
+
+2026-11-23 修正 SetupAPI 签名结果分类：微软文档确认 `SetupVerifyInfFileW == FALSE` 且 `GetLastError() == 0xE0000241` 表示 Authenticode 签名有效、发布者已受信但非 WHQL，不能按“不受信”拒绝。现在该结果会继续精确 INF/CAT 路径与摘要核对；`0xE0000242` 和其他签名错误仍 fail-closed。新增离线分类回归用例。Visual Studio 18 2026 x64 Debug/Release 全量构建通过，CTest 各 `21/21`，Graphify 已更新。本轮未调用 `SetupCopyOEMInfW`/`DiInstallDevice`，未安装、暂存驱动或改动证书、启动设置和设备；实际系统安装策略、AudioDG 加载及增益仍待验收。

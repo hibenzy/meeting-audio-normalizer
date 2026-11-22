@@ -2,10 +2,32 @@
 
 #include "meeting_audio/apo_pnp_provision_journal.h"
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
 
 namespace meeting_audio {
+
+enum class ApoInfSignatureStatus : std::uint8_t {
+    Rejected,
+    AcceptedBySetupApi,
+    TrustedPublisherAuthenticode,
+};
+
+inline constexpr std::uint32_t kApoErrorAuthenticodeTrustedPublisher =
+    0xE0000241U;
+inline constexpr std::uint32_t kApoErrorAuthenticodeTrustNotEstablished =
+    0xE0000242U;
+
+constexpr ApoInfSignatureStatus ClassifyApoInfSignatureResult(
+    bool setupApiAccepted,
+    std::uint32_t setupApiError) noexcept {
+    if (setupApiAccepted) return ApoInfSignatureStatus::AcceptedBySetupApi;
+    if (setupApiError == kApoErrorAuthenticodeTrustedPublisher) {
+        return ApoInfSignatureStatus::TrustedPublisherAuthenticode;
+    }
+    return ApoInfSignatureStatus::Rejected;
+}
 
 bool ReadApoDriverFileSha256(const std::filesystem::path& path,
     std::wstring* digest,

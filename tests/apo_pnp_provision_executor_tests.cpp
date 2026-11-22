@@ -1,4 +1,5 @@
 #include "meeting_audio/apo_pnp_provision_executor.h"
+#include "meeting_audio/win32_apo_driver_package.h"
 #include "meeting_audio/win32_apo_pnp_package_stager.h"
 #include "meeting_audio/win32_apo_pnp_provision_device_store.h"
 
@@ -430,6 +431,29 @@ bool TestInitialPreflightRejectsUnsignedPackage() {
         "initial preflight rejects unsigned INF before device enumeration");
 }
 
+bool TestSetupVerifyInfSignatureResultClassification() {
+    if (!Expect(ClassifyApoInfSignatureResult(true, ERROR_SUCCESS) ==
+            ApoInfSignatureStatus::AcceptedBySetupApi,
+            "SetupAPI success is accepted")) {
+        return false;
+    }
+    if (!Expect(ClassifyApoInfSignatureResult(false,
+                kApoErrorAuthenticodeTrustedPublisher) ==
+            ApoInfSignatureStatus::TrustedPublisherAuthenticode,
+            "0xE0000241 is a trusted Authenticode publisher result, not rejection")) {
+        return false;
+    }
+    if (!Expect(ClassifyApoInfSignatureResult(false,
+                kApoErrorAuthenticodeTrustNotEstablished) ==
+            ApoInfSignatureStatus::Rejected,
+            "unestablished publisher trust remains rejected")) {
+        return false;
+    }
+    return Expect(ClassifyApoInfSignatureResult(false, ERROR_ACCESS_DENIED) ==
+            ApoInfSignatureStatus::Rejected,
+        "other SetupAPI failures remain rejected");
+}
+
 bool TestComponentInfProfileMustMatchOsBuild() {
     TempPackageDirectory directory;
     if (!Expect(directory.Create(), "create INF profile fixture") ||
@@ -490,7 +514,8 @@ bool TestPnpProvisionRequiresCleanEndpointEffectChains() {
 }  // namespace
 
 int main() {
-    const bool passed = TestOrderedExecutionAndDurableIntent() &&
+    const bool passed = TestSetupVerifyInfSignatureResultClassification() &&
+        TestOrderedExecutionAndDurableIntent() &&
         TestRetryAndRecoveryAfterLostCompletion() &&
         TestUntrustedPackageStopsBeforeApply() &&
         TestPackageStagerRejectsMismatchedSourceHash() &&

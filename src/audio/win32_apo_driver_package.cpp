@@ -193,19 +193,27 @@ bool ReadSignedApoDriverPackageIdentity(const std::filesystem::path& infPath,
     if (!ReadApoDriverFileSha256(infPath, &infDigest, errorMessage)) return false;
     SP_INF_SIGNER_INFO_W signerInfo{};
     signerInfo.cbSize = sizeof(signerInfo);
-    if (!SetupVerifyInfFileW(infPath.c_str(), nullptr, &signerInfo)) {
-        const DWORD setupError = GetLastError();
-        if (setupError == 0xE0000241UL) {
+    const BOOL setupApiAccepted = SetupVerifyInfFileW(
+        infPath.c_str(), nullptr, &signerInfo);
+    const DWORD setupError = setupApiAccepted ? ERROR_SUCCESS : GetLastError();
+    const auto signatureStatus = ClassifyApoInfSignatureResult(
+        setupApiAccepted != FALSE, setupError);
+    if (signatureStatus == ApoInfSignatureStatus::Rejected) {
+        if (setupError == kApoErrorAuthenticodeTrustNotEstablished) {
             SetError(errorMessage,
-                L"Windows 驱动签名策略未信任此 INF 的目录发布者 "
-                L"(0xE0000241)。文件完整性与目录签名仍须由目标系统策略接受。"
-                L"请使用微软返回的签名包，或在启用适用测试签名策略的隔离测试系统上验证。");
+                L"INF 的 Authenticode 签名有效，但 SetupAPI 未能自动建立发布者信任 "
+                L"(0xE0000242)；当前包策略拒绝继续。");
         } else {
-            SetError(errorMessage, L"SetupAPI 未能验证驱动包 INF 对应的受信任签名目录: " +
+            SetError(errorMessage, L"SetupAPI 未能验证驱动包 INF 对应的签名目录: " +
                 Win32ErrorText(setupError));
         }
         return false;
     }
+    // SetupVerifyInfFileW returns FALSE with ERROR_AUTHENTICODE_TRUSTED_PUBLISHER
+    // for a valid Authenticode-signed INF whose publisher is already trusted but
+    // which does not have a WHQL signature. Keep validating the exact INF/CAT
+    // identity below; SetupAPI's package staging and device-install operations
+    // remain responsible for enforcing the target system's installation policy.
     const wchar_t* catalogEnd = std::find(std::begin(signerInfo.CatalogFile),
         std::end(signerInfo.CatalogFile), L'\0');
     if (catalogEnd == std::end(signerInfo.CatalogFile)) {
