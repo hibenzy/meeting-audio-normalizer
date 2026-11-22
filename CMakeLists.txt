@@ -71,6 +71,7 @@ add_library(meeting_audio_system_gain STATIC
     src/audio/apo_component_preflight.cpp
     src/audio/apo_install_journal.cpp
     src/audio/apo_install_journal_executor.cpp
+    src/audio/apo_install_manager_journal.cpp
     src/audio/apo_install_manager_request.cpp
     src/audio/apo_install_workflow.cpp
     src/audio/apo_install_workflow_store.cpp

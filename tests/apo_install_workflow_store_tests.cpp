@@ -1,9 +1,11 @@
 #include "meeting_audio/apo_install_workflow_store.h"
 
 #include "meeting_audio/apo_component_preflight.h"
+#include "meeting_audio/apo_install_manager_journal.h"
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -177,6 +179,77 @@ private:
     std::vector<std::filesystem::path> files_;
     std::vector<std::filesystem::path> childDirectories_;
 };
+
+bool SaveReadyEndpointInstallation(TempDirectory& directory,
+    const ApoPnpProvisionTarget& target, const wchar_t* parentTransactionId,
+    const wchar_t* endpointTransactionId, ApoInstallJournal* installation,
+    ApoInstallJournalDeviceSnapshot* appliedSnapshot) {
+    ApoPnpProvisionJournal pnpJournal;
+    std::wstring error;
+    if (!BuildPnpJournal(parentTransactionId, target.parentInstanceId.c_str(),
+            {target}, true, &pnpJournal)) return false;
+    std::filesystem::path pnpPath;
+    if (!SaveApoInstallWorkflowPnpJournal(directory.Path(), pnpJournal,
+            &pnpPath, &error)) return false;
+    directory.Track(pnpPath);
+
+    if (!BuildEndpointJournal(pnpJournal, target, endpointTransactionId,
+            installation)) return false;
+    std::filesystem::path endpointPath;
+    if (!SaveApoInstallWorkflowEndpointJournal(directory.Path(), pnpJournal,
+            *installation, &endpointPath, &error)) return false;
+    directory.Track(endpointPath);
+
+    auto current = MakeEndpointSnapshot(target);
+    for (std::size_t index = 0; index < installation->operations.size(); ++index) {
+        if (!BeginApoInstallJournalOperation(installation, index, current, &error)) {
+            return false;
+        }
+        const auto& operation = installation->operations[index];
+        current.endpointFx.keyExists = operation.desiredKeyExists;
+        if (operation.desiredValue.has_value()) {
+            const auto existing = std::find_if(current.endpointFx.values.begin(),
+                current.endpointFx.values.end(), [&operation](const auto& value) {
+                    return value.name == operation.valueName;
+                });
+            if (existing == current.endpointFx.values.end()) {
+                current.endpointFx.values.push_back(*operation.desiredValue);
+            } else {
+                *existing = *operation.desiredValue;
+            }
+        }
+        if (!CompleteApoInstallJournalOperation(installation, index, current,
+                &error)) return false;
+    }
+    if (!SaveApoInstallJournal(endpointPath.wstring(), *installation, &error)) {
+        return false;
+    }
+    if (appliedSnapshot != nullptr) *appliedSnapshot = std::move(current);
+    return true;
+}
+
+bool SaveCompletedRestore(TempDirectory& directory,
+    const ApoInstallJournal& installation,
+    const ApoInstallJournalDeviceSnapshot& appliedSnapshot,
+    const wchar_t* restoreTransactionId) {
+    ApoInstallJournal restoreJournal;
+    std::wstring error;
+    if (!BuildApoInstallRestoreJournal(installation, appliedSnapshot,
+            restoreTransactionId, &restoreJournal, &error)) return false;
+    auto restoredSnapshot = appliedSnapshot;
+    if (!BeginApoInstallJournalOperation(&restoreJournal, 0,
+            restoredSnapshot, &error)) return false;
+    restoredSnapshot.endpointFx = installation.originalFx;
+    if (!CompleteApoInstallJournalOperation(&restoreJournal, 0,
+            restoredSnapshot, &error)) return false;
+    const auto restorePath = directory.Path() /
+        (L"restore-" + restoreJournal.transactionId + L".apo-journal");
+    if (!SaveApoInstallJournal(restorePath.wstring(), restoreJournal, &error)) {
+        return false;
+    }
+    directory.Track(restorePath);
+    return true;
+}
 
 class ReadyPnpStore final : public ApoPnpProvisionDeviceStore {
 public:
@@ -477,11 +550,134 @@ bool TestLoadedJournalSetAdvancesThroughExecutor() {
         "resumed workflow stops at runtime validation rather than claiming activation");
 }
 
+bool TestEndpointRestoreJournalSelection() {
+    TempDirectory directory;
+    if (!Expect(directory.Create(), "create an isolated restore selection directory")) {
+        return false;
+    }
+    const auto target = MakeTarget(1, kParentInstanceId);
+    ApoInstallJournal olderInstallation;
+    ApoInstallJournalDeviceSnapshot olderAppliedSnapshot;
+    if (!Expect(SaveReadyEndpointInstallation(directory, target,
+                L"{21212121-1111-2222-3333-444444444444}",
+                L"{22222222-1111-2222-3333-444444444444}",
+                &olderInstallation, &olderAppliedSnapshot),
+            "persist a completed endpoint install and its ready parent") ||
+        !Expect(SaveCompletedRestore(directory, olderInstallation,
+                olderAppliedSnapshot,
+                L"{23232323-1111-2222-3333-444444444444}"),
+            "persist a completed restore linked to the older install")) return false;
+
+    ApoInstallJournal selected;
+    bool alreadyRestored = false;
+    std::wstring error;
+    const bool alreadyRestoredResult = FindCompletedApoInstallForEndpoint(
+        directory.Path(), target.endpointGuid, &selected, &alreadyRestored, &error);
+    if (!Expect(alreadyRestoredResult && alreadyRestored,
+            "a sole completed restore is reported as already restored")) {
+        std::wcerr << L"  selection result=" << alreadyRestoredResult
+            << L", alreadyRestored=" << alreadyRestored
+            << L", error=" << error << L'\n';
+        return false;
+    }
+    alreadyRestored = false;
+    if (!Expect(!FindCompletedApoInstallForEndpoint(directory.Path(),
+                L"{ZZZZZZZZ-1111-2222-3333-444444444444}", &selected,
+                &alreadyRestored, &error) && !alreadyRestored,
+            "restore selection rejects a malformed endpoint GUID")) return false;
+
+    ApoInstallJournal newerInstallation;
+    ApoInstallJournalDeviceSnapshot newerAppliedSnapshot;
+    if (!Expect(SaveReadyEndpointInstallation(directory, target,
+                L"{24242424-1111-2222-3333-444444444444}",
+                L"{25252525-1111-2222-3333-444444444444}",
+                &newerInstallation, &newerAppliedSnapshot),
+            "persist a later active install for the same endpoint")) return false;
+    alreadyRestored = true;
+    if (!Expect(FindCompletedApoInstallForEndpoint(directory.Path(),
+                target.endpointGuid, &selected, &alreadyRestored, &error) &&
+            !alreadyRestored &&
+            selected.transactionId == newerInstallation.transactionId,
+            "a later active install remains the unique restore target")) return false;
+
+    ApoInstallJournal pendingRestore;
+    if (!Expect(BuildApoInstallRestoreJournal(newerInstallation,
+                newerAppliedSnapshot,
+                L"{26262626-1111-2222-3333-444444444444}",
+                &pendingRestore, &error),
+            "build a pending restore journal for the active install")) return false;
+    const auto pendingRestorePath = directory.Path() /
+        (L"restore-" + pendingRestore.transactionId + L".apo-journal");
+    if (!Expect(SaveApoInstallJournal(pendingRestorePath.wstring(),
+                pendingRestore, &error),
+            "persist the pending restore journal")) return false;
+    directory.Track(pendingRestorePath);
+    ApoInstallJournal existingRestore;
+    bool restoreFound = false;
+    if (!Expect(FindExistingApoInstallRestoreJournal(directory.Path(),
+                newerInstallation.transactionId, target.endpointGuid,
+                &existingRestore, &restoreFound, &error) && restoreFound &&
+            existingRestore.phase == ApoInstallJournalPhase::RestorePending,
+            "an interrupted pending restore is found for exact install and endpoint")) {
+        return false;
+    }
+
+    ApoInstallJournal duplicateRestore = pendingRestore;
+    duplicateRestore.transactionId = L"{27272727-1111-2222-3333-444444444444}";
+    duplicateRestore.revision = 1;
+    const auto duplicateRestorePath = directory.Path() /
+        (L"restore-" + duplicateRestore.transactionId + L".apo-journal");
+    if (!Expect(SaveApoInstallJournal(duplicateRestorePath.wstring(),
+                duplicateRestore, &error),
+            "persist a second restore journal for the same install")) return false;
+    directory.Track(duplicateRestorePath);
+    return Expect(!FindExistingApoInstallRestoreJournal(directory.Path(),
+            newerInstallation.transactionId, target.endpointGuid,
+            &existingRestore, &restoreFound, &error),
+        "duplicate restore journals fail closed");
+}
+
+bool TestRestoreSelectionRejectsPendingEndpointInstall() {
+    TempDirectory directory;
+    if (!Expect(directory.Create(), "create an isolated pending endpoint directory")) {
+        return false;
+    }
+    const auto target = MakeTarget(1, kParentInstanceId);
+    ApoPnpProvisionJournal pnpJournal;
+    if (!Expect(BuildPnpJournal(L"{28282828-1111-2222-3333-444444444444}",
+                target.parentInstanceId.c_str(), {target}, true, &pnpJournal),
+            "build a ready parent for a pending endpoint journal")) return false;
+    std::wstring error;
+    std::filesystem::path pnpPath;
+    if (!Expect(SaveApoInstallWorkflowPnpJournal(directory.Path(), pnpJournal,
+                &pnpPath, &error),
+            "persist the ready parent for a pending endpoint journal")) return false;
+    directory.Track(pnpPath);
+    ApoInstallJournal pendingInstallation;
+    if (!Expect(BuildEndpointJournal(pnpJournal, target,
+                L"{29292929-1111-2222-3333-444444444444}",
+                &pendingInstallation),
+            "build an endpoint journal that has not completed installation")) return false;
+    std::filesystem::path endpointPath;
+    if (!Expect(SaveApoInstallWorkflowEndpointJournal(directory.Path(), pnpJournal,
+                pendingInstallation, &endpointPath, &error),
+            "persist the pending endpoint journal")) return false;
+    directory.Track(endpointPath);
+    ApoInstallJournal selected;
+    bool alreadyRestored = false;
+    return Expect(!FindCompletedApoInstallForEndpoint(directory.Path(),
+            target.endpointGuid, &selected, &alreadyRestored, &error) &&
+        !alreadyRestored,
+        "restore refuses an endpoint whose install transaction is still pending");
+}
+
 }  // namespace
 
 int main() {
     return TestMachineOnlyStorageDirectory() &&
         TestMultiParentJournalDiscoveryAndNoOverwrite() &&
         TestPendingParentAndInvalidGuid() &&
-        TestLoadedJournalSetAdvancesThroughExecutor() ? 0 : 1;
+        TestLoadedJournalSetAdvancesThroughExecutor() &&
+        TestEndpointRestoreJournalSelection() &&
+        TestRestoreSelectionRejectsPendingEndpointInstall() ? 0 : 1;
 }
