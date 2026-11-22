@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include <limits>
 #include <string_view>
 #include <utility>
@@ -501,6 +502,52 @@ bool ValidateApoPnpProvisionJournal(const ApoPnpProvisionJournal& journal,
     default:
         return fail(L"PnP 事务日志阶段值无效");
     }
+    return true;
+}
+
+bool GroupApoPnpProvisionTargets(
+    std::span<const ApoPnpProvisionTarget> targets,
+    std::vector<ApoPnpProvisionTargetGroup>* groups,
+    std::wstring* errorMessage) {
+    const auto fail = [errorMessage](const wchar_t* message) {
+        SetError(errorMessage, message);
+        return false;
+    };
+    if (groups == nullptr || targets.empty() || targets.size() > kMaxTargets) {
+        return fail(L"设备分组需要有效输出和 1 到 128 个目标端点");
+    }
+
+    std::vector<ApoPnpProvisionTargetGroup> candidate;
+    for (std::size_t index = 0; index < targets.size(); ++index) {
+        const auto& target = targets[index];
+        if (!HasValidEndpointGuidIdentity(target) ||
+            !ValidString(target.endpointInstanceId, false) ||
+            !ValidString(target.parentInstanceId, false) ||
+            !target.renderEndpoint) {
+            return fail(L"只能分组身份完整、具有父设备的 Render 端点");
+        }
+        for (std::size_t prior = 0; prior < index; ++prior) {
+            const auto& previous = targets[prior];
+            if (SameName(previous.endpointId, target.endpointId) ||
+                SameName(previous.endpointGuid, target.endpointGuid) ||
+                SameName(previous.endpointInstanceId, target.endpointInstanceId)) {
+                return fail(L"选择列表包含重复播放端点");
+            }
+        }
+
+        auto group = std::find_if(candidate.begin(), candidate.end(),
+            [&target](const ApoPnpProvisionTargetGroup& value) {
+                return SameName(value.parentInstanceId, target.parentInstanceId);
+            });
+        if (group == candidate.end()) {
+            candidate.push_back({target.parentInstanceId, {}});
+            group = std::prev(candidate.end());
+        }
+        group->targets.push_back(target);
+    }
+
+    *groups = std::move(candidate);
+    if (errorMessage != nullptr) errorMessage->clear();
     return true;
 }
 

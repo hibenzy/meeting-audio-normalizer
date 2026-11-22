@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -76,6 +77,11 @@ struct ApoPnpProvisionTarget {
     bool renderEndpoint = false;
 };
 
+struct ApoPnpProvisionTargetGroup {
+    std::wstring parentInstanceId;
+    std::vector<ApoPnpProvisionTarget> targets;
+};
+
 struct ApoPnpProvisionOperation {
     ApoPnpProvisionOperationKind kind =
         ApoPnpProvisionOperationKind::StageExtensionPackage;
@@ -121,6 +127,13 @@ struct ApoPnpProvisionRecoveryPlan {
 };
 
 bool ValidateApoPnpProvisionJournal(const ApoPnpProvisionJournal& journal,
+    std::wstring* errorMessage = nullptr);
+
+// Splits selected Render endpoints into one provisioning transaction per
+// audio parent. Invalid or duplicate endpoint identities reject the whole set.
+bool GroupApoPnpProvisionTargets(
+    std::span<const ApoPnpProvisionTarget> targets,
+    std::vector<ApoPnpProvisionTargetGroup>* groups,
     std::wstring* errorMessage = nullptr);
 
 // Creates a journal from a fresh, read-only device/package preflight.

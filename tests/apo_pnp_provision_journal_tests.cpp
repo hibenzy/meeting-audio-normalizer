@@ -18,6 +18,12 @@ constexpr wchar_t kEndpointGuid[] = L"{01234567-89AB-CDEF-0123-456789ABCDEF}";
 constexpr wchar_t kEndpointId[] =
     L"{0.0.0.00000000}.{01234567-89AB-CDEF-0123-456789ABCDEF}";
 constexpr wchar_t kParentInstanceId[] = L"HDAUDIO\\FUNC_01&VEN_10EC&DEV_0662";
+constexpr wchar_t kSecondEndpointGuid[] =
+    L"{11223344-5566-7788-99AA-BBCCDDEEFF00}";
+constexpr wchar_t kThirdEndpointGuid[] =
+    L"{A1223344-5566-7788-99AA-BBCCDDEEFF00}";
+constexpr wchar_t kOtherParentInstanceId[] =
+    L"INTELAUDIO\\FUNC_01&VEN_8086&DEV_1234";
 
 bool Expect(bool condition, const char* message) {
     if (condition) return true;
@@ -59,6 +65,19 @@ meeting_audio::ApoPnpProvisionTarget MakeTarget() {
     target.endpointInstanceId =
         L"SWD\\MMDEVAPI\\{01234567-89AB-CDEF-0123-456789ABCDEF}";
     target.parentInstanceId = kParentInstanceId;
+    target.renderEndpoint = true;
+    return target;
+}
+
+meeting_audio::ApoPnpProvisionTarget MakeTargetFor(
+    std::wstring endpointGuid, std::wstring parentInstanceId,
+    std::wstring endpointInstanceId) {
+    meeting_audio::ApoPnpProvisionTarget target;
+    target.endpointGuid = std::move(endpointGuid);
+    target.endpointId =
+        L"{0.0.0.00000000}." + target.endpointGuid;
+    target.endpointInstanceId = std::move(endpointInstanceId);
+    target.parentInstanceId = std::move(parentInstanceId);
     target.renderEndpoint = true;
     return target;
 }
@@ -254,6 +273,44 @@ bool TestConflictAndTargetValidation() {
         "capture targets cannot enter a provisioning journal");
 }
 
+bool TestSelectedTargetsGroupByAudioParent() {
+    using namespace meeting_audio;
+    const auto first = MakeTarget();
+    const auto second = MakeTargetFor(kSecondEndpointGuid,
+        L"hdaudio\\func_01&ven_10ec&dev_0662",
+        L"SWD\\MMDEVAPI\\{11223344-5566-7788-99AA-BBCCDDEEFF00}");
+    const auto third = MakeTargetFor(kThirdEndpointGuid,
+        kOtherParentInstanceId,
+        L"SWD\\MMDEVAPI\\{A1223344-5566-7788-99AA-BBCCDDEEFF00}");
+
+    const std::vector<ApoPnpProvisionTarget> selected{first, second, third};
+    std::vector<ApoPnpProvisionTargetGroup> groups;
+    std::wstring error;
+    if (!Expect(GroupApoPnpProvisionTargets(selected, &groups, &error),
+            "group selected Render endpoints by their PnP parent")) return false;
+    if (!Expect(groups.size() == 2 &&
+            groups[0].targets.size() == 2 && groups[1].targets.size() == 1 &&
+            groups[0].parentInstanceId == kParentInstanceId &&
+            groups[0].targets[1].endpointGuid == kSecondEndpointGuid &&
+            groups[1].parentInstanceId == kOtherParentInstanceId,
+            "same-parent endpoints share one transaction group and other parents remain separate")) {
+        return false;
+    }
+
+    auto captureEndpoint = third;
+    captureEndpoint.renderEndpoint = false;
+    const std::vector<ApoPnpProvisionTarget> withCapture{first, captureEndpoint};
+    if (!Expect(!GroupApoPnpProvisionTargets(withCapture, &groups, &error),
+            "capture endpoints must not enter render provisioning groups")) return false;
+
+    auto duplicateEndpoint = second;
+    duplicateEndpoint.parentInstanceId = kOtherParentInstanceId;
+    const std::vector<ApoPnpProvisionTarget> duplicates{
+        first, duplicateEndpoint, second};
+    return Expect(!GroupApoPnpProvisionTargets(duplicates, &groups, &error),
+        "duplicate endpoint identities must be rejected even across parent groups");
+}
+
 bool TestPersistenceChecksumAndRevision() {
     using namespace meeting_audio;
     auto current = MakeMissingSnapshot();
@@ -296,6 +353,7 @@ int RunTests() {
     failures += TestSnapshotIdentityAndWaitStates() ? 0 : 1;
     failures += TestParentBaseDriverIdentity() ? 0 : 1;
     failures += TestConflictAndTargetValidation() ? 0 : 1;
+    failures += TestSelectedTargetsGroupByAudioParent() ? 0 : 1;
     failures += TestPersistenceChecksumAndRevision() ? 0 : 1;
     if (failures == 0) std::cout << "All APO PnP provisioning journal tests passed.\n";
     return failures == 0 ? 0 : 1;
