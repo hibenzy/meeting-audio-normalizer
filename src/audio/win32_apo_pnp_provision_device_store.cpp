@@ -827,6 +827,7 @@ bool CaptureApoPnpProvisionPreflight(
     }
     std::vector<ApoInstallPreflightResult> endpointFxStates;
     endpointFxStates.reserve(targets.size());
+    candidate.endpointFxSnapshots.reserve(targets.size());
     for (const auto& target : targets) {
         ApoEndpointFxSnapshot endpointFx;
         if (!CaptureApoEndpointFxSnapshot(target.endpointId, &endpointFx,
@@ -834,6 +835,7 @@ bool CaptureApoPnpProvisionPreflight(
             return false;
         }
         endpointFxStates.push_back(ClassifyApoEndpointFxSnapshot(endpointFx));
+        candidate.endpointFxSnapshots.push_back(std::move(endpointFx));
     }
     if (!detail::AreApoPnpProvisionEndpointFxStatesReady(endpointFxStates)) {
         for (std::size_t index = 0; index < endpointFxStates.size(); ++index) {

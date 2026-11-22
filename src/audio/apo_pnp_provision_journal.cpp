@@ -13,12 +13,14 @@ namespace meeting_audio {
 namespace {
 
 constexpr std::array<std::uint8_t, 8> kFileMagic = {
-    'M', 'A', 'N', 'A', 'P', 'N', 'P', '2'};
-constexpr std::uint32_t kFileVersion = 2;
+    'M', 'A', 'N', 'A', 'P', 'N', 'P', '3'};
+constexpr std::uint32_t kFileVersion = 3;
 constexpr std::size_t kFileHeaderSize = 20;
 constexpr std::size_t kMaxJournalSize = 16 * 1024 * 1024;
 constexpr std::size_t kMaxStringLength = 32767;
 constexpr std::size_t kMaxTargets = 128;
+constexpr std::size_t kMaxFxValues = 1024;
+constexpr std::size_t kMaxFxValueBytes = 1024 * 1024;
 
 void SetError(std::wstring* errorMessage, const std::wstring& message) {
     if (errorMessage != nullptr) *errorMessage = message;
@@ -155,6 +157,17 @@ public:
         return bytes_.size() <= kMaxJournalSize;
     }
 
+    bool PutBlob(std::span<const std::uint8_t> value) {
+        if (value.size() > kMaxFxValueBytes ||
+            value.size() > (std::numeric_limits<std::uint32_t>::max)() ||
+            bytes_.size() > kMaxJournalSize - value.size() - sizeof(std::uint32_t)) {
+            return false;
+        }
+        PutU32(static_cast<std::uint32_t>(value.size()));
+        bytes_.insert(bytes_.end(), value.begin(), value.end());
+        return true;
+    }
+
     const std::vector<std::uint8_t>& Bytes() const noexcept { return bytes_; }
     std::vector<std::uint8_t> TakeBytes() noexcept { return std::move(bytes_); }
 
@@ -213,6 +226,18 @@ public:
         return true;
     }
 
+    bool GetBlob(std::vector<std::uint8_t>* value) {
+        if (value == nullptr) return false;
+        std::uint32_t length = 0;
+        if (!GetU32(&length) || length > kMaxFxValueBytes ||
+            static_cast<std::size_t>(length) > remaining()) {
+            return false;
+        }
+        value->assign(data_ + offset_, data_ + offset_ + length);
+        offset_ += length;
+        return true;
+    }
+
     std::size_t remaining() const noexcept { return size_ - offset_; }
     bool AtEnd() const noexcept { return offset_ == size_; }
 
@@ -248,6 +273,50 @@ bool DeserializePackage(ByteReader* reader, ApoPnpDriverPackageIdentity* package
         reader->GetString(&package->catalogSha256);
 }
 
+bool SerializeFxSnapshot(ByteWriter* writer,
+    const ApoEndpointFxSnapshot& snapshot) {
+    if (writer == nullptr || snapshot.values.size() > kMaxFxValues ||
+        !writer->PutString(snapshot.endpointId) ||
+        !writer->PutString(snapshot.endpointGuid)) {
+        return false;
+    }
+    writer->PutU8(snapshot.keyExists ? 1 : 0);
+    writer->PutU32(static_cast<std::uint32_t>(snapshot.values.size()));
+    for (const auto& value : snapshot.values) {
+        if (!writer->PutString(value.name)) return false;
+        writer->PutU32(value.type);
+        if (!writer->PutBlob(value.data)) return false;
+    }
+    return true;
+}
+
+bool DeserializeFxSnapshot(ByteReader* reader,
+    ApoEndpointFxSnapshot* snapshot) {
+    if (reader == nullptr || snapshot == nullptr) return false;
+    std::uint8_t keyExists = 0;
+    std::uint32_t valueCount = 0;
+    if (!reader->GetString(&snapshot->endpointId) ||
+        !reader->GetString(&snapshot->endpointGuid) ||
+        !reader->GetU8(&keyExists) || keyExists > 1 ||
+        !reader->GetU32(&valueCount) || valueCount > kMaxFxValues) {
+        return false;
+    }
+    snapshot->keyExists = keyExists != 0;
+    snapshot->values.reserve(valueCount);
+    for (std::uint32_t index = 0; index < valueCount; ++index) {
+        ApoFxRegistryValue value;
+        std::uint32_t valueType = 0;
+        if (!reader->GetString(&value.name) ||
+            !reader->GetU32(&valueType) ||
+            !reader->GetBlob(&value.data)) {
+            return false;
+        }
+        value.type = static_cast<DWORD>(valueType);
+        snapshot->values.push_back(std::move(value));
+    }
+    return true;
+}
+
 bool SerializePayload(const ApoPnpProvisionJournal& journal,
     std::vector<std::uint8_t>* payload) {
     if (payload == nullptr || journal.targets.size() > kMaxTargets ||
@@ -278,6 +347,10 @@ bool SerializePayload(const ApoPnpProvisionJournal& journal,
         }
         writer.PutU8(target.renderEndpoint ? 1 : 0);
     }
+    writer.PutU32(static_cast<std::uint32_t>(journal.endpointFxBaselines.size()));
+    for (const auto& baseline : journal.endpointFxBaselines) {
+        if (!SerializeFxSnapshot(&writer, baseline)) return false;
+    }
     writer.PutU32(static_cast<std::uint32_t>(journal.operations.size()));
     for (const auto& operation : journal.operations) {
         writer.PutU32(static_cast<std::uint32_t>(operation.kind));
@@ -298,6 +371,7 @@ bool DeserializePayload(const std::uint8_t* data, std::size_t size,
     ByteReader reader(data, size);
     ApoPnpProvisionJournal decoded;
     std::uint32_t targetCount = 0;
+    std::uint32_t baselineCount = 0;
     std::uint32_t operationCount = 0;
     std::uint32_t phase = 0;
     if (!reader.GetU32(&decoded.schemaVersion) ||
@@ -325,6 +399,13 @@ bool DeserializePayload(const std::uint8_t* data, std::size_t size,
         }
         target.renderEndpoint = renderEndpoint != 0;
         decoded.targets.push_back(std::move(target));
+    }
+    if (!reader.GetU32(&baselineCount) || baselineCount != targetCount) return false;
+    decoded.endpointFxBaselines.reserve(baselineCount);
+    for (std::uint32_t index = 0; index < baselineCount; ++index) {
+        ApoEndpointFxSnapshot baseline;
+        if (!DeserializeFxSnapshot(&reader, &baseline)) return false;
+        decoded.endpointFxBaselines.push_back(std::move(baseline));
     }
     if (!reader.GetU32(&operationCount) || operationCount > 3) return false;
     decoded.operations.reserve(operationCount);
@@ -405,7 +486,7 @@ bool ValidateApoPnpProvisionJournal(const ApoPnpProvisionJournal& journal,
         SetError(errorMessage, message);
         return false;
     };
-    if (journal.schemaVersion != 2 || journal.revision == 0 ||
+    if (journal.schemaVersion != 3 || journal.revision == 0 ||
         !ValidString(journal.transactionId, false) ||
         !ValidString(journal.profile, false) ||
         !ValidString(journal.parentInstanceId, false) ||
@@ -417,17 +498,33 @@ bool ValidateApoPnpProvisionJournal(const ApoPnpProvisionJournal& journal,
             L"MeetingAudioNormalizerSystemGainAPO.inf",
             L"MeetingAudioNormalizerSystemGainAPO.cat") ||
         journal.targets.empty() || journal.targets.size() > kMaxTargets ||
+        journal.endpointFxBaselines.size() != journal.targets.size() ||
         journal.operations.size() != 3) {
         return fail(L"PnP 事务日志身份、操作系统、软件包或边界字段无效");
     }
 
     for (std::size_t index = 0; index < journal.targets.size(); ++index) {
         const auto& target = journal.targets[index];
+        const auto& baseline = journal.endpointFxBaselines[index];
         if (!HasValidEndpointGuidIdentity(target) ||
             !ValidString(target.endpointInstanceId, false) ||
             !ValidString(target.parentInstanceId, false) || !target.renderEndpoint ||
             !SameName(target.parentInstanceId, journal.parentInstanceId)) {
             return fail(L"PnP 事务日志包含无效或不属于所选父设备的 Render 端点");
+        }
+        if (!SameName(baseline.endpointId, target.endpointId) ||
+            !SameName(baseline.endpointGuid, target.endpointGuid)) {
+            return fail(L"PnP 事务日志中的 FxProperties 基线没有绑定到对应端点");
+        }
+        if (baseline.values.size() > kMaxFxValues ||
+            std::any_of(baseline.values.begin(), baseline.values.end(),
+                [](const ApoFxRegistryValue& value) {
+                    return !ValidString(value.name, false) ||
+                        value.data.size() > kMaxFxValueBytes;
+                }) ||
+            ClassifyApoEndpointFxSnapshot(baseline).status !=
+                ApoInstallPreflightStatus::ReadyForPackage) {
+            return fail(L"PnP 事务日志中的安装前 FxProperties 基线无效或不干净");
         }
         for (std::size_t prior = 0; prior < index; ++prior) {
             const auto& previous = journal.targets[prior];
@@ -556,6 +653,7 @@ bool BuildApoPnpProvisionJournal(std::wstring transactionId,
     ApoPnpDriverPackageIdentity extensionPackage,
     ApoPnpDriverPackageIdentity componentPackage,
     std::vector<ApoPnpProvisionTarget> targets,
+    std::vector<ApoEndpointFxSnapshot> endpointFxBaselines,
     const ApoPnpProvisionSnapshot& current, ApoPnpProvisionJournal* journal,
     std::wstring* errorMessage) {
     if (errorMessage != nullptr) errorMessage->clear();
@@ -577,6 +675,7 @@ bool BuildApoPnpProvisionJournal(std::wstring transactionId,
     candidate.extensionPackage = std::move(extensionPackage);
     candidate.componentPackage = std::move(componentPackage);
     candidate.targets = std::move(targets);
+    candidate.endpointFxBaselines = std::move(endpointFxBaselines);
     if (!ValidString(current.parentInstanceId, false) || !current.parentPresent ||
         !SameName(candidate.parentInstanceId, current.parentInstanceId)) {
         return fail(L"创建 PnP 事务前必须重新确认选中父设备存在且身份匹配");
@@ -634,6 +733,45 @@ bool BuildApoPnpProvisionJournal(std::wstring transactionId,
     }
     if (!ValidateApoPnpProvisionJournal(candidate, errorMessage)) return false;
     *journal = std::move(candidate);
+    return true;
+}
+
+bool AreApoPnpProvisionEndpointFxSnapshotsUnchanged(
+    const ApoPnpProvisionJournal& journal,
+    std::span<const ApoEndpointFxSnapshot> currentSnapshots,
+    std::wstring* errorMessage) {
+    if (errorMessage != nullptr) errorMessage->clear();
+    if (!ValidateApoPnpProvisionJournal(journal, errorMessage)) return false;
+    if (journal.phase != ApoPnpProvisionPhase::ComponentReady ||
+        currentSnapshots.size() != journal.targets.size()) {
+        SetError(errorMessage,
+            L"端点 FxProperties 只能在 PnP 组件就绪后与完整基线集合比较");
+        return false;
+    }
+
+    for (std::size_t index = 0; index < journal.targets.size(); ++index) {
+        const auto& target = journal.targets[index];
+        const ApoEndpointFxSnapshot* current = nullptr;
+        for (const auto& snapshot : currentSnapshots) {
+            if (!SameName(snapshot.endpointGuid, target.endpointGuid)) continue;
+            if (current != nullptr) {
+                SetError(errorMessage, L"当前 FxProperties 快照集合包含重复端点 GUID");
+                return false;
+            }
+            current = &snapshot;
+        }
+        if (current == nullptr ||
+            !SameName(current->endpointId, target.endpointId) ||
+            !SameName(current->endpointGuid, target.endpointGuid) ||
+            ClassifyApoEndpointFxSnapshot(*current).status !=
+                ApoInstallPreflightStatus::ReadyForPackage ||
+            !AreApoEndpointFxSnapshotsEqual(
+                journal.endpointFxBaselines[index], *current)) {
+            SetError(errorMessage,
+                L"PnP 安装期间所选端点的 FxProperties 身份或值发生变化");
+            return false;
+        }
+    }
     return true;
 }
 

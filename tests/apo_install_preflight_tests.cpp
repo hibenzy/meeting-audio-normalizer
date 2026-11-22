@@ -2,6 +2,7 @@
 #include "meeting_audio/apo_install_preflight.h"
 #include "meeting_audio/system_gain_apo.h"
 
+#include <algorithm>
 #include <cstring>
 #include <initializer_list>
 #include <iostream>
@@ -67,6 +68,21 @@ int main() {
     constexpr wchar_t kLegacyEfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7";
     constexpr wchar_t kCompositeEfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},15";
     int failures = 0;
+
+    auto fxBaseline = EmptySnapshot();
+    fxBaseline.values = {
+        {L"FirstValue", REG_BINARY, {0x01, 0x02}},
+        {L"SecondValue", REG_DWORD, {0x03, 0x00, 0x00, 0x00}}};
+    auto reorderedFxBaseline = fxBaseline;
+    std::reverse(reorderedFxBaseline.values.begin(),
+        reorderedFxBaseline.values.end());
+    failures += !Expect(meeting_audio::AreApoEndpointFxSnapshotsEqual(
+            fxBaseline, reorderedFxBaseline),
+        "FxProperties equality ignores registry enumeration order");
+    reorderedFxBaseline.values.front().data[0] ^= 0x01;
+    failures += !Expect(!meeting_audio::AreApoEndpointFxSnapshotsEqual(
+            fxBaseline, reorderedFxBaseline),
+        "FxProperties equality compares exact registry value bytes");
 
     const std::vector<std::wstring> supportedParentIds{
         L"HDAUDIO\\FUNC_01&VEN_10EC&DEV_0298&SUBSYS_10280774&REV_1001",

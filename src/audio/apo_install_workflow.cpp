@@ -121,6 +121,18 @@ ApoInstallWorkflowResult ExecuteNextApoInstallWorkflowStep(
         orderedTransactions.push_back(match);
     }
 
+    std::vector<ApoEndpointFxSnapshot> endpointOriginalSnapshots;
+    endpointOriginalSnapshots.reserve(orderedTransactions.size());
+    for (const auto* transaction : orderedTransactions) {
+        endpointOriginalSnapshots.push_back(transaction->journal->originalFx);
+    }
+    std::wstring baselineError;
+    if (!AreApoPnpProvisionEndpointFxSnapshotsUnchanged(
+            *pnpJournal, endpointOriginalSnapshots, &baselineError)) {
+        return MakeResult(ApoInstallWorkflowStatus::Blocked,
+            L"端点事务没有保留安装前的 FxProperties 基线: " + baselineError);
+    }
+
     for (const auto* transaction : orderedTransactions) {
         auto result = ExecuteNextApoInstallJournalOperation(
             transaction->journalPath, transaction->journal,

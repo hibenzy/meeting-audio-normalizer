@@ -62,11 +62,16 @@ ApoPnpProvisionJournal MakeJournal(const ApoPnpProvisionSnapshot& current) {
         L"SWD\\MMDEVAPI\\{01234567-89AB-CDEF-0123-456789ABCDEF}",
         kParentInstanceId,
         true};
+    ApoEndpointFxSnapshot endpointFx;
+    endpointFx.endpointId = target.endpointId;
+    endpointFx.endpointGuid = target.endpointGuid;
+    endpointFx.keyExists = true;
     std::wstring error;
     if (!BuildApoPnpProvisionJournal(
             L"{AAAAAAAA-1111-2222-3333-444444444444}",
             L"windows-10-x64", kParentInstanceId, 19044,
             MakeExtensionPackage(), MakeComponentPackage(), {target},
+            {endpointFx},
             current, &journal, &error)) {
         std::cerr << "FAIL: journal creation failed: " << error.size() << '\n';
     }

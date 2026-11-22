@@ -103,6 +103,11 @@ bool CaptureApoEndpointFxSnapshot(std::wstring_view endpointId,
 ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
     const ApoEndpointFxSnapshot& snapshot);
 
+// Compares exact FxProperties identity, key presence, registry value names,
+// types, and bytes. Registry value enumeration order is ignored.
+bool AreApoEndpointFxSnapshotsEqual(const ApoEndpointFxSnapshot& left,
+    const ApoEndpointFxSnapshot& right) noexcept;
+
 // Plans value-level recovery only when current values still match this product's
 // recorded writes. An apply step must recheck expectedKeyExists and each
 // expectedCurrent value immediately before writing. This function does not

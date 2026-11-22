@@ -68,6 +68,20 @@ ApoPnpProvisionSnapshot MakeReadySnapshot(const wchar_t* parent) {
     return snapshot;
 }
 
+std::vector<ApoEndpointFxSnapshot> MakeCleanEndpointFxSnapshots(
+    const std::vector<ApoPnpProvisionTarget>& targets) {
+    std::vector<ApoEndpointFxSnapshot> snapshots;
+    snapshots.reserve(targets.size());
+    for (const auto& target : targets) {
+        ApoEndpointFxSnapshot snapshot;
+        snapshot.endpointId = target.endpointId;
+        snapshot.endpointGuid = target.endpointGuid;
+        snapshot.keyExists = true;
+        snapshots.push_back(std::move(snapshot));
+    }
+    return snapshots;
+}
+
 bool BuildPnpJournal(const std::wstring& transactionId, const wchar_t* parent,
     std::vector<ApoPnpProvisionTarget> targets, bool componentReady,
     ApoPnpProvisionJournal* journal) {
@@ -82,10 +96,12 @@ bool BuildPnpJournal(const std::wstring& transactionId, const wchar_t* parent,
             snapshot.component = ApoPnpComponentObservation::Missing;
             return snapshot;
         }();
+    auto endpointFxSnapshots = MakeCleanEndpointFxSnapshots(targets);
     std::wstring error;
     return BuildApoPnpProvisionJournal(transactionId, L"windows-10-x64",
         parent, 19044, MakeExtensionPackage(), MakeComponentPackage(),
-        std::move(targets), current, journal, &error);
+        std::move(targets), std::move(endpointFxSnapshots), current,
+        journal, &error);
 }
 
 ApoInstallJournalDeviceSnapshot MakeEndpointSnapshot(

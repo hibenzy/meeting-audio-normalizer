@@ -62,10 +62,14 @@ ApoPnpProvisionSnapshot MakeInitialPnpSnapshot() {
 bool BuildPnpJournal(ApoPnpProvisionJournal* journal) {
     const ApoPnpProvisionTarget target{
         kEndpointId, kEndpointGuid, kEndpointInstanceId, kParentInstanceId, true};
+    ApoEndpointFxSnapshot endpointFx;
+    endpointFx.endpointId = target.endpointId;
+    endpointFx.endpointGuid = target.endpointGuid;
+    endpointFx.keyExists = true;
     std::wstring error;
     return BuildApoPnpProvisionJournal(kPnpTransactionId, L"windows-10-x64",
         kParentInstanceId, 19044, MakeExtensionPackage(), MakeComponentPackage(),
-        {target}, MakeInitialPnpSnapshot(), journal, &error);
+        {target}, {endpointFx}, MakeInitialPnpSnapshot(), journal, &error);
 }
 
 class TempJournalFile final {
@@ -315,6 +319,23 @@ bool TestPnpBeforeEndpointAndIdentityGate() {
     if (!Expect(rejected.status == ApoInstallWorkflowStatus::Blocked &&
             endpointStore.applyCalls == 0,
             "a journal linked to another PnP transaction is rejected before write")) {
+        return false;
+    }
+
+    auto changedBaselineJournal = endpointJournal;
+    changedBaselineJournal.originalFx.values.push_back(
+        {L"UnrelatedDriverSetting", REG_BINARY, {0x01}});
+    TempJournalFile changedBaselineFile(L"Workflow-Changed-Baseline");
+    if (!Expect(changedBaselineFile.Save(changedBaselineJournal),
+            "persist a valid endpoint journal with a changed baseline")) return false;
+    const ApoInstallWorkflowEndpointTransaction changedBaselineTransaction{
+        changedBaselineFile.Path(), &changedBaselineJournal, &endpointStore};
+    const auto baselineRejected = ExecuteNextApoInstallWorkflowStep(
+        pnpFile.Path(), &pnpJournal, pnpStore,
+        std::span(&changedBaselineTransaction, 1));
+    if (!Expect(baselineRejected.status == ApoInstallWorkflowStatus::Blocked &&
+            endpointStore.applyCalls == 0,
+            "an endpoint journal with a different pre-install FxProperties baseline is rejected before write")) {
         return false;
     }
 

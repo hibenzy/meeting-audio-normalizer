@@ -17,6 +17,7 @@ struct ApoPnpProvisionPreflightResult {
     ApoPnpDriverPackageIdentity extensionPackage;
     ApoPnpDriverPackageIdentity componentPackage;
     ApoPnpProvisionSnapshot snapshot;
+    std::vector<ApoEndpointFxSnapshot> endpointFxSnapshots;
 };
 
 namespace detail {

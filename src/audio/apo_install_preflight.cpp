@@ -517,6 +517,27 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
     return result;
 }
 
+bool AreApoEndpointFxSnapshotsEqual(const ApoEndpointFxSnapshot& left,
+    const ApoEndpointFxSnapshot& right) noexcept {
+    if (!SameRegistryName(left.endpointId, right.endpointId) ||
+        !SameRegistryName(left.endpointGuid, right.endpointGuid) ||
+        left.keyExists != right.keyExists ||
+        left.values.size() != right.values.size() ||
+        !HasUniqueFxValueNames(left) || !HasUniqueFxValueNames(right)) {
+        return false;
+    }
+    for (const auto& leftValue : left.values) {
+        const auto* rightValue = FindFxValue(right, leftValue.name);
+        if (rightValue == nullptr || leftValue.type != rightValue->type ||
+            leftValue.data.size() != rightValue->data.size() ||
+            !std::equal(leftValue.data.begin(), leftValue.data.end(),
+                rightValue->data.begin())) {
+            return false;
+        }
+    }
+    return true;
+}
+
 ApoEndpointFxRestorePlan PlanApoEndpointFxRestore(
     const ApoEndpointFxSnapshot& original,
     const ApoEndpointFxSnapshot& installed,

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "meeting_audio/apo_install_preflight.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -92,7 +94,7 @@ struct ApoPnpProvisionOperation {
 // parent. It records package identities before any package staging or parent
 // install operation is allowed to run.
 struct ApoPnpProvisionJournal {
-    std::uint32_t schemaVersion = 2;
+    std::uint32_t schemaVersion = 3;
     std::uint64_t revision = 1;
     std::wstring transactionId;
     std::wstring profile;
@@ -102,6 +104,10 @@ struct ApoPnpProvisionJournal {
     ApoPnpDriverPackageIdentity extensionPackage;
     ApoPnpDriverPackageIdentity componentPackage;
     std::vector<ApoPnpProvisionTarget> targets;
+    // Captured before any package staging or parent-driver installation.
+    // Endpoint journals are created only after the child component is ready,
+    // so this immutable set preserves the original FxProperties baseline.
+    std::vector<ApoEndpointFxSnapshot> endpointFxBaselines;
     std::vector<ApoPnpProvisionOperation> operations;
     ApoPnpProvisionPhase phase = ApoPnpProvisionPhase::Prepared;
     std::wstring lastError;
@@ -148,8 +154,17 @@ bool BuildApoPnpProvisionJournal(
     ApoPnpDriverPackageIdentity extensionPackage,
     ApoPnpDriverPackageIdentity componentPackage,
     std::vector<ApoPnpProvisionTarget> targets,
+    std::vector<ApoEndpointFxSnapshot> endpointFxBaselines,
     const ApoPnpProvisionSnapshot& current,
     ApoPnpProvisionJournal* journal,
+    std::wstring* errorMessage = nullptr);
+
+// Verifies that a complete fresh endpoint snapshot set still equals the
+// durable pre-provision baseline. Call after the PnP component reaches
+// ComponentReady and before preparing endpoint write journals.
+bool AreApoPnpProvisionEndpointFxSnapshotsUnchanged(
+    const ApoPnpProvisionJournal& journal,
+    std::span<const ApoEndpointFxSnapshot> currentSnapshots,
     std::wstring* errorMessage = nullptr);
 
 ApoPnpProvisionRecoveryPlan PlanApoPnpProvisionRecovery(

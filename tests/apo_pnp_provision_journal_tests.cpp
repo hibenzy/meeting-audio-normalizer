@@ -82,6 +82,15 @@ meeting_audio::ApoPnpProvisionTarget MakeTargetFor(
     return target;
 }
 
+meeting_audio::ApoEndpointFxSnapshot MakeCleanEndpointFxSnapshot(
+    const meeting_audio::ApoPnpProvisionTarget& target) {
+    meeting_audio::ApoEndpointFxSnapshot snapshot;
+    snapshot.endpointId = target.endpointId;
+    snapshot.endpointGuid = target.endpointGuid;
+    snapshot.keyExists = true;
+    return snapshot;
+}
+
 meeting_audio::ApoPnpProvisionSnapshot MakeMissingSnapshot() {
     meeting_audio::ApoPnpProvisionSnapshot snapshot;
     snapshot.parentInstanceId = kParentInstanceId;
@@ -107,10 +116,30 @@ void MarkComponentPackageTrusted(meeting_audio::ApoPnpProvisionSnapshot* snapsho
 
 bool MakeJournal(const meeting_audio::ApoPnpProvisionSnapshot& snapshot,
     meeting_audio::ApoPnpProvisionJournal* journal) {
+    const auto target = MakeTarget();
     return meeting_audio::BuildApoPnpProvisionJournal(
         L"{AAAAAAAA-1111-2222-3333-444444444444}", L"windows-10-x64",
         kParentInstanceId, 19044, MakeExtensionPackage(), MakeComponentPackage(),
-        {MakeTarget()}, snapshot, journal);
+        {target}, {MakeCleanEndpointFxSnapshot(target)}, snapshot, journal);
+}
+
+bool AdvanceToComponentReady(meeting_audio::ApoPnpProvisionJournal* journal,
+    meeting_audio::ApoPnpProvisionSnapshot* current) {
+    using namespace meeting_audio;
+    for (std::size_t index = 0; index < journal->operations.size(); ++index) {
+        if (!BeginApoPnpProvisionOperation(journal, index, *current)) return false;
+        if (journal->operations[index].kind ==
+                ApoPnpProvisionOperationKind::StageExtensionPackage) {
+            MarkExtensionTrusted(current);
+        } else if (journal->operations[index].kind ==
+                ApoPnpProvisionOperationKind::StageComponentPackage) {
+            MarkComponentPackageTrusted(current);
+        } else {
+            current->component = ApoPnpComponentObservation::ExactReady;
+        }
+        if (!CompleteApoPnpProvisionOperation(journal, index, *current)) return false;
+    }
+    return journal->phase == ApoPnpProvisionPhase::ComponentReady;
 }
 
 class JournalFiles final {
@@ -253,6 +282,43 @@ bool TestParentBaseDriverIdentity() {
         "journal creation must reject path-bearing base driver INF names");
 }
 
+bool TestEndpointFxBaselineIsDurableAndCompared() {
+    using namespace meeting_audio;
+    auto currentPnp = MakeMissingSnapshot();
+    ApoPnpProvisionJournal journal;
+    if (!Expect(MakeJournal(currentPnp, &journal),
+            "capture the clean endpoint FxProperties baseline before PnP changes")) {
+        return false;
+    }
+    const auto baseline = journal.endpointFxBaselines;
+    const std::vector<ApoEndpointFxSnapshot> beforeProvision{baseline.front()};
+    if (!Expect(!AreApoPnpProvisionEndpointFxSnapshotsUnchanged(
+                journal, beforeProvision),
+            "baseline comparison must wait until the parent component is ready")) {
+        return false;
+    }
+    if (!Expect(AdvanceToComponentReady(&journal, &currentPnp),
+            "advance the fake parent transaction to ComponentReady")) return false;
+    if (!Expect(AreApoPnpProvisionEndpointFxSnapshotsUnchanged(
+                journal, beforeProvision),
+            "unchanged endpoint values must match the persisted pre-install baseline")) {
+        return false;
+    }
+
+    ApoEndpointFxSnapshot changed = baseline.front();
+    changed.values.push_back({L"UnrelatedDriverSetting", REG_BINARY, {0x01}});
+    const std::vector<ApoEndpointFxSnapshot> afterProvision{changed};
+    if (!Expect(!AreApoPnpProvisionEndpointFxSnapshotsUnchanged(
+                journal, afterProvision),
+            "a parent-driver change to FxProperties must block endpoint installation")) {
+        return false;
+    }
+    const std::vector<ApoEndpointFxSnapshot> missing;
+    return Expect(!AreApoPnpProvisionEndpointFxSnapshotsUnchanged(
+            journal, missing),
+        "an incomplete post-provision endpoint snapshot must block installation");
+}
+
 bool TestConflictAndTargetValidation() {
     using namespace meeting_audio;
     auto current = MakeMissingSnapshot();
@@ -266,10 +332,11 @@ bool TestConflictAndTargetValidation() {
     current = MakeMissingSnapshot();
     auto target = MakeTarget();
     target.renderEndpoint = false;
+    const auto endpointFx = MakeCleanEndpointFxSnapshot(target);
     return Expect(!BuildApoPnpProvisionJournal(
             L"{BBBBBBBB-1111-2222-3333-444444444444}", L"windows-10-x64",
             kParentInstanceId, 19044, MakeExtensionPackage(), MakeComponentPackage(),
-            {target}, current, &journal),
+            {target}, {endpointFx}, current, &journal),
         "capture targets cannot enter a provisioning journal");
 }
 
@@ -328,8 +395,11 @@ bool TestPersistenceChecksumAndRevision() {
             loaded.extensionPackage.infSha256 == journal.extensionPackage.infSha256 &&
             loaded.parentBaseDriverPackage.infSha256 ==
                 journal.parentBaseDriverPackage.infSha256 &&
-            loaded.targets.size() == 1 && loaded.operations.size() == 3,
-            "serialized journal should round-trip parent/package and endpoint identity")) return false;
+            loaded.targets.size() == 1 && loaded.operations.size() == 3 &&
+            loaded.endpointFxBaselines.size() == 1 &&
+            AreApoEndpointFxSnapshotsEqual(loaded.endpointFxBaselines.front(),
+                journal.endpointFxBaselines.front()),
+            "serialized journal should round-trip package, target, and original FxProperties baseline")) return false;
     if (!Expect(!SaveApoPnpProvisionJournal(files.Path(), journal, &error),
             "same or older revision must not overwrite a journal")) return false;
 
@@ -352,6 +422,7 @@ int RunTests() {
     failures += TestOrderedProvisioningAndCrashRecovery() ? 0 : 1;
     failures += TestSnapshotIdentityAndWaitStates() ? 0 : 1;
     failures += TestParentBaseDriverIdentity() ? 0 : 1;
+    failures += TestEndpointFxBaselineIsDurableAndCompared() ? 0 : 1;
     failures += TestConflictAndTargetValidation() ? 0 : 1;
     failures += TestSelectedTargetsGroupByAudioParent() ? 0 : 1;
     failures += TestPersistenceChecksumAndRevision() ? 0 : 1;
