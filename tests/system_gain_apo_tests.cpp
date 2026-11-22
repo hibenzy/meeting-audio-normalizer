@@ -479,8 +479,24 @@ int wmain(int argc, wchar_t** argv) {
             &legacyProcessCount) && legacyProcessCount == 0;
     legacyControl.Close();
     legacyApo->Release();
+    const std::wstring testMappingName =
+        L"Local\\MeetingAudioNormalizer.SystemGain.ApoTest." +
+        std::to_wstring(GetCurrentProcessId());
+    meeting_audio::SystemGainControl mappingLifetimeCheck;
+    std::uint64_t processCountAfterApoRelease = 0;
+    const bool mappingSurvivedApoRelease =
+        mappingLifetimeCheck.Open(testMappingName, false, nullptr) &&
+        mappingLifetimeCheck.ReadEndpointProcessCount(kLegacyTestEndpointId,
+            &processCountAfterApoRelease) && processCountAfterApoRelease == 0;
+    mappingLifetimeCheck.Close();
     if (!legacyEndpointRegistered) {
         std::cerr << "Legacy APO initialization did not register its endpoint\n";
+        apo->Release();
+        FreeLibrary(module);
+        return 1;
+    }
+    if (!mappingSurvivedApoRelease) {
+        std::cerr << "APO-owned control mapping did not survive instance release\n";
         apo->Release();
         FreeLibrary(module);
         return 1;
@@ -503,11 +519,8 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
 
-    const std::wstring mappingName =
-        L"Local\\MeetingAudioNormalizer.SystemGain.ApoTest." +
-        std::to_wstring(GetCurrentProcessId());
     meeting_audio::SystemGainControl control;
-    if (!control.Open(mappingName,
+    if (!control.Open(testMappingName,
             false, nullptr) ||
         !control.AcquireEndpointControl(kTestEndpointId) ||
         !control.SetEnabled(true) || !control.SetTargetGainDb(6.0f)) {
