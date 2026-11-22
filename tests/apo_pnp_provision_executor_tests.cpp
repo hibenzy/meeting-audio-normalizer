@@ -1,0 +1,268 @@
+#include "meeting_audio/apo_pnp_provision_executor.h"
+
+#include <Windows.h>
+
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <system_error>
+
+namespace {
+
+using namespace meeting_audio;
+
+constexpr wchar_t kParentInstanceId[] = L"HDAUDIO\\FUNC_01&VEN_10EC&DEV_0662";
+constexpr wchar_t kEndpointId[] =
+    L"{0.0.0.00000000}.{01234567-89AB-CDEF-0123-456789ABCDEF}";
+constexpr wchar_t kEndpointGuid[] = L"{01234567-89AB-CDEF-0123-456789ABCDEF}";
+
+bool Expect(bool condition, const char* message) {
+    if (condition) return true;
+    std::cerr << "FAIL: " << message << '\n';
+    return false;
+}
+
+ApoPnpDriverPackageIdentity MakeParentDriverPackage() {
+    return {L"hdaudio.inf", L"hdaudio.cat",
+        std::wstring(64, L'E'), std::wstring(64, L'F')};
+}
+
+ApoPnpDriverPackageIdentity MakeExtensionPackage() {
+    return {L"AudioDeviceExtension.inf", L"MeetingAudioNormalizerAudioExtension.cat",
+        std::wstring(64, L'A'), std::wstring(64, L'B')};
+}
+
+ApoPnpDriverPackageIdentity MakeComponentPackage() {
+    return {L"MeetingAudioNormalizerSystemGainAPO.inf",
+        L"MeetingAudioNormalizerSystemGainAPO.cat",
+        std::wstring(64, L'C'), std::wstring(64, L'D')};
+}
+
+ApoPnpProvisionSnapshot MakeInitialSnapshot() {
+    ApoPnpProvisionSnapshot snapshot;
+    snapshot.parentInstanceId = kParentInstanceId;
+    snapshot.parentPresent = true;
+    snapshot.parentBaseDriverPackage = ApoPnpPackageObservation::ExactTrusted;
+    snapshot.observedParentBaseDriverPackage = MakeParentDriverPackage();
+    snapshot.extensionPackage = ApoPnpPackageObservation::Missing;
+    snapshot.componentPackage = ApoPnpPackageObservation::Missing;
+    snapshot.component = ApoPnpComponentObservation::Missing;
+    return snapshot;
+}
+
+ApoPnpProvisionJournal MakeJournal(const ApoPnpProvisionSnapshot& current) {
+    ApoPnpProvisionJournal journal;
+    const ApoPnpProvisionTarget target{
+        kEndpointId,
+        kEndpointGuid,
+        L"SWD\\MMDEVAPI\\{01234567-89AB-CDEF-0123-456789ABCDEF}",
+        kParentInstanceId,
+        true};
+    std::wstring error;
+    if (!BuildApoPnpProvisionJournal(
+            L"{AAAAAAAA-1111-2222-3333-444444444444}",
+            L"windows-10-x64", kParentInstanceId, 19044,
+            MakeExtensionPackage(), MakeComponentPackage(), {target},
+            current, &journal, &error)) {
+        std::cerr << "FAIL: journal creation failed: " << error.size() << '\n';
+    }
+    return journal;
+}
+
+class TempJournalFile final {
+public:
+    TempJournalFile() {
+        static unsigned int sequence = 0;
+        path_ = (std::filesystem::temp_directory_path() /
+            (L"MeetingAudioNormalizer-PnpExecutor-" +
+             std::to_wstring(GetCurrentProcessId()) + L"-" +
+             std::to_wstring(GetTickCount64()) + L"-" +
+             std::to_wstring(++sequence) + L".bin")).wstring();
+    }
+
+    ~TempJournalFile() {
+        std::error_code ignored;
+        std::filesystem::remove(std::filesystem::path(path_), ignored);
+        ignored.clear();
+        std::filesystem::remove(std::filesystem::path(path_ + L".lock"), ignored);
+    }
+
+    const std::wstring& Path() const noexcept { return path_; }
+
+    bool Save(const ApoPnpProvisionJournal& journal) const {
+        std::wstring error;
+        if (SaveApoPnpProvisionJournal(path_, journal, &error)) return true;
+        std::cerr << "FAIL: journal save failed: " << error.size() << '\n';
+        return false;
+    }
+
+private:
+    std::wstring path_;
+};
+
+class FakeDeviceStore final : public ApoPnpProvisionDeviceStore {
+public:
+    explicit FakeDeviceStore(std::wstring journalPath,
+        ApoPnpProvisionSnapshot snapshot)
+        : journalPath_(std::move(journalPath)), snapshot_(std::move(snapshot)) {}
+
+    bool Capture(ApoPnpProvisionSnapshot* snapshot,
+        std::wstring* errorMessage) override {
+        ++captureCalls;
+        if (snapshot == nullptr) {
+            if (errorMessage != nullptr) *errorMessage = L"null snapshot";
+            return false;
+        }
+        *snapshot = snapshot_;
+        return true;
+    }
+
+    bool VerifyPackagesForOperation(const ApoPnpProvisionJournal&,
+        std::size_t, const ApoPnpProvisionSnapshot&,
+        std::wstring* errorMessage) override {
+        ++verifyCalls;
+        if (rejectPackage) {
+            if (errorMessage != nullptr) *errorMessage = L"fake signature mismatch";
+            return false;
+        }
+        return true;
+    }
+
+    bool ApplyIfExpected(const ApoPnpProvisionJournal& journal,
+        const ApoPnpProvisionSnapshot& expected,
+        const ApoPnpProvisionOperation& operation,
+        std::wstring* errorMessage) override {
+        ++applyCalls;
+        ApoPnpProvisionJournal durable;
+        std::wstring loadError;
+        if (!LoadApoPnpProvisionJournal(journalPath_, &durable, &loadError) ||
+            durable.transactionId != journal.transactionId ||
+            durable.revision != journal.revision ||
+            durable.parentInstanceId != expected.parentInstanceId ||
+            operation.state != ApoPnpProvisionOperationState::IntentDurable) {
+            intentWasDurableBeforeApply = false;
+            if (errorMessage != nullptr) *errorMessage = L"intent not durable";
+            return false;
+        }
+        intentWasDurableBeforeApply = true;
+        if (failBeforeMutation) {
+            failBeforeMutation = false;
+            if (errorMessage != nullptr) *errorMessage = L"simulated transient error";
+            return false;
+        }
+
+        switch (operation.kind) {
+        case ApoPnpProvisionOperationKind::StageExtensionPackage:
+            snapshot_.extensionPackage = ApoPnpPackageObservation::ExactTrusted;
+            snapshot_.observedExtensionPackage = MakeExtensionPackage();
+            break;
+        case ApoPnpProvisionOperationKind::StageComponentPackage:
+            snapshot_.componentPackage = ApoPnpPackageObservation::ExactTrusted;
+            snapshot_.observedComponentPackage = MakeComponentPackage();
+            break;
+        case ApoPnpProvisionOperationKind::InstallParentExtension:
+            snapshot_.component = ApoPnpComponentObservation::ExactReady;
+            break;
+        }
+        if (reportFailureAfterMutation) {
+            reportFailureAfterMutation = false;
+            if (errorMessage != nullptr) *errorMessage = L"simulated lost completion";
+            return false;
+        }
+        return true;
+    }
+
+    bool rejectPackage = false;
+    bool failBeforeMutation = false;
+    bool reportFailureAfterMutation = false;
+    bool intentWasDurableBeforeApply = false;
+    unsigned int captureCalls = 0;
+    unsigned int verifyCalls = 0;
+    unsigned int applyCalls = 0;
+
+private:
+    std::wstring journalPath_;
+    ApoPnpProvisionSnapshot snapshot_;
+};
+
+bool TestOrderedExecutionAndDurableIntent() {
+    auto current = MakeInitialSnapshot();
+    auto journal = MakeJournal(current);
+    TempJournalFile file;
+    if (!Expect(ValidateApoPnpProvisionJournal(journal),
+            "executor test should start from a valid journal") ||
+        !Expect(file.Save(journal), "save the initial journal")) return false;
+
+    FakeDeviceStore store(file.Path(), current);
+    for (std::size_t index = 0; index < journal.operations.size(); ++index) {
+        const auto result = ExecuteNextApoPnpProvisionOperation(
+            file.Path(), &journal, store);
+        if (!Expect(result.status == ApoPnpProvisionExecutionStatus::Applied,
+                "each provisioning operation should complete after readback") ||
+            !Expect(store.intentWasDurableBeforeApply,
+                "adapter must only run after the intent is durable") ||
+            !Expect(journal.operations[index].state ==
+                    ApoPnpProvisionOperationState::Applied,
+                "completed operation should be recorded in memory")) return false;
+    }
+    const auto finished = ExecuteNextApoPnpProvisionOperation(
+        file.Path(), &journal, store);
+    return Expect(finished.status == ApoPnpProvisionExecutionStatus::AlreadyComplete &&
+            store.applyCalls == 3 && store.verifyCalls == 3,
+        "executor should apply operations once and stop at ComponentReady");
+}
+
+bool TestRetryAndRecoveryAfterLostCompletion() {
+    auto current = MakeInitialSnapshot();
+    auto journal = MakeJournal(current);
+    TempJournalFile file;
+    if (!Expect(file.Save(journal), "save retry test journal")) return false;
+    FakeDeviceStore store(file.Path(), current);
+    store.failBeforeMutation = true;
+
+    auto result = ExecuteNextApoPnpProvisionOperation(file.Path(), &journal, store);
+    if (!Expect(result.status == ApoPnpProvisionExecutionStatus::PendingRetry &&
+            journal.operations[0].state == ApoPnpProvisionOperationState::IntentDurable,
+            "transient staging failure must retain its durable intent")) return false;
+
+    result = ExecuteNextApoPnpProvisionOperation(file.Path(), &journal, store);
+    if (!Expect(result.status == ApoPnpProvisionExecutionStatus::Applied,
+            "retry should complete the still-missing package")) return false;
+
+    store.reportFailureAfterMutation = true;
+    result = ExecuteNextApoPnpProvisionOperation(file.Path(), &journal, store);
+    return Expect(result.status == ApoPnpProvisionExecutionStatus::RecoveredApplied &&
+            journal.operations[1].state == ApoPnpProvisionOperationState::Applied,
+        "readback should recover a package staged before a lost completion report");
+}
+
+bool TestUntrustedPackageStopsBeforeApply() {
+    auto current = MakeInitialSnapshot();
+    auto journal = MakeJournal(current);
+    TempJournalFile file;
+    if (!Expect(file.Save(journal), "save package rejection test journal")) return false;
+    FakeDeviceStore store(file.Path(), current);
+    store.rejectPackage = true;
+
+    const auto result = ExecuteNextApoPnpProvisionOperation(
+        file.Path(), &journal, store);
+    ApoPnpProvisionJournal durable;
+    std::wstring error;
+    if (!Expect(LoadApoPnpProvisionJournal(file.Path(), &durable, &error),
+            "load conflict journal")) return false;
+    return Expect(result.status == ApoPnpProvisionExecutionStatus::PackageRejected &&
+            store.applyCalls == 0 &&
+            durable.phase == ApoPnpProvisionPhase::Conflict &&
+            durable.operations[0].state == ApoPnpProvisionOperationState::Conflict,
+        "untrusted package must be persisted as a conflict without applying it");
+}
+
+}  // namespace
+
+int main() {
+    const bool passed = TestOrderedExecutionAndDurableIntent() &&
+        TestRetryAndRecoveryAfterLostCompletion() &&
+        TestUntrustedPackageStopsBeforeApply();
+    if (passed) std::cout << "All APO PnP provisioning executor tests passed.\n";
+    return passed ? 0 : 1;
+}

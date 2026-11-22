@@ -1,0 +1,231 @@
+#include "meeting_audio/apo_pnp_provision_executor.h"
+
+#include <algorithm>
+#include <utility>
+
+namespace meeting_audio {
+namespace {
+
+std::size_t NextOperation(const ApoPnpProvisionJournal& journal) {
+    const auto found = std::find_if(journal.operations.begin(), journal.operations.end(),
+        [](const ApoPnpProvisionOperation& operation) {
+            return operation.state != ApoPnpProvisionOperationState::Applied;
+        });
+    return static_cast<std::size_t>(found - journal.operations.begin());
+}
+
+ApoPnpProvisionExecutionResult MakeResult(
+    ApoPnpProvisionExecutionStatus status, std::wstring reason) {
+    return {status, std::move(reason)};
+}
+
+ApoPnpProvisionExecutionResult PersistConflict(
+    const std::wstring& journalPath,
+    ApoPnpProvisionJournal* journal,
+    std::size_t operationIndex,
+    std::wstring reason,
+    ApoPnpProvisionExecutionStatus status) {
+    const ApoPnpProvisionJournal before = *journal;
+    std::wstring error;
+    if (!MarkApoPnpProvisionConflict(journal, operationIndex, reason, &error) ||
+        !SaveApoPnpProvisionJournal(journalPath, *journal, &error)) {
+        *journal = before;
+        return MakeResult(ApoPnpProvisionExecutionStatus::PersistenceFailure,
+            L"无法持久化 PnP 冲突: " + error);
+    }
+    return MakeResult(status, std::move(reason));
+}
+
+ApoPnpProvisionExecutionResult FinishAppliedOperation(
+    const std::wstring& journalPath,
+    ApoPnpProvisionJournal* journal,
+    std::size_t operationIndex,
+    const ApoPnpProvisionSnapshot& current,
+    ApoPnpProvisionExecutionStatus successStatus) {
+    const ApoPnpProvisionJournal before = *journal;
+    std::wstring error;
+    if (!RecordApoPnpProvisionOperationRecovered(
+            journal, operationIndex, current, &error)) {
+        *journal = before;
+        return MakeResult(ApoPnpProvisionExecutionStatus::PendingRetry,
+            L"系统状态已符合目标，但无法更新 PnP 事务日志: " + error);
+    }
+    if (!SaveApoPnpProvisionJournal(journalPath, *journal, &error)) {
+        *journal = before;
+        return MakeResult(ApoPnpProvisionExecutionStatus::PersistenceFailure,
+            L"系统状态已符合目标，但完成状态未能持久化: " + error);
+    }
+    return MakeResult(successStatus, L"PnP 状态已核对并记录完成");
+}
+
+ApoPnpProvisionExecutionResult ResolveApplyOutcome(
+    const std::wstring& journalPath,
+    ApoPnpProvisionJournal* journal,
+    std::size_t operationIndex,
+    ApoPnpProvisionDeviceStore& deviceStore,
+    bool applyReportedSuccess,
+    const std::wstring& applyError) {
+    ApoPnpProvisionSnapshot current;
+    std::wstring captureError;
+    if (!deviceStore.Capture(&current, &captureError)) {
+        return MakeResult(ApoPnpProvisionExecutionStatus::AwaitingSnapshot,
+            L"PnP 操作结果待确认；持久化意图已保留: " + captureError);
+    }
+
+    const auto recovery = PlanApoPnpProvisionRecovery(
+        *journal, operationIndex, current);
+    switch (recovery.action) {
+    case ApoPnpProvisionRecoveryAction::RecordAppliedAfterCrash:
+        return FinishAppliedOperation(journalPath, journal, operationIndex,
+            current, applyReportedSuccess
+                ? ApoPnpProvisionExecutionStatus::Applied
+                : ApoPnpProvisionExecutionStatus::RecoveredApplied);
+    case ApoPnpProvisionRecoveryAction::RetryAfterCrash:
+        return MakeResult(ApoPnpProvisionExecutionStatus::PendingRetry,
+            applyError.empty()
+                ? L"PnP 状态仍是操作前状态；持久化意图已保留，可安全重试"
+                : L"PnP 操作未完成，持久化意图已保留: " + applyError);
+    case ApoPnpProvisionRecoveryAction::Conflict:
+    case ApoPnpProvisionRecoveryAction::ParentMismatch:
+        return PersistConflict(journalPath, journal, operationIndex,
+            recovery.reason, ApoPnpProvisionExecutionStatus::Conflict);
+    case ApoPnpProvisionRecoveryAction::AwaitingDevice:
+        return MakeResult(ApoPnpProvisionExecutionStatus::AwaitingDevice,
+            recovery.reason);
+    case ApoPnpProvisionRecoveryAction::AwaitingSnapshot:
+        return MakeResult(ApoPnpProvisionExecutionStatus::AwaitingSnapshot,
+            recovery.reason);
+    case ApoPnpProvisionRecoveryAction::InvalidJournal:
+        return MakeResult(ApoPnpProvisionExecutionStatus::JournalInvalid,
+            recovery.reason);
+    case ApoPnpProvisionRecoveryAction::OutOfOrder:
+        return MakeResult(ApoPnpProvisionExecutionStatus::OutOfOrder,
+            recovery.reason);
+    case ApoPnpProvisionRecoveryAction::Execute:
+        return MakeResult(ApoPnpProvisionExecutionStatus::PendingRetry,
+            L"PnP 操作后的状态仍无法判定，持久化意图已保留");
+    case ApoPnpProvisionRecoveryAction::AlreadyComplete:
+        return MakeResult(ApoPnpProvisionExecutionStatus::AlreadyComplete,
+            recovery.reason);
+    }
+    return MakeResult(ApoPnpProvisionExecutionStatus::JournalInvalid,
+        L"未知的 PnP 恢复状态");
+}
+
+}  // namespace
+
+ApoPnpProvisionExecutionResult ExecuteNextApoPnpProvisionOperation(
+    const std::wstring& journalPath,
+    ApoPnpProvisionJournal* journal,
+    ApoPnpProvisionDeviceStore& deviceStore) {
+    if (journal == nullptr) {
+        return MakeResult(ApoPnpProvisionExecutionStatus::JournalInvalid,
+            L"PnP 事务日志为空");
+    }
+    std::wstring error;
+    if (!ValidateApoPnpProvisionJournal(*journal, &error)) {
+        return MakeResult(ApoPnpProvisionExecutionStatus::JournalInvalid, error);
+    }
+    if (journal->phase == ApoPnpProvisionPhase::Conflict) {
+        return MakeResult(ApoPnpProvisionExecutionStatus::Conflict,
+            journal->lastError);
+    }
+    const std::size_t operationIndex = NextOperation(*journal);
+    if (journal->phase == ApoPnpProvisionPhase::ComponentReady ||
+        operationIndex == journal->operations.size()) {
+        return MakeResult(ApoPnpProvisionExecutionStatus::AlreadyComplete,
+            L"PnP 事务中没有待执行操作");
+    }
+    if (journal->operations[operationIndex].state ==
+        ApoPnpProvisionOperationState::Conflict) {
+        return MakeResult(ApoPnpProvisionExecutionStatus::Conflict,
+            journal->lastError);
+    }
+
+    if (journal->operations[operationIndex].state ==
+        ApoPnpProvisionOperationState::IntentDurable) {
+        ApoPnpProvisionJournal durable;
+        std::wstring loadError;
+        if (!LoadApoPnpProvisionJournal(journalPath, &durable, &loadError) ||
+            durable.transactionId != journal->transactionId ||
+            durable.revision != journal->revision ||
+            durable.phase != journal->phase ||
+            operationIndex >= durable.operations.size() ||
+            durable.operations[operationIndex].kind !=
+                journal->operations[operationIndex].kind ||
+            durable.operations[operationIndex].state !=
+                ApoPnpProvisionOperationState::IntentDurable) {
+            return MakeResult(ApoPnpProvisionExecutionStatus::PersistenceFailure,
+                L"重试没有匹配的持久化 PnP 意图: " + loadError);
+        }
+        if (!ValidateApoPnpProvisionJournal(durable, &error)) {
+            return MakeResult(ApoPnpProvisionExecutionStatus::JournalInvalid, error);
+        }
+        *journal = std::move(durable);
+    }
+
+    ApoPnpProvisionSnapshot current;
+    if (!deviceStore.Capture(&current, &error)) {
+        return MakeResult(ApoPnpProvisionExecutionStatus::AwaitingSnapshot,
+            L"无法读取当前 PnP 状态: " + error);
+    }
+    const auto recovery = PlanApoPnpProvisionRecovery(
+        *journal, operationIndex, current);
+    switch (recovery.action) {
+    case ApoPnpProvisionRecoveryAction::Conflict:
+    case ApoPnpProvisionRecoveryAction::ParentMismatch:
+        return PersistConflict(journalPath, journal, operationIndex,
+            recovery.reason, ApoPnpProvisionExecutionStatus::Conflict);
+    case ApoPnpProvisionRecoveryAction::InvalidJournal:
+        return MakeResult(ApoPnpProvisionExecutionStatus::JournalInvalid,
+            recovery.reason);
+    case ApoPnpProvisionRecoveryAction::AwaitingDevice:
+        return MakeResult(ApoPnpProvisionExecutionStatus::AwaitingDevice,
+            recovery.reason);
+    case ApoPnpProvisionRecoveryAction::AwaitingSnapshot:
+        return MakeResult(ApoPnpProvisionExecutionStatus::AwaitingSnapshot,
+            recovery.reason);
+    case ApoPnpProvisionRecoveryAction::OutOfOrder:
+        return MakeResult(ApoPnpProvisionExecutionStatus::OutOfOrder,
+            recovery.reason);
+    case ApoPnpProvisionRecoveryAction::AlreadyComplete:
+        return MakeResult(ApoPnpProvisionExecutionStatus::AlreadyComplete,
+            recovery.reason);
+    case ApoPnpProvisionRecoveryAction::Execute:
+    case ApoPnpProvisionRecoveryAction::RetryAfterCrash:
+    case ApoPnpProvisionRecoveryAction::RecordAppliedAfterCrash:
+        break;
+    }
+
+    if (!deviceStore.VerifyPackagesForOperation(
+            *journal, operationIndex, current, &error)) {
+        return PersistConflict(journalPath, journal, operationIndex,
+            L"PnP 操作所需驱动包身份或签名校验失败: " + error,
+            ApoPnpProvisionExecutionStatus::PackageRejected);
+    }
+
+    if (recovery.action == ApoPnpProvisionRecoveryAction::RecordAppliedAfterCrash) {
+        return FinishAppliedOperation(journalPath, journal, operationIndex,
+            current, ApoPnpProvisionExecutionStatus::RecoveredApplied);
+    }
+
+    if (recovery.action == ApoPnpProvisionRecoveryAction::Execute) {
+        const ApoPnpProvisionJournal beforeIntent = *journal;
+        if (!BeginApoPnpProvisionOperation(journal, operationIndex, current, &error)) {
+            return MakeResult(ApoPnpProvisionExecutionStatus::JournalInvalid, error);
+        }
+        if (!SaveApoPnpProvisionJournal(journalPath, *journal, &error)) {
+            *journal = beforeIntent;
+            return MakeResult(ApoPnpProvisionExecutionStatus::PersistenceFailure,
+                L"PnP 意图保存失败，系统尚未修改: " + error);
+        }
+    }
+
+    const auto operation = journal->operations[operationIndex];
+    const bool applyReportedSuccess = deviceStore.ApplyIfExpected(
+        *journal, current, operation, &error);
+    return ResolveApplyOutcome(journalPath, journal, operationIndex,
+        deviceStore, applyReportedSuccess, error);
+}
+
+}  // namespace meeting_audio

@@ -73,6 +73,7 @@ add_library(meeting_audio_system_gain STATIC
     src/audio/apo_install_journal_executor.cpp
     src/audio/apo_install_preflight.cpp
     src/audio/apo_pnp_provision_journal.cpp
+    src/audio/apo_pnp_provision_executor.cpp
     src/audio/win32_apo_install_journal_device_store.cpp
     src/audio/system_gain_control.cpp
     src/audio/system_gain_meter.cpp
@@ -316,6 +317,18 @@ if(BUILD_TESTING)
     endif()
 
     add_test(NAME apo_pnp_provision_journal_tests COMMAND apo_pnp_provision_journal_tests)
+
+    add_executable(apo_pnp_provision_executor_tests
+        tests/apo_pnp_provision_executor_tests.cpp
+    )
+
+    target_link_libraries(apo_pnp_provision_executor_tests PRIVATE meeting_audio_system_gain)
+
+    if(MSVC)
+        target_compile_options(apo_pnp_provision_executor_tests PRIVATE /W4 /permissive- /EHsc)
+    endif()
+
+    add_test(NAME apo_pnp_provision_executor_tests COMMAND apo_pnp_provision_executor_tests)
 
     find_program(POWERSHELL_EXECUTABLE NAMES pwsh powershell)
     if(POWERSHELL_EXECUTABLE)
