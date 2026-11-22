@@ -6,6 +6,7 @@
 
 #include <string>
 #include <string_view>
+#include <span>
 #include <vector>
 
 namespace meeting_audio {
@@ -15,6 +16,8 @@ inline constexpr wchar_t kSystemGainApoComponentHardwareId[] =
 inline constexpr wchar_t kSystemGainApoComponentInfName[] =
     L"MeetingAudioNormalizerSystemGainAPO.inf";
 inline constexpr wchar_t kSystemGainApoComponentDriverVersion[] = L"1.0.0.0";
+inline constexpr wchar_t kApoInitialSupportedParentHardwareId[] =
+    L"HDAUDIO\\FUNC_01&VEN_10EC&DEV_0298&SUBSYS_10280774";
 
 struct ApoComponentDeviceSnapshot {
     std::wstring instanceId;
@@ -33,6 +36,7 @@ struct ApoEndpointComponentSnapshot {
     std::wstring endpointGuid;
     std::wstring endpointInstanceId;
     std::wstring audioParentInstanceId;
+    std::vector<std::wstring> audioParentMatchingIds;
     DWORD osBuild = 0;
     bool endpointPresent = false;
     bool supportedAudioParentFound = false;
@@ -79,6 +83,11 @@ ApoComponentPreflightResult ClassifyApoEndpointComponentSnapshot(
 bool CanSelectApoEndpointForGain(ApoInstallPreflightStatus endpointStatus,
     ApoComponentPreflightStatus componentStatus,
     bool legacyGlobalPathReady) noexcept;
+
+// The first install package is deliberately limited to the verified Realtek
+// 0298 subsystem. Extend this list only with a reviewed package profile.
+bool IsApoInstallParentHardwareIdSupported(
+    std::span<const std::wstring> hardwareAndCompatibleIds) noexcept;
 
 const wchar_t* ToString(ApoComponentPreflightStatus status) noexcept;
 

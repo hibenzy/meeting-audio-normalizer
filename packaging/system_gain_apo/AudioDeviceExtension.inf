@@ -12,18 +12,11 @@ PnpLockDown = 1
 %MfgName% = DeviceExtensions,NTamd64.10.0...19041
 
 [DeviceExtensions.NTamd64.10.0...19041]
-%Device.ExtensionDesc% = DeviceExtension_Install,HDAUDIO\FUNC_01
-%Device.ExtensionDesc% = DeviceExtension_Install,INTELAUDIO\FUNC_01
-%Device.BluetoothA2dpExtensionDesc% = BluetoothExtension_Install,BTHENUM\{0000110B-0000-1000-8000-00805F9B34FB}
+%Device.ExtensionDesc% = DeviceExtension_Install,HDAUDIO\FUNC_01&VEN_10EC&DEV_0298&SUBSYS_10280774
 
 [DeviceExtension_Install]
 
 [DeviceExtension_Install.Components]
-AddComponent = SystemGainApo,,SystemGainApo_Component
-
-[BluetoothExtension_Install]
-
-[BluetoothExtension_Install.Components]
 AddComponent = SystemGainApo,,SystemGainApo_Component
 
 [SystemGainApo_Component]
@@ -33,6 +26,5 @@ Description = %Apo.ComponentDesc%
 [Strings]
 ProviderName = "Meeting Audio Normalizer"
 MfgName = "Meeting Audio Normalizer"
-Device.ExtensionDesc = "Meeting Audio Normalizer generic audio device extension"
-Device.BluetoothA2dpExtensionDesc = "Meeting Audio Normalizer Bluetooth A2DP audio device extension"
+Device.ExtensionDesc = "Meeting Audio Normalizer Realtek 0298 audio device extension"
 Apo.ComponentDesc = "Meeting Audio Normalizer system gain APO"

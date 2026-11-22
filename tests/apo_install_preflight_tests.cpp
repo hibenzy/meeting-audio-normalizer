@@ -59,6 +59,7 @@ int main() {
     using meeting_audio::ClassifyApoGlobalRegistrationSnapshot;
     using meeting_audio::ClassifyApoEndpointFxSnapshot;
     using meeting_audio::CanSelectApoEndpointForGain;
+    using meeting_audio::IsApoInstallParentHardwareIdSupported;
     using meeting_audio::IsApoEndpointSelectionChangeAllowed;
     using meeting_audio::PlanApoEndpointFxRestore;
     constexpr wchar_t kLegacySfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},5";
@@ -66,6 +67,17 @@ int main() {
     constexpr wchar_t kLegacyEfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7";
     constexpr wchar_t kCompositeEfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},15";
     int failures = 0;
+
+    const std::vector<std::wstring> supportedParentIds{
+        L"HDAUDIO\\FUNC_01&VEN_10EC&DEV_0298&SUBSYS_10280774&REV_1001",
+        L"HDAUDIO\\FUNC_01&VEN_10EC&DEV_0298&SUBSYS_10280774"};
+    failures += !Expect(IsApoInstallParentHardwareIdSupported(supportedParentIds),
+        "the verified Realtek 0298 subsystem matches the first install profile");
+    const std::vector<std::wstring> genericParentIds{
+        L"HDAUDIO\\FUNC_01", L"INTELAUDIO\\FUNC_01",
+        L"BTHENUM\\{0000110B-0000-1000-8000-00805F9B34FB}"};
+    failures += !Expect(!IsApoInstallParentHardwareIdSupported(genericParentIds),
+        "generic audio families and Bluetooth do not match the narrow first profile");
 
     const auto MakeComponentSnapshot = [] {
         ApoEndpointComponentSnapshot componentSnapshot;
@@ -77,6 +89,8 @@ int main() {
         componentSnapshot.osBuild = 19044;
         componentSnapshot.endpointPresent = true;
         componentSnapshot.supportedAudioParentFound = true;
+        componentSnapshot.audioParentMatchingIds = {
+            meeting_audio::kApoInitialSupportedParentHardwareId};
 
         ApoComponentDeviceSnapshot component;
         component.instanceId = L"SWD\\SYSTEMGAINAPO\\0000";

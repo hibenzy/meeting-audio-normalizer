@@ -124,6 +124,7 @@ using meeting_audio::CaptureApoEndpointComponentSnapshots;
 using meeting_audio::ClassifyApoEndpointComponentSnapshot;
 using meeting_audio::ClassifyApoEndpointFxSnapshot;
 using meeting_audio::CanSelectApoEndpointForGain;
+using meeting_audio::IsApoInstallParentHardwareIdSupported;
 using meeting_audio::GroupApoPnpProvisionTargets;
 using meeting_audio::FeedbackControllerConfig;
 using meeting_audio::LoopbackCapture;
@@ -1880,10 +1881,19 @@ void GuiApp::ShowApoDeviceSelector() {
                     if (componentIndex == componentSnapshotIndex.end()) {
                         row.status = L"PnP 快照缺少此端点；选择受限";
                     } else {
+                        const auto& endpointSnapshot =
+                            componentSnapshots[componentIndex->second];
                         const auto componentPreflight =
                             ClassifyApoEndpointComponentSnapshot(
-                                componentSnapshots[componentIndex->second]);
-                        if (!CanSelectApoEndpointForGain(
+                                endpointSnapshot);
+                        const bool installProfileSupported =
+                            preflight.status != ApoInstallPreflightStatus::ReadyForPackage ||
+                            componentPreflight.status != ApoComponentPreflightStatus::NotInstalled ||
+                            IsApoInstallParentHardwareIdSupported(
+                                endpointSnapshot.audioParentMatchingIds);
+                        if (!installProfileSupported) {
+                            row.status = L"当前测试包不匹配此设备硬件 ID";
+                        } else if (!CanSelectApoEndpointForGain(
                                 preflight.status, componentPreflight.status,
                                 legacyGlobalPathReady)) {
                             switch (componentPreflight.status) {
@@ -1923,8 +1933,6 @@ void GuiApp::ShowApoDeviceSelector() {
                             row.selectable = true;
                             if (preflight.status ==
                                     ApoInstallPreflightStatus::ReadyForPackage) {
-                                const auto& endpointSnapshot =
-                                    componentSnapshots[componentIndex->second];
                                 if (endpointSnapshot.endpointPresent &&
                                     endpointSnapshot.supportedAudioParentFound &&
                                     !endpointSnapshot.endpointInstanceId.empty() &&

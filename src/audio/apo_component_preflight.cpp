@@ -311,6 +311,16 @@ bool CaptureApoEndpointComponentSnapshotFromDevices(std::wstring_view endpointId
             snapshot->supportedAudioParentFound = true;
             if (snapshot->audioParentInstanceId.empty()) {
                 snapshot->audioParentInstanceId = current->instanceId;
+                snapshot->audioParentMatchingIds = hardwareIds;
+                for (const auto& id : compatibleIds) {
+                    if (std::none_of(snapshot->audioParentMatchingIds.begin(),
+                            snapshot->audioParentMatchingIds.end(),
+                            [&id](const std::wstring& existing) {
+                                return SameText(existing, id);
+                            })) {
+                        snapshot->audioParentMatchingIds.push_back(id);
+                    }
+                }
             }
         }
         std::wstring parentId;
@@ -531,6 +541,14 @@ bool CanSelectApoEndpointForGain(ApoInstallPreflightStatus endpointStatus,
                 componentStatus == ApoComponentPreflightStatus::NotInstalled);
     }
     return false;
+}
+
+bool IsApoInstallParentHardwareIdSupported(
+    std::span<const std::wstring> hardwareAndCompatibleIds) noexcept {
+    return std::any_of(hardwareAndCompatibleIds.begin(),
+        hardwareAndCompatibleIds.end(), [](const std::wstring& id) {
+            return SameText(id, kApoInitialSupportedParentHardwareId);
+        });
 }
 
 const wchar_t* ToString(ApoComponentPreflightStatus status) noexcept {

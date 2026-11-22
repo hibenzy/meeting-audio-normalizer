@@ -382,6 +382,10 @@ bool ObserveComponents(std::wstring_view parentInstanceId, std::uint32_t osBuild
             provisionSnapshot->component = ApoPnpComponentObservation::Different;
             return true;
         }
+        if (!IsApoInstallParentHardwareIdSupported(endpoint.audioParentMatchingIds)) {
+            provisionSnapshot->component = ApoPnpComponentObservation::Different;
+            return true;
+        }
         const auto classified = ClassifyApoEndpointComponentSnapshot(endpoint);
         if (classified.status == ApoComponentPreflightStatus::NotInstalled) continue;
         if (classified.status != ApoComponentPreflightStatus::Ready &&
