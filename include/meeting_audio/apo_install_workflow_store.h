@@ -3,6 +3,7 @@
 #include "meeting_audio/apo_install_workflow.h"
 
 #include <filesystem>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,11 @@ struct ApoInstallWorkflowJournalSet {
     // Missing files are omitted so an interrupted setup can wait for the
     // selected endpoints whose journals have not yet been prepared.
     std::vector<ApoInstallWorkflowStoredEndpointJournal> endpointJournals;
+};
+
+struct ApoInstallWorkflowEndpointStoreBinding {
+    std::wstring endpointGuid;
+    ApoInstallJournalDeviceStore* deviceStore = nullptr;
 };
 
 // Creates exactly one final directory with a protected DACL granting full
@@ -68,5 +74,12 @@ bool LoadApoInstallWorkflowJournalSet(
     const std::wstring& transactionId,
     ApoInstallWorkflowJournalSet* journalSet,
     std::wstring* errorMessage = nullptr);
+
+// Connects a loaded durable journal set to the existing single-step executor.
+// A missing endpoint adapter is reported as Pending; no endpoint write occurs.
+ApoInstallWorkflowResult ExecuteNextApoInstallWorkflowJournalSetStep(
+    ApoInstallWorkflowJournalSet* journalSet,
+    ApoPnpProvisionDeviceStore& pnpDeviceStore,
+    std::span<const ApoInstallWorkflowEndpointStoreBinding> endpointDeviceStores);
 
 }  // namespace meeting_audio

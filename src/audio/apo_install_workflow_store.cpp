@@ -347,4 +347,48 @@ bool LoadApoInstallWorkflowJournalSet(
     return true;
 }
 
+ApoInstallWorkflowResult ExecuteNextApoInstallWorkflowJournalSetStep(
+    ApoInstallWorkflowJournalSet* journalSet,
+    ApoPnpProvisionDeviceStore& pnpDeviceStore,
+    std::span<const ApoInstallWorkflowEndpointStoreBinding> endpointDeviceStores) {
+    if (journalSet == nullptr || journalSet->pnpJournalPath.empty()) {
+        return {ApoInstallWorkflowStatus::Blocked,
+            L"已载入的 APO 父设备事务或日志路径为空"};
+    }
+
+    for (std::size_t index = 0; index < endpointDeviceStores.size(); ++index) {
+        if (endpointDeviceStores[index].endpointGuid.empty()) {
+            return {ApoInstallWorkflowStatus::Blocked,
+                L"端点设备适配器绑定缺少 endpoint GUID"};
+        }
+        for (std::size_t previous = 0; previous < index; ++previous) {
+            if (SameName(endpointDeviceStores[index].endpointGuid,
+                    endpointDeviceStores[previous].endpointGuid)) {
+                return {ApoInstallWorkflowStatus::Blocked,
+                    L"同一 endpoint GUID 提供了多个设备适配器"};
+            }
+        }
+    }
+
+    std::vector<ApoInstallWorkflowEndpointTransaction> transactions;
+    transactions.reserve(journalSet->endpointJournals.size());
+    for (auto& stored : journalSet->endpointJournals) {
+        const ApoInstallWorkflowEndpointStoreBinding* binding = nullptr;
+        for (const auto& candidate : endpointDeviceStores) {
+            if (!SameName(candidate.endpointGuid, stored.journal.endpointGuid)) continue;
+            binding = &candidate;
+            break;
+        }
+        if (binding == nullptr || binding->deviceStore == nullptr) {
+            return {ApoInstallWorkflowStatus::Pending,
+                L"等待所选端点重新连接或创建其设备适配器"};
+        }
+        transactions.push_back({stored.path.wstring(), &stored.journal,
+            binding->deviceStore});
+    }
+
+    return ExecuteNextApoInstallWorkflowStep(journalSet->pnpJournalPath.wstring(),
+        &journalSet->pnpJournal, pnpDeviceStore, transactions);
+}
+
 }  // namespace meeting_audio

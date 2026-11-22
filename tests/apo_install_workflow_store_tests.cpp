@@ -162,6 +162,90 @@ private:
     std::vector<std::filesystem::path> childDirectories_;
 };
 
+class ReadyPnpStore final : public ApoPnpProvisionDeviceStore {
+public:
+    explicit ReadyPnpStore(ApoPnpProvisionSnapshot snapshot)
+        : snapshot_(std::move(snapshot)) {}
+
+    bool Capture(ApoPnpProvisionSnapshot* snapshot,
+        std::wstring* errorMessage) override {
+        if (snapshot == nullptr) {
+            if (errorMessage != nullptr) *errorMessage = L"null snapshot";
+            return false;
+        }
+        *snapshot = snapshot_;
+        return true;
+    }
+
+    bool VerifyPackagesForOperation(const ApoPnpProvisionJournal&, std::size_t,
+        const ApoPnpProvisionSnapshot&, std::wstring*) override { return true; }
+
+    bool ApplyIfExpected(const ApoPnpProvisionJournal&,
+        const ApoPnpProvisionSnapshot&, const ApoPnpProvisionOperation&,
+        std::wstring* errorMessage) override {
+        if (errorMessage != nullptr) *errorMessage = L"already-ready PnP store must not apply";
+        return false;
+    }
+
+private:
+    ApoPnpProvisionSnapshot snapshot_;
+};
+
+class FakeEndpointStore final : public ApoInstallJournalDeviceStore {
+public:
+    explicit FakeEndpointStore(ApoInstallJournalDeviceSnapshot snapshot)
+        : snapshot_(std::move(snapshot)) {}
+
+    bool Capture(ApoInstallJournalDeviceSnapshot* snapshot,
+        std::wstring* errorMessage) override {
+        if (snapshot == nullptr) {
+            if (errorMessage != nullptr) *errorMessage = L"null snapshot";
+            return false;
+        }
+        *snapshot = snapshot_;
+        return true;
+    }
+
+    bool VerifyPackage(const ApoInstallJournal&,
+        const ApoInstallJournalDeviceSnapshot&, std::wstring*) override {
+        return true;
+    }
+
+    bool ApplyIfExpected(const ApoInstallJournal& journal,
+        const ApoInstallJournalDeviceSnapshot& expected,
+        const ApoInstallJournalOperation& operation,
+        std::wstring* errorMessage) override {
+        ++applyCalls;
+        ApoInstallJournal durable;
+        std::wstring loadError;
+        durableIntentPresent = !journalPath_.empty() &&
+            LoadApoInstallJournal(journalPath_, &durable, &loadError) &&
+            durable.transactionId == journal.transactionId &&
+            !durable.operations.empty() &&
+            durable.operations.front().state ==
+                ApoInstallJournalOperationState::IntentDurable &&
+            operation.state == ApoInstallJournalOperationState::IntentDurable;
+        if (!durableIntentPresent ||
+            expected.endpointFx.endpointId != snapshot_.endpointFx.endpointId ||
+            expected.endpointInstanceId != snapshot_.endpointInstanceId ||
+            expected.parentInstanceId != snapshot_.parentInstanceId ||
+            !operation.desiredValue.has_value()) {
+            if (errorMessage != nullptr) *errorMessage = L"identity or durable intent mismatch";
+            return false;
+        }
+        snapshot_.endpointFx.values.push_back(*operation.desiredValue);
+        return true;
+    }
+
+    void SetJournalPath(std::wstring path) { journalPath_ = std::move(path); }
+    unsigned int applyCalls = 0;
+    bool durableIntentPresent = false;
+
+private:
+    std::wstring journalPath_;
+    ApoInstallJournalDeviceSnapshot snapshot_;
+};
+
 bool TestMachineOnlyStorageDirectory() {
     TempDirectory parent;
     if (!Expect(parent.Create(), "create an isolated ACL test parent")) return false;
@@ -310,10 +394,78 @@ bool TestPendingParentAndInvalidGuid() {
         "path construction rejects transaction IDs that are not GUIDs");
 }
 
+bool TestLoadedJournalSetAdvancesThroughExecutor() {
+    TempDirectory directory;
+    if (!Expect(directory.Create(), "create an isolated execution test directory")) {
+        return false;
+    }
+    const auto target = MakeTarget(1, kParentInstanceId);
+    ApoPnpProvisionJournal pnpJournal;
+    if (!Expect(BuildPnpJournal(L"{12121212-1111-2222-3333-444444444444}",
+            kParentInstanceId, {target}, true, &pnpJournal),
+            "build a ready parent journal for the persistent execution path")) return false;
+    std::filesystem::path pnpPath;
+    std::wstring error;
+    if (!Expect(SaveApoInstallWorkflowPnpJournal(directory.Path(), pnpJournal,
+            &pnpPath, &error), "save the ready parent transaction")) return false;
+    directory.Track(pnpPath);
+
+    ApoInstallJournal endpointJournal;
+    if (!Expect(BuildEndpointJournal(pnpJournal, target,
+            L"{13131313-1111-2222-3333-444444444444}", &endpointJournal),
+            "build a linked endpoint transaction")) return false;
+    std::filesystem::path endpointPath;
+    if (!Expect(SaveApoInstallWorkflowEndpointJournal(directory.Path(), pnpJournal,
+            endpointJournal, &endpointPath, &error), "save the endpoint transaction")) {
+        return false;
+    }
+    directory.Track(endpointPath);
+
+    ApoInstallWorkflowJournalSet set;
+    if (!Expect(LoadApoInstallWorkflowJournalSet(directory.Path(),
+            pnpJournal.transactionId, &set, &error),
+            "load the journal set before advancing it")) return false;
+    ReadyPnpStore pnpStore(MakeReadySnapshot(kParentInstanceId));
+    FakeEndpointStore endpointStore(MakeEndpointSnapshot(target));
+
+    const std::span<const ApoInstallWorkflowEndpointStoreBinding> noBindings;
+    const auto pending = ExecuteNextApoInstallWorkflowJournalSetStep(
+        &set, pnpStore, noBindings);
+    if (!Expect(pending.status == ApoInstallWorkflowStatus::Pending &&
+            endpointStore.applyCalls == 0,
+            "missing endpoint adapter keeps the journal pending without a write")) {
+        return false;
+    }
+
+    endpointStore.SetJournalPath(endpointPath.wstring());
+    const ApoInstallWorkflowEndpointStoreBinding binding{
+        target.endpointGuid, &endpointStore};
+    const auto applied = ExecuteNextApoInstallWorkflowJournalSetStep(
+        &set, pnpStore, std::span(&binding, 1));
+    if (!Expect(applied.status == ApoInstallWorkflowStatus::EndpointOperationApplied &&
+            endpointStore.applyCalls == 1 && endpointStore.durableIntentPresent,
+            "loaded session uses the existing durable endpoint executor")) return false;
+
+    ApoInstallWorkflowJournalSet resumed;
+    if (!Expect(LoadApoInstallWorkflowJournalSet(directory.Path(),
+            pnpJournal.transactionId, &resumed, &error) &&
+            resumed.endpointJournals.size() == 1 &&
+            resumed.endpointJournals.front().journal.phase ==
+                ApoInstallJournalPhase::AppliedPendingValidation,
+            "reloading observes the persisted endpoint completion")) return false;
+
+    ReadyPnpStore resumedPnpStore(MakeReadySnapshot(kParentInstanceId));
+    const auto ready = ExecuteNextApoInstallWorkflowJournalSetStep(
+        &resumed, resumedPnpStore, std::span(&binding, 1));
+    return Expect(ready.status == ApoInstallWorkflowStatus::ReadyForRuntimeValidation,
+        "resumed workflow stops at runtime validation rather than claiming activation");
+}
+
 }  // namespace
 
 int main() {
     return TestMachineOnlyStorageDirectory() &&
         TestMultiParentJournalDiscoveryAndNoOverwrite() &&
-        TestPendingParentAndInvalidGuid() ? 0 : 1;
+        TestPendingParentAndInvalidGuid() &&
+        TestLoadedJournalSetAdvancesThroughExecutor() ? 0 : 1;
 }
