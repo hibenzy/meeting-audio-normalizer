@@ -60,6 +60,7 @@ int main() {
     using meeting_audio::ClassifyApoGlobalRegistrationSnapshot;
     using meeting_audio::ClassifyApoEndpointFxSnapshot;
     using meeting_audio::CanSelectApoEndpointForGain;
+    using meeting_audio::ExtractApoEndpointEfxChain;
     using meeting_audio::IsApoInstallParentHardwareIdSupported;
     using meeting_audio::IsApoEndpointSelectionChangeAllowed;
     using meeting_audio::PlanApoEndpointFxRestore;
@@ -143,6 +144,9 @@ int main() {
 
     failures += !Expect(CanSelectApoEndpointForGain(
             ApoInstallPreflightStatus::ReadyForPackage,
+            ApoComponentPreflightStatus::NotInstalled, false) &&
+        CanSelectApoEndpointForGain(
+            ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended,
             ApoComponentPreflightStatus::NotInstalled, false) &&
         CanSelectApoEndpointForGain(
             ApoInstallPreflightStatus::ProductApoReferenceFound,
@@ -401,8 +405,38 @@ int main() {
     snapshot.values.push_back(MakeStringValue(kLegacyEfx, REG_SZ,
         {L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"}));
     failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
+        ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended,
+        "a sole legacy endpoint EFX chain can be preserved and extended experimentally");
+
+    snapshot = EmptySnapshot();
+    snapshot.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,
+        {L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}",
+         L"{11111111-2222-3333-4444-555555555555}"}));
+    std::vector<std::wstring> extractedEfxChain;
+    failures += !Expect(ExtractApoEndpointEfxChain(snapshot, &extractedEfxChain) &&
+        extractedEfxChain.size() == 2 &&
+        extractedEfxChain[0] == L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}" &&
+        extractedEfxChain[1] == L"{11111111-2222-3333-4444-555555555555}",
+        "composite EFX CLSIDs are extracted in their original chain order");
+    failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
+        ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended,
+        "a composite endpoint EFX list can be extended when no stream or mode effects exist");
+
+    snapshot.values.push_back(MakeStringValue(kLegacySfx, REG_SZ,
+        {L"{22222222-3333-4444-5555-666666666666}"}));
+    failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
         ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation,
-        "an existing OEM/third-party effect is held until a coexistence profile is validated");
+        "an existing stream effect still blocks experimental endpoint-chain extension");
+
+    snapshot = EmptySnapshot();
+    snapshot.values.push_back(MakeStringValue(kLegacyEfx, REG_SZ,
+        {L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"}));
+    snapshot.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,
+        {L"{11111111-2222-3333-4444-555555555555}"}));
+    failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
+        ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation &&
+        !ExtractApoEndpointEfxChain(snapshot, &extractedEfxChain),
+        "simultaneous legacy and composite EFX values are blocked as an ambiguous layout");
 
     snapshot = EmptySnapshot();
     snapshot.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,

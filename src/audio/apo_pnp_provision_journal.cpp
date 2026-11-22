@@ -522,9 +522,9 @@ bool ValidateApoPnpProvisionJournal(const ApoPnpProvisionJournal& journal,
                     return !ValidString(value.name, false) ||
                         value.data.size() > kMaxFxValueBytes;
                 }) ||
-            ClassifyApoEndpointFxSnapshot(baseline).status !=
-                ApoInstallPreflightStatus::ReadyForPackage) {
-            return fail(L"PnP 事务日志中的安装前 FxProperties 基线无效或不干净");
+            !CanAppendApoToEndpointEfxChain(
+                ClassifyApoEndpointFxSnapshot(baseline).status)) {
+            return fail(L"PnP 事务日志中的安装前 FxProperties 基线无效或不能安全扩展");
         }
         for (std::size_t prior = 0; prior < index; ++prior) {
             const auto& previous = journal.targets[prior];
@@ -763,8 +763,8 @@ bool AreApoPnpProvisionEndpointFxSnapshotsUnchanged(
         if (current == nullptr ||
             !SameName(current->endpointId, target.endpointId) ||
             !SameName(current->endpointGuid, target.endpointGuid) ||
-            ClassifyApoEndpointFxSnapshot(*current).status !=
-                ApoInstallPreflightStatus::ReadyForPackage ||
+            !CanAppendApoToEndpointEfxChain(
+                ClassifyApoEndpointFxSnapshot(*current).status) ||
             !AreApoEndpointFxSnapshotsEqual(
                 journal.endpointFxBaselines[index], *current)) {
             SetError(errorMessage,

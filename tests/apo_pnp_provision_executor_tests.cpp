@@ -465,6 +465,12 @@ bool TestPnpProvisionRequiresCleanEndpointEffectChains() {
             "clean endpoint effect chains permit a first-install preflight")) {
         return false;
     }
+    states.front().status =
+        ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended;
+    if (!Expect(detail::AreApoPnpProvisionEndpointFxStatesReady(states),
+            "a sole existing endpoint EFX chain can pass the append-only preflight")) {
+        return false;
+    }
     states.front().status = ApoInstallPreflightStatus::LegacyR6ReferenceNeedsRecovery;
     if (!Expect(!detail::AreApoPnpProvisionEndpointFxStatesReady(states),
             "legacy R6 reference blocks PnP provisioning")) {

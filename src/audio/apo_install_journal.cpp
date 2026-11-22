@@ -90,7 +90,8 @@ bool HasValidEndpointGuidIdentity(const ApoEndpointFxSnapshot& snapshot) {
     return SameName(canonicalGuid.data(), snapshot.endpointGuid);
 }
 
-ApoFxRegistryValue MakeComponentizedEfxValue() {
+ApoFxRegistryValue MakeComponentizedEfxValue(
+    const std::vector<std::wstring>& existingChain) {
     std::array<wchar_t, 40> clsidBuffer{};
     ApoFxRegistryValue value;
     value.name = kCompositeEfxEndpointEffectValueName;
@@ -99,7 +100,13 @@ ApoFxRegistryValue MakeComponentizedEfxValue() {
             static_cast<int>(clsidBuffer.size())) == 0) {
         return {};
     }
-    std::wstring multiString(clsidBuffer.data());
+    std::wstring multiString;
+    for (const auto& clsid : existingChain) {
+        if (clsid.empty() || clsid.find(L'\0') != std::wstring::npos) return {};
+        multiString.append(clsid);
+        multiString.push_back(L'\0');
+    }
+    multiString.append(clsidBuffer.data());
     multiString.push_back(L'\0');
     multiString.push_back(L'\0');
     value.data.resize(multiString.size() * sizeof(wchar_t));
@@ -785,9 +792,15 @@ bool BuildApoInstallJournalForEndpoint(
 
     const auto endpointStatus =
         ClassifyApoEndpointFxSnapshot(current.endpointFx).status;
-    if (endpointStatus != ApoInstallPreflightStatus::ReadyForPackage) {
+    if (!CanAppendApoToEndpointEfxChain(endpointStatus)) {
         SetError(errorMessage,
-            L"端点效果链不是空闲且已验证的 FxProperties 状态，拒绝生成安装日志");
+            L"端点效果链状态不允许追加组件化 APO，拒绝生成安装日志");
+        return false;
+    }
+
+    std::vector<std::wstring> existingEfxChain;
+    if (!ExtractApoEndpointEfxChain(current.endpointFx, &existingEfxChain)) {
+        SetError(errorMessage, L"无法从端点快照安全读取原有 EFX 顺序");
         return false;
     }
 
@@ -807,21 +820,33 @@ bool BuildApoInstallJournalForEndpoint(
     prepared.catalogSha256 = std::move(catalogSha256);
     prepared.originalFx = current.endpointFx;
 
-    ApoInstallJournalOperation operation;
-    operation.kind = ApoInstallJournalOperationKind::SetFxValue;
-    operation.valueName = kCompositeEfxEndpointEffectValueName;
-    operation.expectedKeyExists = current.endpointFx.keyExists;
-    operation.expectedCurrent = FindOptionalValue(current.endpointFx,
-        operation.valueName);
-    operation.desiredKeyExists = true;
-    operation.desiredValue = MakeComponentizedEfxValue();
-    if (!operation.desiredValue.has_value() ||
-        !ValidValue(*operation.desiredValue) ||
-        operation.desiredValue->data.empty()) {
+    const auto* legacyEfx = FindValue(current.endpointFx,
+        kLegacyEfxEndpointEffectValueName);
+    if (legacyEfx != nullptr) {
+        ApoInstallJournalOperation removeLegacy;
+        removeLegacy.kind = ApoInstallJournalOperationKind::DeleteFxValue;
+        removeLegacy.valueName = kLegacyEfxEndpointEffectValueName;
+        removeLegacy.expectedKeyExists = current.endpointFx.keyExists;
+        removeLegacy.expectedCurrent = *legacyEfx;
+        removeLegacy.desiredKeyExists = true;
+        prepared.operations.push_back(std::move(removeLegacy));
+    }
+
+    ApoInstallJournalOperation setComposite;
+    setComposite.kind = ApoInstallJournalOperationKind::SetFxValue;
+    setComposite.valueName = kCompositeEfxEndpointEffectValueName;
+    setComposite.expectedKeyExists = true;
+    setComposite.expectedCurrent = FindOptionalValue(current.endpointFx,
+        setComposite.valueName);
+    setComposite.desiredKeyExists = true;
+    setComposite.desiredValue = MakeComponentizedEfxValue(existingEfxChain);
+    if (!setComposite.desiredValue.has_value() ||
+        !ValidValue(*setComposite.desiredValue) ||
+        setComposite.desiredValue->data.empty()) {
         SetError(errorMessage, L"无法构造组件化 APO 的 Composite EFX 值");
         return false;
     }
-    prepared.operations.push_back(std::move(operation));
+    prepared.operations.push_back(std::move(setComposite));
     if (!ValidateApoInstallJournal(prepared, errorMessage)) return false;
     *journal = std::move(prepared);
     return true;

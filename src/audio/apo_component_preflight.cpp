@@ -575,7 +575,7 @@ ApoComponentPreflightResult ClassifyApoEndpointComponentSnapshot(
 bool CanSelectApoEndpointForGain(ApoInstallPreflightStatus endpointStatus,
     ApoComponentPreflightStatus componentStatus,
     bool legacyGlobalPathReady) noexcept {
-    if (endpointStatus == ApoInstallPreflightStatus::ReadyForPackage) {
+    if (CanAppendApoToEndpointEfxChain(endpointStatus)) {
         return componentStatus == ApoComponentPreflightStatus::NotInstalled;
     }
     if (endpointStatus == ApoInstallPreflightStatus::ProductApoReferenceFound) {

@@ -757,7 +757,7 @@ bool AreApoPnpProvisionEndpointFxStatesReady(
     std::span<const ApoInstallPreflightResult> endpointStates) {
     return !endpointStates.empty() && std::all_of(endpointStates.begin(),
         endpointStates.end(), [](const ApoInstallPreflightResult& state) {
-            return state.status == ApoInstallPreflightStatus::ReadyForPackage;
+            return CanAppendApoToEndpointEfxChain(state.status);
         });
 }
 
@@ -840,7 +840,7 @@ bool CaptureApoPnpProvisionPreflight(
     if (!detail::AreApoPnpProvisionEndpointFxStatesReady(endpointFxStates)) {
         for (std::size_t index = 0; index < endpointFxStates.size(); ++index) {
             const auto& state = endpointFxStates[index];
-            if (state.status != ApoInstallPreflightStatus::ReadyForPackage) {
+            if (!CanAppendApoToEndpointEfxChain(state.status)) {
                 SetError(errorMessage, L"所选端点 " + targets[index].endpointId +
                     L" 的现有 FxProperties 效果链尚未确认安全：" + state.reason);
                 return false;

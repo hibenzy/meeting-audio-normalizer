@@ -12,6 +12,8 @@ namespace meeting_audio {
 
 inline constexpr wchar_t kLegacyR6SystemGainApoClsid[] =
     L"{743DBBC0-7F11-4AC0-9D8E-77841AC10A01}";
+inline constexpr wchar_t kLegacyEfxEndpointEffectValueName[] =
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7";
 inline constexpr wchar_t kCompositeEfxEndpointEffectValueName[] =
     L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},15";
 
@@ -20,9 +22,16 @@ enum class ApoInstallPreflightStatus {
     ProductApoReferenceFound,
     LegacyR6ReferenceNeedsRecovery,
     ExistingEffectChainNeedsValidation,
+    ExistingEfxChainCanBeExtended,
     FxPropertiesMissing,
     InvalidFxProperties,
 };
+
+inline constexpr bool CanAppendApoToEndpointEfxChain(
+    ApoInstallPreflightStatus status) noexcept {
+    return status == ApoInstallPreflightStatus::ReadyForPackage ||
+        status == ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended;
+}
 
 inline constexpr bool IsApoEndpointSelectionChangeAllowed(
     bool selectable, bool wasSelected, bool willBeSelected) noexcept {
@@ -99,9 +108,15 @@ bool CaptureApoEndpointFxSnapshot(std::wstring_view endpointId,
     ApoEndpointFxSnapshot* snapshot, std::wstring* errorMessage);
 
 // Classifies only the EFX and composite EFX entries used by the installer.
-// Existing third-party/device chains are held for an explicitly validated profile.
+// Third-party SFX/MFX chains and ambiguous EFX layouts require validation.
+// A sole existing legacy/composite EFX chain can be extended experimentally.
 ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
     const ApoEndpointFxSnapshot& snapshot);
+
+// Extracts the validated EFX CLSID list from a snapshot in chain order.
+// Returns false when legacy and composite EFX values are both present.
+bool ExtractApoEndpointEfxChain(const ApoEndpointFxSnapshot& snapshot,
+    std::vector<std::wstring>* clsids);
 
 // Compares exact FxProperties identity, key presence, registry value names,
 // types, and bytes. Registry value enumeration order is ignored.

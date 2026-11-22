@@ -18,8 +18,6 @@ namespace {
 
 constexpr wchar_t kRenderEndpointRegistryPath[] =
     L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render\\";
-constexpr wchar_t kLegacyEfxValueName[] =
-    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7";
 constexpr std::array<std::wstring_view, 12> kPlaybackEffectValueNames = {
     L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},1",
     L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},2",
@@ -238,7 +236,7 @@ bool IsCompositeEffectValueName(std::wstring_view name) {
 }
 
 bool IsEndpointEffectValueName(std::wstring_view name) {
-    return SameRegistryName(name, kLegacyEfxValueName) ||
+    return SameRegistryName(name, kLegacyEfxEndpointEffectValueName) ||
         SameRegistryName(name, kCompositeEfxEndpointEffectValueName);
 }
 
@@ -421,7 +419,10 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
     }
 
     std::vector<std::wstring> endpointEffectClsids;
+    std::vector<std::wstring> nonEndpointEffectClsids;
     std::vector<std::wstring> seenPropertyNames;
+    bool hasLegacyEfxValue = false;
+    bool hasCompositeEfxValue = false;
     for (const auto& value : snapshot.values) {
         if (!IsRelevantValueName(value.name)) continue;
         const bool duplicateName = std::any_of(seenPropertyNames.begin(),
@@ -438,7 +439,15 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
         result.referencedClsids.insert(result.referencedClsids.end(),
             propertyClsids.begin(), propertyClsids.end());
         if (IsEndpointEffectValueName(value.name)) {
+            hasLegacyEfxValue = hasLegacyEfxValue ||
+                SameRegistryName(value.name, kLegacyEfxEndpointEffectValueName);
+            hasCompositeEfxValue = hasCompositeEfxValue ||
+                SameRegistryName(value.name,
+                    kCompositeEfxEndpointEffectValueName);
             endpointEffectClsids.insert(endpointEffectClsids.end(),
+                propertyClsids.begin(), propertyClsids.end());
+        } else {
+            nonEndpointEffectClsids.insert(nonEndpointEffectClsids.end(),
                 propertyClsids.begin(), propertyClsids.end());
         }
     }
@@ -451,6 +460,11 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
     if (referencesLegacyR6) {
         result.status = ApoInstallPreflightStatus::LegacyR6ReferenceNeedsRecovery;
         result.reason = L"The endpoint effect chain still references the legacy R6 APO CLSID; installation is blocked until its effect-chain baseline is recovered.";
+        return result;
+    }
+    if (hasLegacyEfxValue && hasCompositeEfxValue) {
+        result.status = ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation;
+        result.reason = L"Both legacy and composite EFX values are present; their processing order is ambiguous.";
         return result;
     }
 
@@ -471,6 +485,13 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
                     return isProductClsid(clsid);
                 }));
     };
+    const auto hasUnvalidatedReference = [&isProductClsid](
+        const std::vector<std::wstring>& clsids) {
+        return std::any_of(clsids.begin(), clsids.end(),
+            [&isProductClsid](const std::wstring& clsid) {
+                return !isProductClsid(clsid);
+            });
+    };
     const std::size_t productReferenceCount = countProductReferences(
         result.referencedClsids);
     const std::size_t endpointProductReferenceCount = static_cast<std::size_t>(
@@ -478,14 +499,22 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
             [&isProductClsid](const std::wstring& clsid) {
                 return isProductClsid(clsid);
             }));
-    const bool hasUnvalidatedReference = std::any_of(
-        result.referencedClsids.begin(), result.referencedClsids.end(),
-        [&isProductClsid](const std::wstring& clsid) {
-            return !isProductClsid(clsid);
-        });
-    if (hasUnvalidatedReference) {
+    if (hasUnvalidatedReference(nonEndpointEffectClsids)) {
         result.status = ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation;
-        result.reason = L"The endpoint effect chain contains an APO whose coexistence has not been validated.";
+        result.reason = L"A stream or mode effect is present; coexistence with this endpoint APO has not been validated.";
+        return result;
+    }
+
+    if (productReferenceCount == 0 &&
+        hasUnvalidatedReference(endpointEffectClsids)) {
+        result.status = ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended;
+        result.reason = L"The existing endpoint EFX chain can be preserved in order and extended through Composite EFX; combined runtime behavior remains experimental.";
+        return result;
+    }
+
+    if (hasUnvalidatedReference(result.referencedClsids)) {
+        result.status = ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation;
+        result.reason = L"The endpoint effect chain contains a product APO and another APO whose coexistence has not been validated.";
         return result;
     }
 
@@ -515,6 +544,27 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
     result.status = ApoInstallPreflightStatus::ReadyForPackage;
     result.reason = L"No existing playback APO reference was found; package and device-family checks are still required.";
     return result;
+}
+
+bool ExtractApoEndpointEfxChain(const ApoEndpointFxSnapshot& snapshot,
+    std::vector<std::wstring>* clsids) {
+    if (clsids == nullptr || !snapshot.keyExists ||
+        !HasUniqueFxValueNames(snapshot)) {
+        return false;
+    }
+    const auto* legacy = FindFxValue(snapshot,
+        kLegacyEfxEndpointEffectValueName);
+    const auto* composite = FindFxValue(snapshot,
+        kCompositeEfxEndpointEffectValueName);
+    if (legacy != nullptr && composite != nullptr) return false;
+
+    std::vector<std::wstring> extracted;
+    if ((legacy != nullptr && !ParseRelevantValue(*legacy, &extracted)) ||
+        (composite != nullptr && !ParseRelevantValue(*composite, &extracted))) {
+        return false;
+    }
+    *clsids = std::move(extracted);
+    return true;
 }
 
 bool AreApoEndpointFxSnapshotsEqual(const ApoEndpointFxSnapshot& left,
@@ -732,6 +782,7 @@ const wchar_t* ToString(ApoInstallPreflightStatus status) noexcept {
         case ApoInstallPreflightStatus::ProductApoReferenceFound: return L"PRODUCT_APO_REFERENCE_FOUND";
         case ApoInstallPreflightStatus::LegacyR6ReferenceNeedsRecovery: return L"LEGACY_R6_RECOVERY_REQUIRED";
         case ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation: return L"EFFECT_CHAIN_UNVERIFIED";
+        case ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended: return L"EXISTING_EFX_CHAIN_CAN_BE_EXTENDED";
         case ApoInstallPreflightStatus::FxPropertiesMissing: return L"FX_PROPERTIES_MISSING";
         case ApoInstallPreflightStatus::InvalidFxProperties: return L"INVALID_FX_PROPERTIES";
     }

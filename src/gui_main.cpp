@@ -1745,6 +1745,9 @@ void GuiApp::RefreshApoPreflightStatus(bool force) {
             case ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation:
                 endpointStatus = L"端点：现有效果链待验证；补偿锁定。";
                 break;
+            case ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended:
+                endpointStatus = L"端点：现有 EFX 可保留并追加 APO；组合运行时仍属实验性。";
+                break;
             case ApoInstallPreflightStatus::FxPropertiesMissing:
                 endpointStatus = L"端点：FxProperties 缺失；补偿锁定。";
                 break;
@@ -1891,7 +1894,7 @@ void GuiApp::ShowApoDeviceSelector() {
             } else {
                 const auto preflight = ClassifyApoEndpointFxSnapshot(snapshot);
                 row.preflightStatus = preflight.status;
-                if (preflight.status != ApoInstallPreflightStatus::ReadyForPackage &&
+                if (!CanAppendApoToEndpointEfxChain(preflight.status) &&
                     preflight.status != ApoInstallPreflightStatus::ProductApoReferenceFound) {
                     switch (preflight.status) {
                     case ApoInstallPreflightStatus::ReadyForPackage:
@@ -1902,6 +1905,9 @@ void GuiApp::ShowApoDeviceSelector() {
                         break;
                     case ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation:
                         row.status = L"已有其他 APO；效果链核验前不可选择";
+                        break;
+                    case ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended:
+                        row.status = L"现有 EFX 可保留并追加 APO；实验性";
                         break;
                     case ApoInstallPreflightStatus::FxPropertiesMissing:
                         row.status = L"效果链属性缺失；不可选择";
@@ -1923,7 +1929,7 @@ void GuiApp::ShowApoDeviceSelector() {
                             ClassifyApoEndpointComponentSnapshot(
                                 endpointSnapshot);
                         const bool installProfileSupported =
-                            preflight.status != ApoInstallPreflightStatus::ReadyForPackage ||
+                            !CanAppendApoToEndpointEfxChain(preflight.status) ||
                             componentPreflight.status != ApoComponentPreflightStatus::NotInstalled ||
                             IsApoInstallParentHardwareIdSupported(
                                 endpointSnapshot.audioParentMatchingIds);
@@ -1967,8 +1973,7 @@ void GuiApp::ShowApoDeviceSelector() {
                             }
                         } else {
                             row.selectable = true;
-                            if (preflight.status ==
-                                    ApoInstallPreflightStatus::ReadyForPackage) {
+                            if (CanAppendApoToEndpointEfxChain(preflight.status)) {
                                 if (endpointSnapshot.endpointPresent &&
                                     endpointSnapshot.supportedAudioParentFound &&
                                     !endpointSnapshot.endpointInstanceId.empty() &&
@@ -1983,7 +1988,10 @@ void GuiApp::ShowApoDeviceSelector() {
                                     target.renderEndpoint = true;
                                     row.provisioningTarget = std::move(target);
                                 }
-                                row.status = L"所选端点效果链可用；等待匹配的签名组件包";
+                                row.status = preflight.status ==
+                                        ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended
+                                    ? L"现有 EFX 将按原序保留并追加 APO（实验性）；等待匹配的签名组件包"
+                                    : L"所选端点效果链可用；等待匹配的签名组件包";
                             } else if (componentPreflight.status ==
                                     ApoComponentPreflightStatus::Ready) {
                                 row.status = L"本产品 APO 已关联；仍需运行时回调验证";

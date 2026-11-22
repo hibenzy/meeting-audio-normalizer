@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -47,6 +48,35 @@ meeting_audio::ApoFxRegistryValue MakeMultiStringValue(
     value.type = REG_MULTI_SZ;
     std::wstring data = item;
     data.push_back(L'\0');
+    data.push_back(L'\0');
+    value.data.resize(data.size() * sizeof(wchar_t));
+    std::memcpy(value.data.data(), data.data(), value.data.size());
+    return value;
+}
+
+meeting_audio::ApoFxRegistryValue MakeMultiStringListValue(
+    std::wstring name, std::initializer_list<std::wstring_view> items) {
+    meeting_audio::ApoFxRegistryValue value;
+    value.name = std::move(name);
+    value.type = REG_MULTI_SZ;
+    std::wstring data;
+    for (const auto item : items) {
+        data.append(item);
+        data.push_back(L'\0');
+    }
+    data.push_back(L'\0');
+    if (items.size() == 0) data.push_back(L'\0');
+    value.data.resize(data.size() * sizeof(wchar_t));
+    std::memcpy(value.data.data(), data.data(), value.data.size());
+    return value;
+}
+
+meeting_audio::ApoFxRegistryValue MakeStringRegistryValue(
+    std::wstring name, const std::wstring& text) {
+    meeting_audio::ApoFxRegistryValue value;
+    value.name = std::move(name);
+    value.type = REG_SZ;
+    std::wstring data = text;
     data.push_back(L'\0');
     value.data.resize(data.size() * sizeof(wchar_t));
     std::memcpy(value.data.data(), data.data(), value.data.size());
@@ -338,6 +368,94 @@ int RunTests() {
             expectedCompositeValue) &&
         ValidateApoInstallJournal(preparedInstall, &error),
         "an eligible endpoint produces one prepared componentized Composite EFX write");
+
+    constexpr wchar_t kFirstExistingEfx[] =
+        L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}";
+    constexpr wchar_t kSecondExistingEfx[] =
+        L"{11111111-2222-3333-4444-555555555555}";
+    constexpr wchar_t kComponentizedApo[] =
+        L"{5942E524-E2ED-4EAB-A5B7-9B2587240838}";
+    auto existingCompositeFx = installFx;
+    const auto existingComposite = MakeMultiStringListValue(
+        meeting_audio::kCompositeEfxEndpointEffectValueName,
+        {kFirstExistingEfx, kSecondExistingEfx});
+    existingCompositeFx.values.push_back(existingComposite);
+    ApoInstallJournal appendComposite;
+    const auto appendCompositeBuilt = BuildApoInstallJournalForEndpoint(
+        MakeDeviceSnapshot(existingCompositeFx),
+        L"{ABABABAB-1111-2222-3333-444444444444}", std::wstring(64, L'C'),
+        std::wstring(64, L'D'), &appendComposite, &error);
+    const auto appendedComposite = MakeMultiStringListValue(
+        meeting_audio::kCompositeEfxEndpointEffectValueName,
+        {kFirstExistingEfx, kSecondExistingEfx, kComponentizedApo});
+    failures += !Expect(appendCompositeBuilt &&
+        appendComposite.operations.size() == 1 &&
+        SameValue(appendComposite.operations[0].expectedCurrent,
+            existingComposite) &&
+        SameValue(appendComposite.operations[0].desiredValue,
+            appendedComposite) && ValidateApoInstallJournal(appendComposite, &error),
+        "composite EFX entries retain their exact order before the product APO is appended");
+
+    constexpr wchar_t kLegacyEfxName[] =
+        L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7";
+    auto existingLegacyFx = installFx;
+    const auto existingLegacy = MakeStringRegistryValue(kLegacyEfxName,
+        kFirstExistingEfx);
+    existingLegacyFx.values.push_back(existingLegacy);
+    ApoInstallJournal convertLegacy;
+    const auto convertLegacyBuilt = BuildApoInstallJournalForEndpoint(
+        MakeDeviceSnapshot(existingLegacyFx),
+        L"{ACACACAC-1111-2222-3333-444444444444}", std::wstring(64, L'E'),
+        std::wstring(64, L'F'), &convertLegacy, &error);
+    const auto convertedLegacyChain = MakeMultiStringListValue(
+        meeting_audio::kCompositeEfxEndpointEffectValueName,
+        {kFirstExistingEfx, kComponentizedApo});
+    failures += !Expect(convertLegacyBuilt && convertLegacy.operations.size() == 2 &&
+        convertLegacy.operations[0].kind ==
+            meeting_audio::ApoInstallJournalOperationKind::DeleteFxValue &&
+        convertLegacy.operations[0].valueName == kLegacyEfxName &&
+        SameValue(convertLegacy.operations[0].expectedCurrent, existingLegacy) &&
+        convertLegacy.operations[1].kind ==
+            meeting_audio::ApoInstallJournalOperationKind::SetFxValue &&
+        SameValue(convertLegacy.operations[1].desiredValue,
+            convertedLegacyChain) && ValidateApoInstallJournal(convertLegacy, &error),
+        "legacy EFX migration records exact removal and a composite list with the original CLSID first");
+
+    if (convertLegacyBuilt) {
+        auto installedLegacyFx = existingLegacyFx;
+        installedLegacyFx.values.erase(std::remove_if(
+            installedLegacyFx.values.begin(), installedLegacyFx.values.end(),
+            [&](const meeting_audio::ApoFxRegistryValue& value) {
+                return value.name == kLegacyEfxName;
+            }), installedLegacyFx.values.end());
+        installedLegacyFx.values.push_back(convertedLegacyChain);
+        convertLegacy.phase = ApoInstallJournalPhase::AppliedPendingValidation;
+        for (auto& operation : convertLegacy.operations) {
+            operation.state = meeting_audio::ApoInstallJournalOperationState::Applied;
+        }
+        ApoInstallJournal restoreLegacy;
+        const auto restoreLegacyBuilt = BuildApoInstallRestoreJournal(convertLegacy,
+            MakeDeviceSnapshot(installedLegacyFx),
+            L"{ADADADAD-1111-2222-3333-444444444444}", &restoreLegacy, &error);
+        const auto restoredLegacy = std::find_if(restoreLegacy.operations.begin(),
+            restoreLegacy.operations.end(), [&](const meeting_audio::ApoInstallJournalOperation& operation) {
+                return operation.valueName == kLegacyEfxName;
+            });
+        const auto removedComposite = std::find_if(restoreLegacy.operations.begin(),
+            restoreLegacy.operations.end(), [](const meeting_audio::ApoInstallJournalOperation& operation) {
+                return operation.valueName == meeting_audio::kCompositeEfxEndpointEffectValueName;
+            });
+        failures += !Expect(restoreLegacyBuilt &&
+            restoreLegacy.operations.size() == 2 &&
+            restoredLegacy != restoreLegacy.operations.end() &&
+            restoredLegacy->kind ==
+                meeting_audio::ApoInstallJournalOperationKind::SetFxValue &&
+            SameValue(restoredLegacy->desiredValue, existingLegacy) &&
+            removedComposite != restoreLegacy.operations.end() &&
+            removedComposite->kind ==
+                meeting_audio::ApoInstallJournalOperationKind::DeleteFxValue,
+            "rollback restores the exact legacy EFX value and removes the converted composite value");
+    }
 
     auto emptyCompositeFx = installFx;
     const auto emptyComposite = MakeMultiStringValue(
