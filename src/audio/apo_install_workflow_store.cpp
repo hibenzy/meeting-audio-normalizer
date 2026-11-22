@@ -3,8 +3,11 @@
 #include "meeting_audio/apo_component_preflight.h"
 
 #include <Windows.h>
+#include <aclapi.h>
+#include <sddl.h>
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <string_view>
 #include <utility>
@@ -33,6 +36,75 @@ bool DirectoryExists(const std::filesystem::path& directory,
         return false;
     }
     return true;
+}
+
+bool HasExactMachineOnlyDacl(PACL dacl) {
+    if (dacl == nullptr || dacl->AceCount != 2) return false;
+    alignas(DWORD) std::array<BYTE, SECURITY_MAX_SID_SIZE> systemSid{};
+    DWORD systemSidSize = static_cast<DWORD>(systemSid.size());
+    if (!CreateWellKnownSid(WinLocalSystemSid, nullptr, systemSid.data(),
+            &systemSidSize)) return false;
+    alignas(DWORD) std::array<BYTE, SECURITY_MAX_SID_SIZE> administratorsSid{};
+    DWORD administratorsSidSize = static_cast<DWORD>(administratorsSid.size());
+    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr,
+            administratorsSid.data(), &administratorsSidSize)) return false;
+
+    bool hasSystem = false;
+    bool hasAdministrators = false;
+    for (DWORD index = 0; index < dacl->AceCount; ++index) {
+        LPVOID rawAce = nullptr;
+        if (!GetAce(dacl, index, &rawAce) || rawAce == nullptr) return false;
+        const auto* header = static_cast<const ACE_HEADER*>(rawAce);
+        if (header->AceType != ACCESS_ALLOWED_ACE_TYPE ||
+            header->AceFlags != (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) {
+            return false;
+        }
+        auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(rawAce);
+        PSID sid = reinterpret_cast<PSID>(&ace->SidStart);
+        if (ace->Mask != FILE_ALL_ACCESS) return false;
+        if (EqualSid(systemSid.data(), sid)) {
+            hasSystem = true;
+        } else if (EqualSid(administratorsSid.data(), sid)) {
+            hasAdministrators = true;
+        } else {
+            return false;
+        }
+    }
+    return hasSystem && hasAdministrators;
+}
+
+bool VerifyMachineOnlyStorageDirectory(const std::filesystem::path& directory,
+    std::wstring* errorMessage) {
+    const DWORD attributes = GetFileAttributesW(directory.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES ||
+        (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        SetError(errorMessage, L"APO 事务存储路径不是普通目录或无法读取");
+        return false;
+    }
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    const DWORD securityResult = GetNamedSecurityInfoW(
+        const_cast<LPWSTR>(directory.c_str()), SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr, &descriptor);
+    if (securityResult != ERROR_SUCCESS || descriptor == nullptr) {
+        if (descriptor != nullptr) LocalFree(descriptor);
+        SetError(errorMessage, L"无法读取 APO 事务存储目录 DACL");
+        return false;
+    }
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    const bool protectedDacl = GetSecurityDescriptorControl(
+        descriptor, &control, &revision) &&
+        (control & SE_DACL_PROTECTED) != 0 &&
+        revision == SECURITY_DESCRIPTOR_REVISION;
+    const bool allowed = protectedDacl && HasExactMachineOnlyDacl(dacl);
+    LocalFree(descriptor);
+    if (!allowed) {
+        SetError(errorMessage,
+            L"APO 事务存储目录 DACL 必须只授予 LocalSystem 与 Administrators");
+    }
+    return allowed;
 }
 
 bool GuidToken(const std::wstring& value, std::wstring* token) {
@@ -102,6 +174,44 @@ bool ValidateLinkedEndpointJournal(const ApoPnpProvisionJournal& pnpJournal,
 }
 
 }  // namespace
+
+bool CreateOrVerifyApoInstallWorkflowStorageDirectory(
+    const std::filesystem::path& directory,
+    std::wstring* errorMessage) {
+    if (errorMessage != nullptr) errorMessage->clear();
+    if (directory.empty() || !directory.is_absolute() ||
+        directory.parent_path().empty()) {
+        SetError(errorMessage, L"APO 事务目录必须是绝对路径且其父目录必须存在");
+        return false;
+    }
+    std::error_code parentError;
+    if (!std::filesystem::is_directory(directory.parent_path(), parentError) ||
+        parentError) {
+        SetError(errorMessage, L"APO 事务目录的父目录必须预先存在且可访问");
+        return false;
+    }
+
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    constexpr wchar_t kStorageSddl[] =
+        L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            kStorageSddl, SDDL_REVISION_1, &descriptor, nullptr)) {
+        SetError(errorMessage, L"无法构造 APO 事务目录安全描述符");
+        return false;
+    }
+    SECURITY_ATTRIBUTES attributes{};
+    attributes.nLength = sizeof(attributes);
+    attributes.lpSecurityDescriptor = descriptor;
+    const BOOL created = CreateDirectoryW(directory.c_str(), &attributes);
+    const DWORD createError = created ? ERROR_SUCCESS : GetLastError();
+    LocalFree(descriptor);
+    if (!created && createError != ERROR_ALREADY_EXISTS &&
+        createError != ERROR_FILE_EXISTS) {
+        SetError(errorMessage, L"无法创建 APO 事务存储目录");
+        return false;
+    }
+    return VerifyMachineOnlyStorageDirectory(directory, errorMessage);
+}
 
 bool BuildApoInstallWorkflowPnpJournalPath(
     const std::filesystem::path& storageDirectory,

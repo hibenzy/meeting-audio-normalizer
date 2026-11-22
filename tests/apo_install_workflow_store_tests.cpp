@@ -137,6 +137,10 @@ public:
             std::filesystem::remove(std::filesystem::path(file.wstring() + L".lock"),
                 ignored);
         }
+        for (const auto& childDirectory : childDirectories_) {
+            std::error_code ignored;
+            std::filesystem::remove(childDirectory, ignored);
+        }
         std::error_code ignored;
         std::filesystem::remove(path_, ignored);
     }
@@ -147,12 +151,38 @@ public:
     }
 
     void Track(const std::filesystem::path& file) { files_.push_back(file); }
+    void TrackDirectory(const std::filesystem::path& directory) {
+        childDirectories_.push_back(directory);
+    }
     const std::filesystem::path& Path() const noexcept { return path_; }
 
 private:
     std::filesystem::path path_;
     std::vector<std::filesystem::path> files_;
+    std::vector<std::filesystem::path> childDirectories_;
 };
+
+bool TestMachineOnlyStorageDirectory() {
+    TempDirectory parent;
+    if (!Expect(parent.Create(), "create an isolated ACL test parent")) return false;
+    const auto protectedPath = parent.Path() / L"protected";
+    parent.TrackDirectory(protectedPath);
+    std::wstring error;
+    if (!Expect(CreateOrVerifyApoInstallWorkflowStorageDirectory(
+            protectedPath, &error) &&
+            CreateOrVerifyApoInstallWorkflowStorageDirectory(protectedPath, &error),
+            "create and revalidate the protected machine-only storage directory")) {
+        return false;
+    }
+
+    const auto broadPath = parent.Path() / L"broad";
+    parent.TrackDirectory(broadPath);
+    if (!Expect(CreateDirectoryW(broadPath.c_str(), nullptr),
+            "create a deliberately unprotected test directory")) return false;
+    return Expect(!CreateOrVerifyApoInstallWorkflowStorageDirectory(
+            broadPath, &error),
+        "an existing directory with a broader inherited DACL is rejected");
+}
 
 bool TestMultiParentJournalDiscoveryAndNoOverwrite() {
     TempDirectory directory;
@@ -283,6 +313,7 @@ bool TestPendingParentAndInvalidGuid() {
 }  // namespace
 
 int main() {
-    return TestMultiParentJournalDiscoveryAndNoOverwrite() &&
+    return TestMachineOnlyStorageDirectory() &&
+        TestMultiParentJournalDiscoveryAndNoOverwrite() &&
         TestPendingParentAndInvalidGuid() ? 0 : 1;
 }

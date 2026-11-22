@@ -21,6 +21,14 @@ struct ApoInstallWorkflowJournalSet {
     std::vector<ApoInstallWorkflowStoredEndpointJournal> endpointJournals;
 };
 
+// Creates exactly one final directory with a protected DACL granting full
+// access to LocalSystem and Builtin Administrators. Its parent must already
+// exist and be trusted. Existing directories are accepted only if their DACL
+// exactly matches that policy; this function never repairs a broader ACL.
+bool CreateOrVerifyApoInstallWorkflowStorageDirectory(
+    const std::filesystem::path& directory,
+    std::wstring* errorMessage = nullptr);
+
 // Journal storage must already exist and be protected by its caller, normally
 // an elevated installer using a machine-only ACL. These helpers never create
 // directories or touch devices/system registry state.
