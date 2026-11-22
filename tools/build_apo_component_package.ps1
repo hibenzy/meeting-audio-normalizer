@@ -51,8 +51,8 @@ $outputFull = [System.IO.Path]::GetFullPath($OutputRoot)
 if (Test-Path -LiteralPath $outputFull) { throw "Refusing to overwrite package output: $outputFull" }
 
 $profiles = @(
-    @{ Name = 'windows-10-x64'; ApoInf = 'SystemGainApo_Win10.inf'; Os = '10_VB_X64'; RuleVersion = '10.0.17763' },
-    @{ Name = 'windows-11-x64'; ApoInf = 'SystemGainApo_Win11.inf'; Os = '10_CO_X64,10_NI_X64,10_GE_X64'; RuleVersion = '10.0.22000' }
+    @{ Name = 'windows-10-x64'; ApoInf = 'SystemGainApo_Win10.inf'; Os = '10_VB_X64'; RuleVersion = '10.0.17763'; MinimumWindowsBuild = 19041; ComponentClass = 'SoftwareComponent' },
+    @{ Name = 'windows-11-x64'; ApoInf = 'SystemGainApo_Win11.inf'; Os = '10_CO_X64,10_NI_X64,10_GE_X64'; RuleVersion = '10.0.22000'; MinimumWindowsBuild = 22000; ComponentClass = 'AudioProcessingObject' }
 )
 New-Item -ItemType Directory -Path $outputFull -Force | Out-Null
 foreach ($profile in $profiles) {
@@ -80,11 +80,62 @@ foreach ($profile in $profiles) {
     }
     & $Inf2CatPath "/driver:$packageDirectory" "/os:$($profile.Os)" /verbose
     if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed for $($profile.Name). Package sources remain under '$outputFull'." }
+
+    $extensionInfName = 'AudioDeviceExtension.inf'
+    $componentInfName = 'MeetingAudioNormalizerSystemGainAPO.inf'
+    $extensionCatalogName = 'MeetingAudioNormalizerAudioExtension.cat'
+    $componentCatalogName = 'MeetingAudioNormalizerSystemGainAPO.cat'
+    $packageFiles = @(Get-ChildItem -LiteralPath $packageDirectory -File |
+        Sort-Object Name | ForEach-Object {
+            [ordered]@{
+                Name = $_.Name
+                Sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+            }
+        })
+    $fileHashes = @{}
+    foreach ($packageFile in $packageFiles) {
+        $fileHashes[$packageFile.Name] = $packageFile.Sha256
+    }
+    foreach ($requiredName in @($extensionInfName, $componentInfName,
+            $extensionCatalogName, $componentCatalogName, 'MeetingAudioNormalizerSystemGainAPO.dll')) {
+        if (-not $fileHashes.ContainsKey($requiredName)) {
+            throw "The generated package is missing a required file: $requiredName"
+        }
+    }
+    $manifest = [ordered]@{
+        SchemaVersion = 1
+        Profile = $profile.Name
+        Architecture = 'amd64'
+        MinimumWindowsBuild = $profile.MinimumWindowsBuild
+        ComponentClass = $profile.ComponentClass
+        DriverVersion = '1.0.0.0'
+        PackageState = 'UnsignedCandidate'
+        ComponentHardwareId = 'SWC\VEN_MAN&CID_SYSTEM_GAIN_APO'
+        ApoClsid = '{5942E524-E2ED-4EAB-A5B7-9B2587240838}'
+        Extension = [ordered]@{
+            InfName = $extensionInfName
+            InfSha256 = $fileHashes[$extensionInfName]
+            CatalogName = $extensionCatalogName
+            CatalogSha256 = $fileHashes[$extensionCatalogName]
+        }
+        Component = [ordered]@{
+            InfName = $componentInfName
+            InfSha256 = $fileHashes[$componentInfName]
+            CatalogName = $componentCatalogName
+            CatalogSha256 = $fileHashes[$componentCatalogName]
+        }
+        Files = $packageFiles
+    }
+    $manifestPath = Join-Path $packageDirectory 'APO-PACKAGE-MANIFEST.json'
+    $manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+
     $hashRows = @(Get-ChildItem -LiteralPath $packageDirectory -File | ForEach-Object {
         $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
         [pscustomobject]@{ Profile = $profile.Name; File = $_.Name; Sha256 = $hash }
     })
     $hashRows | Export-Csv -LiteralPath (Join-Path $packageDirectory 'SHA256SUMS.csv') -NoTypeInformation -Encoding UTF8
+    $null = & (Join-Path $PSScriptRoot 'verify_apo_component_package_manifest.ps1') `
+        -PackageDirectory $packageDirectory
 }
 
 Write-Output "Unsigned componentized APO package catalogs generated under: $outputFull"

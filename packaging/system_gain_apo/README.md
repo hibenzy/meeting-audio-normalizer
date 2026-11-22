@@ -19,10 +19,14 @@ and Windows 11 runtime remain unverified.
 
 Run `tools/verify_apo_component_package.ps1` for source-level consistency
 checks. `tools/build_apo_component_package.ps1` stages the Release APO DLL,
-runs WDK INF tools, and writes unsigned catalogs under `build-vs`. It does not
-install packages, change system policy, import certificates, or sign a
-production driver. A generated catalog is not evidence that AudioDG loaded the
-APO or that the endpoint gain works.
+runs WDK INF tools, and writes unsigned catalogs and an
+`APO-PACKAGE-MANIFEST.json` under `build-vs`. The manifest and
+`SHA256SUMS.csv` record profile metadata and file hashes;
+`tools/verify_apo_component_package_manifest.ps1` checks their internal
+consistency. These hashes do not establish package authenticity or Windows
+trust. The script does not install packages, change system policy, import
+certificates, or sign a production driver. A generated catalog is not evidence
+that AudioDG loaded the APO or that the endpoint gain works.
 
 Formal driver publication still requires the OS-specific Microsoft signing
 path and device-specific HLK/compatibility evidence. See the development plan
