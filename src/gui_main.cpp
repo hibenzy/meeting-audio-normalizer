@@ -152,6 +152,7 @@ struct ApoDeviceSelectorRow {
         ApoInstallPreflightStatus::InvalidFxProperties;
     std::wstring status;
     bool selectable = false;
+    bool productEffectLinked = false;
     bool missingEndpoint = false;
 };
 
@@ -1839,7 +1840,6 @@ void GuiApp::ShowApoDeviceSelector() {
 
     ApoDeviceSelectorContext context;
     context.selections = apoSelectedRenderEndpointIds_;
-    context.initialSelections = context.selections;
     std::unordered_set<std::wstring> enumeratedEndpointIds;
     context.rows.reserve(endpoints.size() + context.selections.size());
 
@@ -1894,6 +1894,11 @@ void GuiApp::ShowApoDeviceSelector() {
             } else {
                 const auto preflight = ClassifyApoEndpointFxSnapshot(snapshot);
                 row.preflightStatus = preflight.status;
+                row.productEffectLinked =
+                    preflight.status == ApoInstallPreflightStatus::ProductApoReferenceFound;
+                if (row.productEffectLinked) {
+                    context.selections.push_back(row.endpoint.id);
+                }
                 if (!CanAppendApoToEndpointEfxChain(preflight.status) &&
                     preflight.status != ApoInstallPreflightStatus::ProductApoReferenceFound) {
                     switch (preflight.status) {
@@ -2020,6 +2025,11 @@ void GuiApp::ShowApoDeviceSelector() {
         context.rows.push_back(std::move(row));
     }
 
+    std::sort(context.selections.begin(), context.selections.end());
+    context.selections.erase(std::unique(context.selections.begin(),
+        context.selections.end()), context.selections.end());
+    context.initialSelections = context.selections;
+
     const INT_PTR result = DialogBoxParamW(
         instance_,
         MAKEINTRESOURCEW(IDD_APO_DEVICE_SELECTOR),
@@ -2035,41 +2045,83 @@ void GuiApp::ShowApoDeviceSelector() {
         return;
     }
     const bool installRequested = result == IDC_APO_INSTALL_SELECTED;
-    const bool restoreRequested = result == IDC_APO_RESTORE_SELECTED;
+    bool restoreRequested = result == IDC_APO_RESTORE_SELECTED;
+    std::vector<std::wstring> installedEndpointIds;
+    for (const auto& row : context.rows) {
+        if (row.endpoint.direction == AudioEndpointDirection::Playback &&
+            row.productEffectLinked && !row.missingEndpoint) {
+            installedEndpointIds.push_back(row.endpoint.id);
+        }
+    }
+    const auto selectionChanges = meeting_audio::PlanApoEndpointSelectionChanges(
+        installedEndpointIds, context.selections);
+    std::vector<std::wstring> restoreEndpointIds;
+    if (restoreRequested) {
+        for (const auto& selectedId : context.selections) {
+            const auto row = std::find_if(context.rows.begin(), context.rows.end(),
+                [&selectedId](const ApoDeviceSelectorRow& candidate) {
+                    return candidate.endpoint.id == selectedId &&
+                        candidate.productEffectLinked &&
+                        candidate.endpoint.direction == AudioEndpointDirection::Playback &&
+                        !candidate.missingEndpoint;
+                });
+            if (row != context.rows.end()) {
+                restoreEndpointIds.push_back(selectedId);
+            }
+        }
+        if (restoreEndpointIds.empty()) {
+            SetStatus(L"没有勾选且已关联本产品 APO 的播放设备可恢复；未申请管理员权限。");
+            return;
+        }
+    } else if (result == IDOK &&
+        !selectionChanges.restoreEndpointIds.empty()) {
+        restoreRequested = true;
+        restoreEndpointIds = selectionChanges.restoreEndpointIds;
+    }
+    if (installRequested && !selectionChanges.restoreEndpointIds.empty()) {
+        SetStatus(L"请先保存选择以恢复已取消勾选设备，再单独安装新设备；本次没有保存选择或请求管理员权限。");
+        return;
+    }
 
     if (restoreRequested) {
-        if (context.selections.size() != 1) {
-            SetStatus(L"恢复效果链一次只能选择一个播放设备；未申请管理员权限。");
+        if (restoreEndpointIds.empty() || restoreEndpointIds.size() > 128) {
+            SetStatus(L"恢复请求必须包含 1 到 128 个已安装播放设备；未申请管理员权限。");
             return;
         }
-        const auto selectedRow = std::find_if(context.rows.begin(),
-            context.rows.end(), [&context](const ApoDeviceSelectorRow& row) {
-                return row.endpoint.id == context.selections.front();
-            });
-        if (selectedRow == context.rows.end() || !selectedRow->selectable ||
-            selectedRow->endpoint.direction != AudioEndpointDirection::Playback ||
-            selectedRow->missingEndpoint) {
-            SetStatus(L"所选设备当前不可用或尚未通过 APO 端点预检；未申请管理员权限。");
-            return;
+        std::vector<std::wstring> endpointGuids;
+        endpointGuids.reserve(restoreEndpointIds.size());
+        for (const auto& endpointId : restoreEndpointIds) {
+            const auto row = std::find_if(context.rows.begin(), context.rows.end(),
+                [&endpointId](const ApoDeviceSelectorRow& candidate) {
+                    return candidate.endpoint.id == endpointId &&
+                        candidate.productEffectLinked &&
+                        candidate.endpoint.direction == AudioEndpointDirection::Playback &&
+                        !candidate.missingEndpoint &&
+                        (candidate.endpoint.state & DEVICE_STATE_ACTIVE) != 0;
+                });
+            if (row == context.rows.end()) {
+                SetStatus(L"所选恢复设备当前不可用或未关联本产品 APO；未申请管理员权限。");
+                return;
+            }
+            const std::size_t guidMarker = row->endpoint.id.rfind(L".{");
+            if (guidMarker == std::wstring::npos ||
+                row->endpoint.id.back() != L'}') {
+                SetStatus(L"无法从所选恢复端点取得 GUID；未申请管理员权限。");
+                return;
+            }
+            endpointGuids.emplace_back(
+                row->endpoint.id.data() + guidMarker + 1,
+                row->endpoint.id.size() - guidMarker - 1);
         }
-        const std::size_t guidMarker = selectedRow->endpoint.id.rfind(L".{");
-        if (guidMarker == std::wstring::npos ||
-            selectedRow->endpoint.id.back() != L'}') {
-            SetStatus(L"无法从所选端点取得 GUID；未申请管理员权限。");
-            return;
-        }
-        const std::wstring_view endpointGuid(
-            selectedRow->endpoint.id.data() + guidMarker + 1,
-            selectedRow->endpoint.id.size() - guidMarker - 1);
-        const std::array<std::wstring_view, 2> requestArguments{
-            L"--restore", endpointGuid};
-        meeting_audio::ApoInstallManagerRequest request;
-        std::wstring requestError;
-        if (!meeting_audio::ParseApoInstallManagerRequest(
-                requestArguments, &request, &requestError)) {
-            SetStatus(L"无法构造受限恢复请求；未申请管理员权限。\r\n" + requestError);
-            return;
-        }
+        context.selections.erase(
+            std::remove_if(context.selections.begin(), context.selections.end(),
+                [&restoreEndpointIds](const std::wstring& selectedId) {
+                    return std::find(restoreEndpointIds.begin(),
+                        restoreEndpointIds.end(), selectedId) !=
+                        restoreEndpointIds.end();
+                }),
+            context.selections.end());
+
         const auto executableDirectory = ApplicationDirectory();
         if (!executableDirectory.has_value()) {
             SetStatus(L"无法定位程序目录；未申请管理员权限。");
@@ -2094,16 +2146,34 @@ void GuiApp::ShowApoDeviceSelector() {
             return;
         }
         settings.apoCompensationEnabled = false;
+        settings.apoSelectedRenderEndpointIds = context.selections;
         if (!meeting_audio::SavePreset(
                 settingsPath.c_str(), settings, &settingsError)) {
-            SetStatus(L"无法保存关闭 APO 补偿的设置；未申请管理员权限。\r\n" +
+            SetStatus(L"无法保存 APO 补偿关闭状态与设备选择；未申请管理员权限。\r\n" +
                 settingsError);
             return;
         }
+        apoSelectedRenderEndpointIds_ = context.selections;
         SendMessageW(apoCompensationCheck_, BM_SETCHECK, BST_UNCHECKED, 0);
         ApplyRuntimeSliderChanges();
-        const std::wstring parameters = L"--restore " +
-            request.endpointGuids.front();
+
+        std::vector<std::wstring_view> requestArguments{L"--restore"};
+        requestArguments.reserve(endpointGuids.size() + 1);
+        for (const auto& endpointGuid : endpointGuids) {
+            requestArguments.push_back(endpointGuid);
+        }
+        meeting_audio::ApoInstallManagerRequest request;
+        std::wstring requestError;
+        if (!meeting_audio::ParseApoInstallManagerRequest(
+                requestArguments, &request, &requestError)) {
+            SetStatus(L"无法构造受限恢复请求；未申请管理员权限。\r\n" +
+                requestError);
+            return;
+        }
+        std::wstring parameters = L"--restore";
+        for (const auto& endpointGuid : request.endpointGuids) {
+            parameters += L" " + endpointGuid;
+        }
         SHELLEXECUTEINFOW launch{};
         launch.cbSize = sizeof(launch);
         launch.hwnd = window_;
@@ -2115,11 +2185,13 @@ void GuiApp::ShowApoDeviceSelector() {
         if (!ShellExecuteExW(&launch)) {
             const DWORD errorCode = GetLastError();
             SetStatus(errorCode == ERROR_CANCELLED
-                ? L"已取消管理员授权；没有提交恢复请求。"
+                ? L"已取消管理员授权；未提交端点恢复请求。"
                 : std::format(L"无法启动 APO 安装管理器（Windows 错误 {}）。", errorCode));
             return;
         }
-        SetStatus(L"已启动管理员恢复管理器；请核对端点、事务与恢复范围后确认或取消。");
+        SetStatus(std::format(
+            L"已启动管理员恢复管理器，将逐端点核对日志并恢复 {} 个端点；共享组件/驱动包保留。",
+            request.endpointGuids.size()));
         return;
     }
 

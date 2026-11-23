@@ -28,14 +28,14 @@ STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "APO 设备选择器"
 FONT 9, "Segoe UI"
 BEGIN
-    LTEXT           "勾选允许启用本程序 APO 增益的播放设备；录音设备仅供查看。",
+    LTEXT           "取消勾选并保存会恢复效果链；恢复按钮逐项确认所有勾选端点。",
                     -1, 8, 8, 464, 18
     CONTROL         "", IDC_APO_DEVICE_LIST, "SysListView32",
                     WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SHOWSELALWAYS,
                     8, 30, 464, 250
-    LTEXT           "恢复只还原一个端点的效果链，不移除共享 APO 组件和驱动包。",
+    LTEXT           "恢复仅还原端点效果链；共享 APO 组件和驱动包会保留。",
                     -1, 8, 286, 246, 32
-    PUSHBUTTON      "恢复效果链", IDC_APO_RESTORE_SELECTED, 156, 296, 96, 22
+    PUSHBUTTON      "恢复勾选端点", IDC_APO_RESTORE_SELECTED, 156, 296, 96, 22
     PUSHBUTTON      "安装所选 APO", IDC_APO_INSTALL_SELECTED, 258, 296, 96, 22
     DEFPUSHBUTTON   "保存选择", IDOK, 360, 296, 54, 22
     PUSHBUTTON      "取消", IDCANCEL, 420, 296, 52, 22

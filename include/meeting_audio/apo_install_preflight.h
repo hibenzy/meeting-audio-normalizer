@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -37,6 +38,15 @@ inline constexpr bool IsApoEndpointSelectionChangeAllowed(
     bool selectable, bool wasSelected, bool willBeSelected) noexcept {
     return !willBeSelected || wasSelected || selectable;
 }
+
+struct ApoEndpointSelectionChanges {
+    std::vector<std::wstring> installEndpointIds;
+    std::vector<std::wstring> restoreEndpointIds;
+};
+
+ApoEndpointSelectionChanges PlanApoEndpointSelectionChanges(
+    std::span<const std::wstring> installedEndpointIds,
+    std::span<const std::wstring> requestedEndpointIds);
 
 enum class ApoGlobalRegistrationStatus {
     NotRegistered,

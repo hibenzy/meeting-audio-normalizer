@@ -10,7 +10,7 @@ namespace meeting_audio {
 enum class ApoInstallManagerAction {
     InstallSelectedEndpoints,
     ResumeTransaction,
-    RestoreSelectedEndpoint,
+    RestoreSelectedEndpoints,
     ResumeRestoreTransaction,
 };
 

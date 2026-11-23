@@ -405,6 +405,41 @@ bool ReadRegistryDword(HKEY key, const wchar_t* valueName, DWORD* value,
 
 }  // namespace
 
+ApoEndpointSelectionChanges PlanApoEndpointSelectionChanges(
+    std::span<const std::wstring> installedEndpointIds,
+    std::span<const std::wstring> requestedEndpointIds) {
+    const auto contains = [](std::span<const std::wstring> endpointIds,
+                             std::wstring_view endpointId) {
+        return std::any_of(endpointIds.begin(), endpointIds.end(),
+            [endpointId](const std::wstring& candidate) {
+                return !candidate.empty() &&
+                    SameRegistryName(candidate, endpointId);
+            });
+    };
+    const auto appendUnique = [](std::vector<std::wstring>* endpointIds,
+                                 const std::wstring& endpointId) {
+        if (endpointIds == nullptr || endpointId.empty()) return;
+        const bool exists = std::any_of(endpointIds->begin(), endpointIds->end(),
+            [&endpointId](const std::wstring& candidate) {
+                return SameRegistryName(candidate, endpointId);
+            });
+        if (!exists) endpointIds->push_back(endpointId);
+    };
+
+    ApoEndpointSelectionChanges changes;
+    for (const auto& endpointId : installedEndpointIds) {
+        if (!endpointId.empty() && !contains(requestedEndpointIds, endpointId)) {
+            appendUnique(&changes.restoreEndpointIds, endpointId);
+        }
+    }
+    for (const auto& endpointId : requestedEndpointIds) {
+        if (!endpointId.empty() && !contains(installedEndpointIds, endpointId)) {
+            appendUnique(&changes.installEndpointIds, endpointId);
+        }
+    }
+    return changes;
+}
+
 bool CaptureApoEndpointFxSnapshot(std::wstring_view endpointId,
     ApoEndpointFxSnapshot* snapshot, std::wstring* errorMessage) {
     if (snapshot == nullptr) {

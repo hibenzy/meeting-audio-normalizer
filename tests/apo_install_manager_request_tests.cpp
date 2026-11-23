@@ -45,11 +45,31 @@ int main() {
         L"--restore", L"{01234567-89ab-cdef-0123-456789abcdef}"};
     failures += !Expect(ParseApoInstallManagerRequest(
             restoreArguments, &request, &error) &&
-            request.action == ApoInstallManagerAction::RestoreSelectedEndpoint &&
+            request.action == ApoInstallManagerAction::RestoreSelectedEndpoints &&
             request.endpointGuids.size() == 1 &&
             request.endpointGuids.front() == L"{01234567-89AB-CDEF-0123-456789ABCDEF}" &&
             request.transactionId.empty(),
-        "restore requests accept and canonicalize exactly one endpoint GUID");
+        "restore requests accept and canonicalize one endpoint GUID");
+
+    const std::vector<std::wstring_view> multiRestoreArguments{
+        L"--restore",
+        L"{01234567-89ab-cdef-0123-456789abcdef}",
+        L"{11234567-89AB-CDEF-0123-456789ABCDEF}"};
+    failures += !Expect(ParseApoInstallManagerRequest(
+            multiRestoreArguments, &request, &error) &&
+            request.action == ApoInstallManagerAction::RestoreSelectedEndpoints &&
+            request.endpointGuids.size() == 2 &&
+            request.endpointGuids[0] == L"{01234567-89AB-CDEF-0123-456789ABCDEF}" &&
+            request.endpointGuids[1] == L"{11234567-89AB-CDEF-0123-456789ABCDEF}",
+        "restore requests accept and canonicalize a batch of endpoint GUIDs");
+
+    const std::vector<std::wstring_view> duplicateRestoreArguments{
+        L"--restore",
+        L"{01234567-89AB-CDEF-0123-456789ABCDEF}",
+        L"{01234567-89ab-cdef-0123-456789abcdef}"};
+    failures += !Expect(!ParseApoInstallManagerRequest(
+            duplicateRestoreArguments, &request, &error),
+        "restore requests reject duplicate endpoint GUIDs case-insensitively");
 
     const std::vector<std::wstring_view> resumeRestoreArguments{
         L"--resume-restore", L"{AAAAAAAA-1111-2222-3333-444444444444}"};

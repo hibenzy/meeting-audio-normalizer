@@ -64,6 +64,7 @@ int main() {
     using meeting_audio::IsApoInstallParentHardwareIdSupported;
     using meeting_audio::IsApoEndpointSelectionChangeAllowed;
     using meeting_audio::ParsePnpDevicePropertyStringList;
+    using meeting_audio::PlanApoEndpointSelectionChanges;
     using meeting_audio::PlanApoEndpointFxRestore;
     constexpr wchar_t kLegacySfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},5";
     constexpr wchar_t kLegacyMfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},6";
@@ -77,6 +78,31 @@ int main() {
     constexpr wchar_t kLegacyEfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7";
     constexpr wchar_t kCompositeEfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},15";
     int failures = 0;
+
+    const std::vector<std::wstring> installedEndpointIds{
+        L"{01234567-89AB-CDEF-0123-456789ABCDEF}",
+        L"{11234567-89AB-CDEF-0123-456789ABCDEF}"};
+    const std::vector<std::wstring> requestedEndpointIds{
+        L"{01234567-89ab-cdef-0123-456789abcdef}",
+        L"{21234567-89AB-CDEF-0123-456789ABCDEF}",
+        L"{21234567-89ab-cdef-0123-456789abcdef}",
+        L""};
+    const auto endpointSelectionChanges = PlanApoEndpointSelectionChanges(
+        installedEndpointIds, requestedEndpointIds);
+    failures += !Expect(
+        endpointSelectionChanges.installEndpointIds ==
+                std::vector<std::wstring>{
+                    L"{21234567-89AB-CDEF-0123-456789ABCDEF}"} &&
+            endpointSelectionChanges.restoreEndpointIds ==
+                std::vector<std::wstring>{
+                    L"{11234567-89AB-CDEF-0123-456789ABCDEF}"},
+        "endpoint checkbox changes produce case-insensitive, unique install and restore requests");
+
+    const auto unchangedEndpointSelection = PlanApoEndpointSelectionChanges(
+        installedEndpointIds, installedEndpointIds);
+    failures += !Expect(unchangedEndpointSelection.installEndpointIds.empty() &&
+            unchangedEndpointSelection.restoreEndpointIds.empty(),
+        "an unchanged installed endpoint selection produces no device operations");
 
     std::vector<std::wstring> parsedDeviceIds;
     const std::vector<wchar_t> singleTerminatedIds{L'A', L'\0'};

@@ -632,19 +632,17 @@ bool GetExistingProtectedStorageDirectory(std::filesystem::path* directory,
     return CreateOrVerifyApoInstallWorkflowStorageDirectory(*directory, errorMessage);
 }
 
-ManagerResult RunRestoreRequest(const ApoInstallManagerRequest& request) {
-    if (request.endpointGuids.size() != 1) {
-        return {kExitUsage, L"恢复请求必须且只能包含一个播放端点 GUID。"};
-    }
-    std::filesystem::path storageDirectory;
+ManagerResult RunRestoreRequestForEndpoint(
+    const std::wstring& endpointGuid) {
     std::wstring error;
+    std::filesystem::path storageDirectory;
     if (!GetExistingProtectedStorageDirectory(&storageDirectory, &error)) {
         return {kExitBlocked, L"没有可安全读取的受保护 APO 安装事务目录。\n\n" + error};
     }
     ApoInstallJournal installation;
     bool alreadyRestored = false;
     if (!FindCompletedInstallationForEndpoint(storageDirectory,
-            request.endpointGuids.front(), &installation, &alreadyRestored,
+            endpointGuid, &installation, &alreadyRestored,
             &error)) {
         return {kExitBlocked, L"无法安全恢复所选端点。\n\n" + error};
     }
@@ -728,6 +726,25 @@ ManagerResult RunRestoreRequest(const ApoInstallManagerRequest& request) {
     return ExecuteRestoreJournal(restorePath, &restoreJournal);
 }
 
+ManagerResult RunRestoreRequest(const ApoInstallManagerRequest& request) {
+    if (request.endpointGuids.empty() || request.endpointGuids.size() > 128) {
+        return {kExitUsage, L"恢复请求必须包含 1 到 128 个播放端点 GUID。"};
+    }
+
+    int exitCode = 0;
+    std::wstring summary;
+    for (const auto& endpointGuid : request.endpointGuids) {
+        const auto result = RunRestoreRequestForEndpoint(endpointGuid);
+        if (!summary.empty()) summary += L"\n\n";
+        summary += L"端点 " + endpointGuid + L"：\n" + result.message;
+        if (result.exitCode != 0 && exitCode == 0) {
+            exitCode = result.exitCode;
+        }
+        if (result.exitCode == kExitCancelled) break;
+    }
+    return {exitCode, std::move(summary)};
+}
+
 ManagerResult RunResumeRestoreRequest(const ApoInstallManagerRequest& request) {
     std::filesystem::path storageDirectory;
     std::wstring error;
@@ -775,7 +792,7 @@ ManagerResult RunRequest(const ApoInstallManagerRequest& request) {
     if (request.action == ApoInstallManagerAction::ResumeTransaction) {
         return RunResumeRequest(request);
     }
-    if (request.action == ApoInstallManagerAction::RestoreSelectedEndpoint) {
+    if (request.action == ApoInstallManagerAction::RestoreSelectedEndpoints) {
         return RunRestoreRequest(request);
     }
     return RunResumeRestoreRequest(request);

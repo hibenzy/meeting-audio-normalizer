@@ -85,17 +85,26 @@ bool ParseApoInstallManagerRequest(
             return false;
         }
     } else if (SameName(arguments.front(), L"--restore")) {
-        if (arguments.size() != 2) {
-            SetError(errorMessage, L"--restore 只接受一个播放端点 GUID");
+        if (arguments.size() < 2 || arguments.size() > 129) {
+            SetError(errorMessage, L"--restore 需要 1 到 128 个播放端点 GUID");
             return false;
         }
-        parsed.action = ApoInstallManagerAction::RestoreSelectedEndpoint;
-        std::wstring canonical;
-        if (!ParseCanonicalGuid(arguments[1], &canonical)) {
-            SetError(errorMessage, L"--restore 参数必须是带大括号的端点 GUID");
-            return false;
+        parsed.action = ApoInstallManagerAction::RestoreSelectedEndpoints;
+        parsed.endpointGuids.reserve(arguments.size() - 1);
+        for (std::size_t index = 1; index < arguments.size(); ++index) {
+            std::wstring canonical;
+            if (!ParseCanonicalGuid(arguments[index], &canonical)) {
+                SetError(errorMessage, L"--restore 参数必须是带大括号的端点 GUID");
+                return false;
+            }
+            for (const auto& existing : parsed.endpointGuids) {
+                if (SameName(existing, canonical)) {
+                    SetError(errorMessage, L"--restore 请求包含重复端点 GUID");
+                    return false;
+                }
+            }
+            parsed.endpointGuids.push_back(std::move(canonical));
         }
-        parsed.endpointGuids.push_back(std::move(canonical));
     } else if (SameName(arguments.front(), L"--resume-restore")) {
         if (arguments.size() != 2) {
             SetError(errorMessage, L"--resume-restore 只接受一个恢复事务 GUID");
