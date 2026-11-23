@@ -398,10 +398,20 @@ int RunTests() {
 
     constexpr wchar_t kLegacyEfxName[] =
         L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7";
+    constexpr wchar_t kLegacySfxName[] =
+        L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},5";
+    constexpr wchar_t kLegacyMfxName[] =
+        L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},6";
     auto existingLegacyFx = installFx;
     const auto existingLegacy = MakeStringRegistryValue(kLegacyEfxName,
         kFirstExistingEfx);
+    const auto existingStream = MakeStringRegistryValue(kLegacySfxName,
+        L"{22222222-3333-4444-5555-666666666666}");
+    const auto existingMode = MakeStringRegistryValue(kLegacyMfxName,
+        L"{33333333-4444-5555-6666-777777777777}");
     existingLegacyFx.values.push_back(existingLegacy);
+    existingLegacyFx.values.push_back(existingStream);
+    existingLegacyFx.values.push_back(existingMode);
     ApoInstallJournal convertLegacy;
     const auto convertLegacyBuilt = BuildApoInstallJournalForEndpoint(
         MakeDeviceSnapshot(existingLegacyFx),
@@ -418,8 +428,21 @@ int RunTests() {
         convertLegacy.operations[1].kind ==
             meeting_audio::ApoInstallJournalOperationKind::SetFxValue &&
         SameValue(convertLegacy.operations[1].desiredValue,
-            convertedLegacyChain) && ValidateApoInstallJournal(convertLegacy, &error),
-        "legacy EFX migration records exact removal and a composite list with the original CLSID first");
+            convertedLegacyChain) &&
+        convertLegacy.originalFx.values.size() == 3 &&
+        std::any_of(convertLegacy.originalFx.values.begin(),
+            convertLegacy.originalFx.values.end(), [&](const auto& value) {
+                return value.name == existingStream.name &&
+                    value.type == existingStream.type &&
+                    value.data == existingStream.data;
+            }) &&
+        std::any_of(convertLegacy.originalFx.values.begin(),
+            convertLegacy.originalFx.values.end(), [&](const auto& value) {
+                return value.name == existingMode.name &&
+                    value.type == existingMode.type &&
+                    value.data == existingMode.data;
+            }) && ValidateApoInstallJournal(convertLegacy, &error),
+        "legacy EFX migration changes only endpoint EFX while journaling the untouched stream and mode values");
 
     if (convertLegacyBuilt) {
         auto installedLegacyFx = existingLegacyFx;

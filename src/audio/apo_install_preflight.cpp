@@ -39,6 +39,12 @@ constexpr std::array<std::wstring_view, 5> kCompositePlaybackEffectValueNames = 
     L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},19",
     L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},20",
 };
+constexpr std::array<std::wstring_view, 4> kStandardStreamAndModeEffectValueNames = {
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},5",
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},6",
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},13",
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},14",
+};
 constexpr wchar_t kProductApoFriendlyName[] =
     L"Meeting Audio Normalizer system gain";
 constexpr wchar_t kProductComRegistryPath[] =
@@ -240,6 +246,14 @@ bool IsEndpointEffectValueName(std::wstring_view name) {
         SameRegistryName(name, kCompositeEfxEndpointEffectValueName);
 }
 
+bool IsStandardStreamOrModeEffectValueName(std::wstring_view name) {
+    return std::any_of(kStandardStreamAndModeEffectValueNames.begin(),
+        kStandardStreamAndModeEffectValueNames.end(),
+        [name](std::wstring_view candidate) {
+            return SameRegistryName(name, candidate);
+        });
+}
+
 bool ParseRelevantValue(const ApoFxRegistryValue& value,
     std::vector<std::wstring>* clsids) {
     if (IsCompositeEffectValueName(value.name)) {
@@ -419,7 +433,7 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
     }
 
     std::vector<std::wstring> endpointEffectClsids;
-    std::vector<std::wstring> nonEndpointEffectClsids;
+    std::vector<std::wstring> unsupportedNonEndpointEffectClsids;
     std::vector<std::wstring> seenPropertyNames;
     bool hasLegacyEfxValue = false;
     bool hasCompositeEfxValue = false;
@@ -446,8 +460,9 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
                     kCompositeEfxEndpointEffectValueName);
             endpointEffectClsids.insert(endpointEffectClsids.end(),
                 propertyClsids.begin(), propertyClsids.end());
-        } else {
-            nonEndpointEffectClsids.insert(nonEndpointEffectClsids.end(),
+        } else if (!IsStandardStreamOrModeEffectValueName(value.name)) {
+            unsupportedNonEndpointEffectClsids.insert(
+                unsupportedNonEndpointEffectClsids.end(),
                 propertyClsids.begin(), propertyClsids.end());
         }
     }
@@ -499,22 +514,22 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
             [&isProductClsid](const std::wstring& clsid) {
                 return isProductClsid(clsid);
             }));
-    if (hasUnvalidatedReference(nonEndpointEffectClsids)) {
+    if (hasUnvalidatedReference(unsupportedNonEndpointEffectClsids)) {
         result.status = ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation;
-        result.reason = L"A stream or mode effect is present; coexistence with this endpoint APO has not been validated.";
+        result.reason = L"A non-standard non-endpoint effect slot is present; coexistence with this endpoint APO has not been validated.";
         return result;
     }
 
     if (productReferenceCount == 0 &&
         hasUnvalidatedReference(endpointEffectClsids)) {
         result.status = ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended;
-        result.reason = L"The existing endpoint EFX chain can be preserved in order and extended through Composite EFX; combined runtime behavior remains experimental.";
+        result.reason = L"The existing endpoint EFX chain can be preserved in order and extended through Composite EFX; standard stream and mode slots remain unchanged, and combined runtime behavior remains experimental.";
         return result;
     }
 
-    if (hasUnvalidatedReference(result.referencedClsids)) {
+    if (hasUnvalidatedReference(endpointEffectClsids)) {
         result.status = ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation;
-        result.reason = L"The endpoint effect chain contains a product APO and another APO whose coexistence has not been validated.";
+        result.reason = L"The endpoint EFX slot contains a product APO and another APO whose coexistence has not been validated.";
         return result;
     }
 
@@ -535,14 +550,10 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
         return result;
     }
 
-    if (!result.referencedClsids.empty()) {
-        result.status = ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation;
-        result.reason = L"The endpoint has existing playback effects without a validated coexistence profile.";
-        return result;
-    }
-
     result.status = ApoInstallPreflightStatus::ReadyForPackage;
-    result.reason = L"No existing playback APO reference was found; package and device-family checks are still required.";
+    result.reason = result.referencedClsids.empty()
+        ? L"No existing playback APO reference was found; package and device-family checks are still required."
+        : L"Only standard stream or mode effects were found outside the endpoint EFX slot; those slots remain unchanged, and package and device-family checks are still required.";
     return result;
 }
 

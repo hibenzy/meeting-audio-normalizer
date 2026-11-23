@@ -66,6 +66,11 @@ int main() {
     using meeting_audio::ParsePnpDevicePropertyStringList;
     using meeting_audio::PlanApoEndpointFxRestore;
     constexpr wchar_t kLegacySfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},5";
+    constexpr wchar_t kLegacyMfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},6";
+    constexpr wchar_t kOffloadMfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},12";
+    constexpr wchar_t kCompositeOffloadMfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},20";
+    constexpr wchar_t kAuxiliaryEffect[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},1";
+    constexpr wchar_t kCompositeSfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},13";
     constexpr wchar_t kCompositeMfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},14";
     constexpr wchar_t kLegacyEfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7";
     constexpr wchar_t kCompositeEfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},15";
@@ -411,15 +416,15 @@ int main() {
     snapshot.values.push_back(MakeStringValue(kLegacySfx, REG_SZ,
         {L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"}));
     failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
-        ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation,
-        "an unvalidated stream APO alongside the product keeps compensation locked");
+        ApoInstallPreflightStatus::ProductApoReferenceFound,
+        "a standard stream APO remains unchanged alongside the product endpoint APO");
 
     snapshot = EmptySnapshot();
     snapshot.values.push_back(MakeStringValue(kCompositeMfx, REG_MULTI_SZ,
         {L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"}));
     failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
-        ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation,
-        "a mode effect is included in playback-chain preflight");
+        ApoInstallPreflightStatus::ReadyForPackage,
+        "a standard mode effect remains unchanged while endpoint installation can proceed");
 
     snapshot = EmptySnapshot();
     snapshot.values.push_back(MakeStringValue(kLegacySfx, REG_SZ,
@@ -456,13 +461,59 @@ int main() {
         "composite EFX CLSIDs are extracted in their original chain order");
     failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
         ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended,
-        "a composite endpoint EFX list can be extended when no stream or mode effects exist");
+        "a composite endpoint EFX list can be extended while standard stream or mode slots remain unchanged");
 
     snapshot.values.push_back(MakeStringValue(kLegacySfx, REG_SZ,
         {L"{22222222-3333-4444-5555-666666666666}"}));
+    snapshot.values.push_back(MakeStringValue(kCompositeMfx, REG_MULTI_SZ,
+        {L"{33333333-4444-5555-6666-777777777777}"}));
+    failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
+        ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended,
+        "standard stream and mode effects do not block append-only endpoint-chain extension");
+
+    snapshot = EmptySnapshot();
+    snapshot.values.push_back(MakeStringValue(kLegacyEfx, REG_SZ,
+        {L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"}));
+    snapshot.values.push_back(MakeStringValue(kLegacySfx, REG_SZ,
+        {L"{22222222-3333-4444-5555-666666666666}"}));
+    snapshot.values.push_back(MakeStringValue(kLegacyMfx, REG_SZ,
+        {L"{33333333-4444-5555-6666-777777777777}"}));
+    failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
+        ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended,
+        "a legacy SFX and MFX layout like the default A2DP endpoint can be extended experimentally");
+
+    snapshot = EmptySnapshot();
+    snapshot.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,
+        {L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"}));
+    snapshot.values.push_back(MakeStringValue(kCompositeSfx, REG_MULTI_SZ,
+        {L"{22222222-3333-4444-5555-666666666666}"}));
+    snapshot.values.push_back(MakeStringValue(kCompositeMfx, REG_MULTI_SZ,
+        {L"{33333333-4444-5555-6666-777777777777}"}));
+    failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
+        ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended,
+        "a composite SFX and MFX layout can be extended without rewriting those slots");
+
+    snapshot.values.push_back(MakeStringValue(kCompositeOffloadMfx, REG_MULTI_SZ,
+        {L"{44444444-5555-6666-7777-888888888888}"}));
     failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
         ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation,
-        "an existing stream effect still blocks experimental endpoint-chain extension");
+        "an offload mode effect keeps a composite endpoint chain blocked");
+
+    snapshot = EmptySnapshot();
+    snapshot.values.push_back(MakeStringValue(kLegacyEfx, REG_SZ,
+        {L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"}));
+    snapshot.values.push_back(MakeStringValue(kOffloadMfx, REG_SZ,
+        {L"{44444444-5555-6666-7777-888888888888}"}));
+    failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
+        ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation,
+        "an offload mode effect keeps endpoint-chain extension blocked");
+
+    snapshot = EmptySnapshot();
+    snapshot.values.push_back(MakeStringValue(kAuxiliaryEffect, REG_SZ,
+        {L"{55555555-6666-7777-8888-999999999999}"}));
+    failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
+        ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation,
+        "an auxiliary effect slot without a coexistence profile remains blocked");
 
     snapshot = EmptySnapshot();
     snapshot.values.push_back(MakeStringValue(kLegacyEfx, REG_SZ,
