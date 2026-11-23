@@ -237,14 +237,14 @@ void AddFxSummary(const AudioEndpointInfo& endpoint,
     }
 }
 
-void AddPnpSummary(const std::wstring& endpointId,
+bool AddPnpSummary(const std::wstring& endpointId,
     const std::unordered_map<std::wstring, ApoEndpointComponentSnapshot>& snapshots,
-    bool snapshotSetAvailable, DeviceBaselineEndpoint* report) {
-    if (report == nullptr) return;
-    report->pnpSnapshotAvailable = snapshotSetAvailable;
-    if (!snapshotSetAvailable) return;
+    DeviceBaselineEndpoint* report) {
+    if (report == nullptr) return false;
+    report->pnpSnapshotAvailable = false;
     const auto found = snapshots.find(endpointId);
-    if (found == snapshots.end()) return;
+    if (found == snapshots.end()) return false;
+    report->pnpSnapshotAvailable = true;
     const auto& snapshot = found->second;
     for (const auto& ancestor : snapshot.pnpAncestors) {
         if (ancestor.matchingIds.empty() && ancestor.friendlyName.empty() &&
@@ -283,6 +283,7 @@ void AddPnpSummary(const std::wstring& endpointId,
         item.started = component.started;
         report->components.push_back(std::move(item));
     }
+    return true;
 }
 
 int ExportBaseline(const std::filesystem::path& outputPath) {
@@ -317,15 +318,34 @@ int ExportBaseline(const std::filesystem::path& outputPath) {
         meeting_audio::CaptureApoEndpointComponentSnapshots(activeEndpointIds,
             &componentSnapshots, &pnpError) &&
         componentSnapshots.size() == activeEndpointIds.size();
-    if (!pnpSnapshotSetAvailable) {
-        report.warnings.push_back(
-            L"PnP parent and component inventory is incomplete; see per-device availability flags.");
-    }
     std::unordered_map<std::wstring, ApoEndpointComponentSnapshot> snapshotsByEndpoint;
+    std::unordered_map<std::wstring, std::wstring> pnpCaptureErrors;
     if (pnpSnapshotSetAvailable) {
         snapshotsByEndpoint.reserve(componentSnapshots.size());
         for (auto& snapshot : componentSnapshots) {
             snapshotsByEndpoint.emplace(snapshot.endpointId, std::move(snapshot));
+        }
+    } else {
+        report.warnings.push_back(
+            L"Bulk PnP inventory failed; active audio endpoints are being retried individually.");
+        if (!pnpError.empty()) {
+            report.warnings.push_back(L"Bulk PnP capture detail: " + pnpError);
+        }
+        snapshotsByEndpoint.reserve(activeEndpointIds.size());
+        pnpCaptureErrors.reserve(activeEndpointIds.size());
+        for (const auto& endpointId : activeEndpointIds) {
+            ApoEndpointComponentSnapshot snapshot;
+            std::wstring endpointError;
+            if (!meeting_audio::CaptureApoEndpointComponentSnapshot(
+                    endpointId, &snapshot, &endpointError)) {
+                pnpCaptureErrors.emplace(endpointId, std::move(endpointError));
+                continue;
+            }
+            snapshotsByEndpoint.emplace(snapshot.endpointId, std::move(snapshot));
+        }
+        if (snapshotsByEndpoint.size() != activeEndpointIds.size()) {
+            report.warnings.push_back(
+                L"PnP parent and component inventory is incomplete; per-device flags identify endpoints that could not be captured.");
         }
     }
 
@@ -361,8 +381,18 @@ int ExportBaseline(const std::filesystem::path& outputPath) {
         item.defaultCommunications = endpoint.defaultCommunications;
         ReadEndpointAudioProperties(enumerator.Get(), endpoint, &item);
         AddFxSummary(endpoint, &item, &report.warnings);
-        AddPnpSummary(endpoint.id, snapshotsByEndpoint,
-            pnpSnapshotSetAvailable, &item);
+        if ((endpoint.state & DEVICE_STATE_ACTIVE) != 0 &&
+            !AddPnpSummary(endpoint.id, snapshotsByEndpoint, &item)) {
+            std::wstring warning =
+                L"PnP parent and component inventory is unavailable for endpoint " +
+                item.alias + L".";
+            const auto captureError = pnpCaptureErrors.find(endpoint.id);
+            if (captureError != pnpCaptureErrors.end() &&
+                !captureError->second.empty()) {
+                warning += L" " + captureError->second;
+            }
+            report.warnings.push_back(std::move(warning));
+        }
         report.endpoints.push_back(std::move(item));
     }
 

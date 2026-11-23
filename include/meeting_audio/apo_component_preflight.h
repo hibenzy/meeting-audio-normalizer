@@ -28,6 +28,8 @@ inline constexpr wchar_t kApoIntelAudioFunctionCompatibleId[] =
     L"INTELAUDIO\\FUNC_01";
 inline constexpr wchar_t kApoBluetoothA2dpSinkCompatibleId[] =
     L"BTHENUM\\{0000110B-0000-1000-8000-00805F9B34FB}";
+inline constexpr wchar_t kApoXinYiBluetoothA2dpParentHardwareId[] =
+    L"BTHENUM\\{0000110B-0000-1000-8000-00805F9B34FB}_VID&000105D6_PID&000A";
 
 struct ApoComponentDeviceSnapshot {
     std::wstring instanceId;
@@ -71,6 +73,12 @@ struct ApoEndpointComponentSnapshot {
     std::vector<ApoComponentDeviceSnapshot> components;
 };
 
+// Parses a bounded SetupAPI DEVPROP_TYPE_STRING_LIST buffer. A single final
+// NUL is accepted for devices that omit the optional second list terminator;
+// malformed interior empty entries are rejected.
+bool ParsePnpDevicePropertyStringList(std::span<const wchar_t> buffer,
+    std::vector<std::wstring>* values);
+
 enum class ApoComponentPreflightStatus {
     Ready,
     InvalidEndpoint,
@@ -112,8 +120,8 @@ bool CanSelectApoEndpointForGain(ApoInstallPreflightStatus endpointStatus,
     ApoComponentPreflightStatus componentStatus,
     bool legacyGlobalPathReady) noexcept;
 
-// The first install package is deliberately limited to the verified Realtek
-// 0298 subsystem. Extend this list only with a reviewed package profile.
+// Install candidates are limited to reviewed exact profiles and explicit
+// HDAUDIO/INTELAUDIO family candidates. A match is not runtime support.
 bool IsApoInstallParentHardwareIdSupported(
     std::span<const std::wstring> hardwareAndCompatibleIds) noexcept;
 

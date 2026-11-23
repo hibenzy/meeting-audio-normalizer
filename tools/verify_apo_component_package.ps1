@@ -31,9 +31,9 @@ $expectedParentHardwareIds = @(
     'HDAUDIO\FUNC_01&VEN_8086&DEV_280B&SUBSYS_80860101',
     'HDAUDIO\FUNC_01&VEN_10DE&DEV_0083&SUBSYS_102807C0',
     'INTELAUDIO\FUNC_01&VEN_10EC&DEV_0295&SUBSYS_103C84C3',
+    'BTHENUM\{0000110B-0000-1000-8000-00805F9B34FB}_VID&000105D6_PID&000A',
     'HDAUDIO\FUNC_01',
-    'INTELAUDIO\FUNC_01',
-    'BTHENUM\{0000110B-0000-1000-8000-00805F9B34FB}'
+    'INTELAUDIO\FUNC_01'
 )
 foreach ($hardwareId in $expectedParentHardwareIds) {
     $pattern = '(?m)^%Device\.ExtensionDesc\.[A-Za-z0-9]+%\s*=\s*DeviceExtension_Install,' +
@@ -42,7 +42,7 @@ foreach ($hardwareId in $expectedParentHardwareIds) {
 }
 $deviceMatchLines = @($extension -split "`r?`n" | Where-Object { $_ -match '^%Device\..*=\s*[^,]+,[^,]+\s*$' })
 if ($deviceMatchLines.Count -ne 7) {
-    throw 'The extension must declare exactly the observed explicit and generic audio-family profiles.'
+    throw 'The extension must declare exactly the observed exact profiles and reviewed HDAUDIO/INTELAUDIO candidates.'
 }
 Assert-Contains $extension '(?m)^AddComponent\s*=\s*SystemGainApo,,SystemGainApo_Component\s*$' 'The extension must add the product APO child component.'
 Assert-Contains $extension '(?m)^ComponentIDs\s*=\s*VEN_MAN&CID_SYSTEM_GAIN_APO\s*$' 'The extension component ID does not match the APO package.'

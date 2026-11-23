@@ -63,12 +63,31 @@ int main() {
     using meeting_audio::ExtractApoEndpointEfxChain;
     using meeting_audio::IsApoInstallParentHardwareIdSupported;
     using meeting_audio::IsApoEndpointSelectionChangeAllowed;
+    using meeting_audio::ParsePnpDevicePropertyStringList;
     using meeting_audio::PlanApoEndpointFxRestore;
     constexpr wchar_t kLegacySfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},5";
     constexpr wchar_t kCompositeMfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},14";
     constexpr wchar_t kLegacyEfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7";
     constexpr wchar_t kCompositeEfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},15";
     int failures = 0;
+
+    std::vector<std::wstring> parsedDeviceIds;
+    const std::vector<wchar_t> singleTerminatedIds{L'A', L'\0'};
+    failures += !Expect(ParsePnpDevicePropertyStringList(singleTerminatedIds,
+            &parsedDeviceIds) && parsedDeviceIds == std::vector<std::wstring>{L"A"},
+        "a bounded PnP string list with one final NUL is accepted");
+    const std::vector<wchar_t> multiTerminatedIds{
+        L'A', L'\0', L'B', L'\0', L'\0'};
+    failures += !Expect(ParsePnpDevicePropertyStringList(multiTerminatedIds,
+            &parsedDeviceIds) && parsedDeviceIds ==
+            std::vector<std::wstring>{L"A", L"B"},
+        "a standard multi-string PnP property preserves all entries");
+    const std::vector<wchar_t> malformedInteriorEmpty{
+        L'A', L'\0', L'\0', L'B', L'\0'};
+    parsedDeviceIds = {L"stale"};
+    failures += !Expect(!ParsePnpDevicePropertyStringList(malformedInteriorEmpty,
+            &parsedDeviceIds) && parsedDeviceIds.empty(),
+        "an interior empty PnP string-list entry is rejected and clears output");
 
     auto fxBaseline = EmptySnapshot();
     fxBaseline.values = {
@@ -103,10 +122,15 @@ int main() {
         L"USB\\Class_01&SubClass_01"};
     failures += !Expect(!IsApoInstallParentHardwareIdSupported(usbAudioCompatibleId),
         "generic USB Audio Class compatible IDs stay blocked until a VID/PID-specific profile exists");
-    const std::vector<std::wstring> bluetoothA2dpCompatibleId{
+    const std::vector<std::wstring> xinyiBluetoothParentId{
+        meeting_audio::kApoXinYiBluetoothA2dpParentHardwareId};
+    failures += !Expect(IsApoInstallParentHardwareIdSupported(xinyiBluetoothParentId),
+        "the inventoried XinYi Bluetooth A2DP VID/PID matches its exact profile");
+    const std::vector<std::wstring> unprofiledBluetoothParentId{
         meeting_audio::kApoBluetoothA2dpSinkCompatibleId};
-    failures += !Expect(IsApoInstallParentHardwareIdSupported(bluetoothA2dpCompatibleId),
-        "the Bluetooth A2DP Sink service ID is an explicit package candidate");
+    failures += !Expect(!IsApoInstallParentHardwareIdSupported(
+            unprofiledBluetoothParentId),
+        "an unprofiled Bluetooth A2DP device is rejected without its own VID/PID profile");
     const std::vector<std::wstring> intelDisplayParentIds{
         L"HDAUDIO\\FUNC_01&VEN_8086&DEV_280B&SUBSYS_80860101&REV_1000",
         L"HDAUDIO\\FUNC_01&VEN_8086&DEV_280B&SUBSYS_80860101"};

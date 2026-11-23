@@ -176,7 +176,8 @@ bool GetDevicePropertyString(HDEVINFO devices, SP_DEVINFO_DATA* info,
 }
 
 bool GetDevicePropertyStringList(HDEVINFO devices, SP_DEVINFO_DATA* info,
-    const DEVPROPKEY& key, std::vector<std::wstring>* values) {
+    const DEVPROPKEY& key, std::vector<std::wstring>* values,
+    std::wstring* errorMessage) {
     if (info == nullptr || values == nullptr) return false;
     values->clear();
     DEVPROPTYPE type = 0;
@@ -185,10 +186,21 @@ bool GetDevicePropertyStringList(HDEVINFO devices, SP_DEVINFO_DATA* info,
             &requiredBytes, 0)) {
         const DWORD error = GetLastError();
         if (error == ERROR_NOT_FOUND || error == ERROR_INVALID_DATA) return true;
-        if (error != ERROR_INSUFFICIENT_BUFFER) return false;
+        if (error != ERROR_INSUFFICIENT_BUFFER) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"Failed to query a PnP device ID list (Win32 error " +
+                    std::to_wstring(error) + L").";
+            }
+            return false;
+        }
     }
-    if (type != DEVPROP_TYPE_STRING_LIST || requiredBytes < sizeof(wchar_t) * 2 ||
+    if (type != DEVPROP_TYPE_STRING_LIST || requiredBytes < sizeof(wchar_t) ||
         requiredBytes % sizeof(wchar_t) != 0) {
+        if (errorMessage != nullptr) {
+            *errorMessage = L"A PnP device ID list has an unexpected type or length (type " +
+                std::to_wstring(type) + L", bytes " +
+                std::to_wstring(requiredBytes) + L").";
+        }
         return false;
     }
     std::vector<wchar_t> buffer(requiredBytes / sizeof(wchar_t), L'\0');
@@ -196,19 +208,23 @@ bool GetDevicePropertyStringList(HDEVINFO devices, SP_DEVINFO_DATA* info,
     if (!SetupDiGetDevicePropertyW(devices, info, &key, &type,
             reinterpret_cast<PBYTE>(buffer.data()), requiredBytes,
             &actualBytes, 0) || type != DEVPROP_TYPE_STRING_LIST ||
-        actualBytes < sizeof(wchar_t) * 2 || actualBytes > requiredBytes ||
+        actualBytes < sizeof(wchar_t) || actualBytes > requiredBytes ||
         actualBytes % sizeof(wchar_t) != 0) {
+        const DWORD error = GetLastError();
+        if (errorMessage != nullptr) {
+            *errorMessage = L"Failed to read a PnP device ID list (Win32 error " +
+                std::to_wstring(error) + L", type " + std::to_wstring(type) +
+                L", bytes " + std::to_wstring(actualBytes) + L").";
+        }
         return false;
     }
-    const std::size_t count = actualBytes / sizeof(wchar_t);
-    if (buffer[count - 1] != L'\0' || buffer[count - 2] != L'\0') return false;
-    std::size_t offset = 0;
-    while (offset < count - 1 && buffer[offset] != L'\0') {
-        std::size_t end = offset;
-        while (end < count && buffer[end] != L'\0') ++end;
-        if (end == count) return false;
-        values->emplace_back(buffer.data() + offset, end - offset);
-        offset = end + 1;
+    if (!ParsePnpDevicePropertyStringList(
+            std::span<const wchar_t>(buffer.data(), actualBytes / sizeof(wchar_t)),
+            values)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = L"A PnP device ID list is not correctly NUL-terminated.";
+        }
+        return false;
     }
     return true;
 }
@@ -304,11 +320,13 @@ bool CaptureApoEndpointComponentSnapshotFromDevices(std::wstring_view endpointId
         std::vector<std::wstring> compatibleIds;
         if (!GetDevicePropertyStringList(deviceInfoSet,
                 &current->info,
-                DEVPKEY_Device_HardwareIds, &hardwareIds) ||
+                DEVPKEY_Device_HardwareIds, &hardwareIds, errorMessage) ||
             !GetDevicePropertyStringList(deviceInfoSet,
                 &current->info,
-                DEVPKEY_Device_CompatibleIds, &compatibleIds)) {
-            SetError(errorMessage, L"读取音频设备硬件 ID 失败。");
+                DEVPKEY_Device_CompatibleIds, &compatibleIds, errorMessage)) {
+            if (errorMessage != nullptr && errorMessage->empty()) {
+                SetError(errorMessage, L"Failed to read audio device IDs.");
+            }
             return false;
         }
         ApoEndpointPnpAncestorSnapshot ancestor;
@@ -399,8 +417,10 @@ bool CaptureApoEndpointComponentSnapshotFromDevices(std::wstring_view endpointId
         std::vector<std::wstring> hardwareIds;
         if (!GetDevicePropertyStringList(deviceInfoSet,
                 &device.info,
-                DEVPKEY_Device_HardwareIds, &hardwareIds)) {
-            SetError(errorMessage, L"读取 APO 组件硬件 ID 失败。");
+                DEVPKEY_Device_HardwareIds, &hardwareIds, errorMessage)) {
+            if (errorMessage != nullptr && errorMessage->empty()) {
+                SetError(errorMessage, L"Failed to read APO component hardware IDs.");
+            }
             return false;
         }
         const auto hardwareId = std::find_if(hardwareIds.begin(), hardwareIds.end(),
@@ -440,6 +460,33 @@ bool CaptureApoEndpointComponentSnapshotFromDevices(std::wstring_view endpointId
 }
 
 }  // namespace
+
+bool ParsePnpDevicePropertyStringList(std::span<const wchar_t> buffer,
+    std::vector<std::wstring>* values) {
+    if (values == nullptr) return false;
+    values->clear();
+    if (buffer.empty() || buffer.back() != L'\0') return false;
+
+    std::size_t offset = 0;
+    while (offset < buffer.size()) {
+        if (buffer[offset] == L'\0') {
+            const bool trailingNullsOnly = std::all_of(
+                buffer.begin() + offset, buffer.end(),
+                [](wchar_t value) { return value == L'\0'; });
+            if (!trailingNullsOnly) values->clear();
+            return trailingNullsOnly;
+        }
+        std::size_t end = offset;
+        while (end < buffer.size() && buffer[end] != L'\0') ++end;
+        if (end == buffer.size()) {
+            values->clear();
+            return false;
+        }
+        values->emplace_back(buffer.data() + offset, end - offset);
+        offset = end + 1;
+    }
+    return true;
+}
 
 bool CaptureApoEndpointComponentSnapshots(
     const std::vector<std::wstring>& endpointIds,
@@ -598,7 +645,7 @@ bool IsApoInstallParentHardwareIdSupported(
         kApoNvidiaDisplayAudioParentHardwareId,
         kApoHdaudioAudioFunctionCompatibleId,
         kApoIntelAudioFunctionCompatibleId,
-        kApoBluetoothA2dpSinkCompatibleId};
+        kApoXinYiBluetoothA2dpParentHardwareId};
     return std::any_of(hardwareAndCompatibleIds.begin(),
         hardwareAndCompatibleIds.end(), [&](const std::wstring& id) {
             return std::any_of(std::begin(supportedHardwareIds),
