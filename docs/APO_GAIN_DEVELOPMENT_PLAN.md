@@ -1,6 +1,6 @@
 # 会话音量到顶后的 APO 增益与播放设备选择
 
-**当前进度（2026-11-24）**　本轮实机验收范围按用户要求聚焦不同配置的 Windows 10；Windows 11 暂无测试机，实机安装、增益和恢复均保持 `NOT_RUN`，但继续维护兼容所需的 Win11 驱动包。设备选择器、两级控制、APO DLL、提权安装管理器和安装事务已进入开发分支。主控制与 3 秒目标电平检测可回退到所选端点混音；混音来源无法确认时暂停控制、保持 APO 为 0 dB 或使检测结果无效。最后签名的 Win10/Win11 TEST_ONLY 包来自提交 `1df855f`，其 INF/目录验证和签名检查通过；本轮重建的 Release 管理器/APO DLL 摘要不同，故该 ZIP 已过期，新包需基于当前提交重签。驱动暂存、设备安装、AudioDG 加载、增益、隔离和恢复仍未运行。扩展 INF 含五个精确硬件 profile（包含 `.14` Realtek Intel SST 与 XinYi Bluetooth A2DP）以及 HDAUDIO/INTELAUDIO 两个兼容族候选。修复后的 schema 2 采集器已取得 `.14` 全部 8 个活动端点的 PnP 链，确认默认输出 XinYi Stereo A2DP 和非默认 Realtek Intel SST。两者完整 FxProperties 预检状态均为 `EFFECT_CHAIN_UNVERIFIED`，原因是存在未验证的 stream/mode effect，分别有 3/7 个其它 APO 引用，因此仍被安装门禁阻断。测试证书仅为签名主机本地 TEST_ONLY 身份，未导入 `.14`。Win11 实机验收延期。[Win10 跨配置验收与 Win11 兼容方案](#apo-cross-windows-plan)
+**当前进度（2026-11-24）**　本轮实机验收范围按用户要求聚焦不同配置的 Windows 10；Windows 11 暂无测试机，实机安装、增益和恢复均保持 `NOT_RUN`，但继续维护兼容所需的 Win11 驱动包。设备选择器、两级控制、APO DLL、提权安装管理器和安装事务已进入开发分支。主控制与 3 秒目标电平检测可回退到所选端点混音；混音来源无法确认时暂停控制、保持 APO 为 0 dB 或使检测结果无效。基于提交 `4e77d38` 的最新 Win10 x64 与 Win11 x64 TEST_ONLY 包已按精确 XinYi VID/PID profile 重建；WDK INF/目录验证、SignTool `/pa`、CAT 成员检查和只读 signed-INF 核验通过。驱动暂存、设备安装、AudioDG 加载、增益、隔离和恢复仍未运行。扩展 INF 含五个精确硬件 profile（包含 `.14` Realtek Intel SST 与 XinYi Bluetooth A2DP）以及 HDAUDIO/INTELAUDIO 两个兼容族候选。修复后的 schema 2 采集器已取得 `.14` 全部 8 个活动端点的 PnP 链，确认默认输出 XinYi Stereo A2DP 和非默认 Realtek Intel SST。两者完整 FxProperties 预检状态均为 `EFFECT_CHAIN_UNVERIFIED`，原因是存在未验证的 stream/mode effect，分别有 3/7 个其它 APO 引用，因此仍被安装门禁阻断。测试证书仅为签名主机本地 TEST_ONLY 身份，未导入 `.14`。Win11 实机验收延期。[Win10 跨配置验收与 Win11 兼容方案](#apo-cross-windows-plan)
 
 方案始于 2026-11-21，基于 GitHub `v1.0.0`（`d901ae4`），工作分支为 `codex/apo-device-gain-plan`。本文中的增益、时间和测量容差为首轮验收建议值。
 
@@ -121,12 +121,12 @@ Windows 10 x64 与 Windows 11 x64 分别验收。Windows 10 用 `SoftwareCompone
 
 #### 已有签名制品与预检结果
 
-此前 `457a52e369aaa7fc5b3f241184ce2291e8bf2e63` 的本地 TEST_ONLY 包已经过当时 profile 的 WDK 和签名检查，但其扩展 INF 包含通用 Bluetooth A2DP ID，已被当前精确 profile 取代，不应再用于后续设备操作。`1df855f71b584750e8b92c70f7e9406670049046` 包含正确的 XinYi 精确 profile，但本轮 Release 管理器/APO DLL 重建后摘要不同，故下表记录的 ZIP 也标记为过期，不用于设备操作。新 ZIP 将基于本轮源码提交重建后替换。
+此前 `457a52e369aaa7fc5b3f241184ce2291e8bf2e63` 的本地 TEST_ONLY 包已经过当时 profile 的 WDK 和签名检查，但其扩展 INF 包含通用 Bluetooth A2DP ID，已被当前精确 profile 取代，不应再用于后续设备操作。当前制品基于已推送提交 `4e77d380d1358dd0383b7d653fba50e5b9349004`，位于 `build-vs-verify/apo-test-signed/4e77d38-xinyi-bthenum-TEST_ONLY-20261124/`。每个 ZIP 含管理器、`apo-packages/` 下的两个 INF、两个 CAT、一个 APO DLL、公开测试证书与 `SIGNING-REPORT.json`，无私钥；此前 `1df855f` 的精确 profile ZIP 已由本次输出替代。
 
 | 目标与组件类 | 实验签名 ZIP | ZIP SHA-256 |
 | --- | --- | --- |
-| Win10 x64 · `SoftwareComponent` · 过期 | `MeetingAudioNormalizer-APO-Win10-x64-TEST_ONLY.zip` | `8A13083E33CA62369B7A01580C79747FCD2518D9DE123D0A1BCF100072E6BC77` |
-| Win11 x64 · `AudioProcessingObject` · 过期 | `MeetingAudioNormalizer-APO-Win11-x64-TEST_ONLY.zip` | `0D59C9A28B1F407D2FD5B54F5124EC31B26C8AB793F034F14238FFEBE2B045AA` |
+| Win10 x64 · `SoftwareComponent` | `MeetingAudioNormalizer-APO-Win10-x64-TEST_ONLY.zip` | `952A0A536F42F2243C8AE146CE12BC7982C0C22881A18F2C80EE1AB652CE4C09` |
+| Win11 x64 · `AudioProcessingObject` | `MeetingAudioNormalizer-APO-Win11-x64-TEST_ONLY.zip` | `3F3AE1F2FCF6A339A3B6AF1D403F3FA5E591CE29D76A7257DDD4687A0CEC6B4C` |
 
 WDK `10.0.26100.0` 对 Win10/Win11 INF 验证和 Inf2Cat 均通过且无警告；两套管理器、APO DLL 与四份 CAT 均通过 SignTool `/pa`；扩展 CAT 对扩展 INF、组件 CAT 对组件 INF 与 DLL 的成员校验通过；四份 INF 通过只读 `--verify-signed-inf`；每个 ZIP 的 7 个载荷摘要与 `SIGNING-REPORT.json` 相符。签名使用本机 `Meeting Audio Normalizer APO Local Test` 自签证书，无外部时间戳，证书 SHA-256 为 `47A74C6435E40F699ADB44BEE613A2C0CBEAD5220296D0FB9563A235135E6323`，到期时间为 `2026-12-22 20:35:46 UTC`。签名只证明本地测试身份下制品完整，不代表 `.14` 已信任此证书或目标系统允许暂存驱动。Win11 结果仅针对包规则和文件签名，Win11 系统运行结果仍待采集。
 
@@ -289,3 +289,5 @@ Release GUI 的只读检查关联到当前 Realtek 默认端点及受支持音�
 2026-11-24 为便于跨机审阅，把 FxProperties 分类器的脱敏 `reason` 文本加入 schema 2 报告，不暴露 APO CLSID、注册表原始值或端点标识。用更新后的 Release 采集器在 `.14` 再次只读运行，取得 29 个端点、8 个活动端点、8/8 PnP 链、0 条告警；P13/P09 的分类原因均明确为存在未验证的 stream/mode effect，另有 3/7 个其它 APO 引用。报告 SHA-256 `8B63C2A3F678493C430F5EE739B19A2426AC8BEAA3BEA5A4293DE5C455DCF5ED`，路径 `build-vs-verify/remote-baselines/win10-192.168.10.14-preflight-reason-20261124.json`。该信息确认当前安全门禁有效；没有改 `.14` 设备或驱动。增加 UTF-8 JSON 序列化断言；Debug/Release 全量构建、CTest 各 `21/21` 与 Release CLI self-test 均通过。
 
 2026-11-24 基于并已推送至 GitHub `codex/apo-device-gain-plan` 的提交 `1df855f71b584750e8b92c70f7e9406670049046`，为当前精确 XinYi VID/PID profile 生成 Win10 `SoftwareComponent` 和 Win11 `AudioProcessingObject` TEST_ONLY 包。WDK `10.0.26100.0` 的 InfVerif/Inf2Cat 两目标无错误或警告；管理器、Release APO DLL、四份 CAT 均由本地 APO Local Test 身份签名并通过 SignTool `/pa`；CAT 成员对应关系、四份只读 `--verify-signed-inf` 以及 ZIP 中 7 个载荷摘要与报告一致性全部通过。Win10 ZIP SHA-256 `8A13083E33CA62369B7A01580C79747FCD2518D9DE123D0A1BCF100072E6BC77`，Win11 ZIP `0D59C9A28B1F407D2FD5B54F5124EC31B26C8AB793F034F14238FFEBE2B045AA`；本地目录 `build-vs-verify/apo-test-signed/1df855f-xinyi-bthenum-TEST_ONLY-20261124/`。ZIP 只含公开证书，不含私钥。未在 `.14` 暂存或安装驱动、导入证书、改启动设置或设备状态；Win10/Win11 实机安装与 AudioDG 加载、独立增益、设备隔离和恢复仍 `NOT_RUN`。
+
+2026-11-24 基于并已推送至 GitHub `codex/apo-device-gain-plan` 的提交 `4e77d380d1358dd0383b7d653fba50e5b9349004`，为最新 Release 管理器和 APO DLL 刷新精确 XinYi VID/PID profile 的 Win10/Win11 x64 TEST_ONLY 包。WDK `10.0.26100.0` InfVerif/Inf2Cat 对两目标无错误或警告；管理器、DLL、CAT 的 SignTool `/pa`，扩展 CAT→扩展 INF、组件 CAT→组件 INF/DLL 成员关系，以及四份只读 `--verify-signed-inf` 全部通过。每个 ZIP 的 7 个载荷摘要与签名报告匹配。Win10 ZIP SHA-256 `952A0A536F42F2243C8AE146CE12BC7982C0C22881A18F2C80EE1AB652CE4C09`，Win11 ZIP `3F3AE1F2FCF6A339A3B6AF1D403F3FA5E591CE29D76A7257DDD4687A0CEC6B4C`；目录 `build-vs-verify/apo-test-signed/4e77d38-xinyi-bthenum-TEST_ONLY-20261124/`。ZIP 只含本地 TEST_ONLY 公共证书，不含私钥。没有在 `.14` 暂存或安装驱动、导入证书或改动启动/设备配置；Win10/Win11 实机加载、独立增益、隔离和恢复仍 `NOT_RUN`。
