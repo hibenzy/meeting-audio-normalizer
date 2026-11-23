@@ -379,7 +379,11 @@ int RunTests() {
     const auto existingComposite = MakeMultiStringListValue(
         meeting_audio::kCompositeEfxEndpointEffectValueName,
         {kFirstExistingEfx, kSecondExistingEfx});
+    const auto existingOffloadMode = MakeMultiStringListValue(
+        L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},20",
+        {L"{22222222-3333-4444-5555-666666666666}"});
     existingCompositeFx.values.push_back(existingComposite);
+    existingCompositeFx.values.push_back(existingOffloadMode);
     ApoInstallJournal appendComposite;
     const auto appendCompositeBuilt = BuildApoInstallJournalForEndpoint(
         MakeDeviceSnapshot(existingCompositeFx),
@@ -393,8 +397,13 @@ int RunTests() {
         SameValue(appendComposite.operations[0].expectedCurrent,
             existingComposite) &&
         SameValue(appendComposite.operations[0].desiredValue,
-            appendedComposite) && ValidateApoInstallJournal(appendComposite, &error),
-        "composite EFX entries retain their exact order before the product APO is appended");
+            appendedComposite) && appendComposite.operations[0].valueName ==
+            meeting_audio::kCompositeEfxEndpointEffectValueName &&
+        std::any_of(appendComposite.originalFx.values.begin(),
+            appendComposite.originalFx.values.end(),
+            [&](const auto& value) { return SameValue(value, existingOffloadMode); }) &&
+        ValidateApoInstallJournal(appendComposite, &error),
+        "composite EFX is the only write while the known offload mode slot remains byte-for-byte in the journal snapshot");
 
     constexpr wchar_t kLegacyEfxName[] =
         L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7";

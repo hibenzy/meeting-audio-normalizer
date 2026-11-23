@@ -45,6 +45,12 @@ constexpr std::array<std::wstring_view, 4> kStandardStreamAndModeEffectValueName
     L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},13",
     L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},14",
 };
+constexpr std::array<std::wstring_view, 4> kKnownOffloadEffectValueNames = {
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},11",
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},12",
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},19",
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},20",
+};
 constexpr wchar_t kProductApoFriendlyName[] =
     L"Meeting Audio Normalizer system gain";
 constexpr wchar_t kProductComRegistryPath[] =
@@ -254,6 +260,13 @@ bool IsStandardStreamOrModeEffectValueName(std::wstring_view name) {
         });
 }
 
+bool IsKnownOffloadEffectValueName(std::wstring_view name) {
+    return std::any_of(kKnownOffloadEffectValueNames.begin(),
+        kKnownOffloadEffectValueNames.end(), [name](std::wstring_view candidate) {
+            return SameRegistryName(name, candidate);
+        });
+}
+
 bool ParseRelevantValue(const ApoFxRegistryValue& value,
     std::vector<std::wstring>* clsids) {
     if (IsCompositeEffectValueName(value.name)) {
@@ -437,6 +450,7 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
     std::vector<std::wstring> seenPropertyNames;
     bool hasLegacyEfxValue = false;
     bool hasCompositeEfxValue = false;
+    bool hasKnownOffloadEffectValue = false;
     for (const auto& value : snapshot.values) {
         if (!IsRelevantValueName(value.name)) continue;
         const bool duplicateName = std::any_of(seenPropertyNames.begin(),
@@ -460,7 +474,13 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
                     kCompositeEfxEndpointEffectValueName);
             endpointEffectClsids.insert(endpointEffectClsids.end(),
                 propertyClsids.begin(), propertyClsids.end());
-        } else if (!IsStandardStreamOrModeEffectValueName(value.name)) {
+        } else if (IsStandardStreamOrModeEffectValueName(value.name)) {
+            // Preserve standard shared-mode SFX/MFX values unchanged.
+        } else if (IsKnownOffloadEffectValueName(value.name)) {
+            // Offload effects describe a separate playback path. Installation
+            // edits only endpoint EFX and does not claim offload support.
+            hasKnownOffloadEffectValue = true;
+        } else {
             unsupportedNonEndpointEffectClsids.insert(
                 unsupportedNonEndpointEffectClsids.end(),
                 propertyClsids.begin(), propertyClsids.end());
@@ -523,7 +543,9 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
     if (productReferenceCount == 0 &&
         hasUnvalidatedReference(endpointEffectClsids)) {
         result.status = ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended;
-        result.reason = L"The existing endpoint EFX chain can be preserved in order and extended through Composite EFX; standard stream and mode slots remain unchanged, and combined runtime behavior remains experimental.";
+        result.reason = hasKnownOffloadEffectValue
+            ? L"The endpoint EFX chain can be preserved and extended through Composite EFX; standard stream/mode and known offload slots remain unchanged. Offload-path behavior is outside this experimental EFX integration."
+            : L"The existing endpoint EFX chain can be preserved in order and extended through Composite EFX; standard stream and mode slots remain unchanged, and combined runtime behavior remains experimental.";
         return result;
     }
 
@@ -551,9 +573,13 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
     }
 
     result.status = ApoInstallPreflightStatus::ReadyForPackage;
-    result.reason = result.referencedClsids.empty()
-        ? L"No existing playback APO reference was found; package and device-family checks are still required."
-        : L"Only standard stream or mode effects were found outside the endpoint EFX slot; those slots remain unchanged, and package and device-family checks are still required.";
+    if (result.referencedClsids.empty()) {
+        result.reason = L"No existing playback APO reference was found; package and device-family checks are still required.";
+    } else if (hasKnownOffloadEffectValue) {
+        result.reason = L"Only recognized standard stream/mode or offload effects were found outside endpoint EFX; those slots remain unchanged, and offload-path behavior is not covered by endpoint EFX.";
+    } else {
+        result.reason = L"Only standard stream or mode effects were found outside the endpoint EFX slot; those slots remain unchanged, and package and device-family checks are still required.";
+    }
     return result;
 }
 
