@@ -1,6 +1,6 @@
 # 会话音量到顶后的 APO 增益与播放设备选择
 
-**当前进度（2026-11-23）**　目标是在不同配置的 Windows 10 和 Windows 11 电脑上，按播放端点启用会话音量到顶后的增益。设备选择器、两级控制、APO DLL、提权安装管理器和安装事务已进入开发分支。主控制与 3 秒目标电平检测在旧版系统上均可回退到所选端点混音；混音来源无法确认时暂停控制、保持 APO 为 0 dB 或使检测结果无效。已生成并核验 Win10 x64、Win11 x64 两套本地测试签名制品。当前安装器的 SetupAPI 签名预检仍会拒绝这批制品。扩展 INF 现有三个从本机 Windows 10 清单取得的精确硬件匹配候选，但其驱动组合与实机效果尚未验收。基线工具 schema 2 会采集只读的 `DisableProtectedAudioDG` DWORD，区分值缺失、读取失败和明确配置。已有测试机的旧 R6 效果链待核实，M0 安装就绪为 `INCONCLUSIVE`，两代系统的实机安装、增益和恢复均为 `NOT_RUN`。[解除阻塞和跨机验收方案](#apo-cross-windows-plan)
+**当前进度（2026-11-23）**　本轮实机验收范围按用户要求聚焦不同配置的 Windows 10；Windows 11 暂无测试机，实机安装、增益和恢复均保持 `NOT_RUN`，但继续维护兼容所需的 Win11 驱动包。设备选择器、两级控制、APO DLL、提权安装管理器和安装事务已进入开发分支。主控制与 3 秒目标电平检测可回退到所选端点混音；混音来源无法确认时暂停控制、保持 APO 为 0 dB 或使检测结果无效。Win10 x64 和 Win11 x64 本地 TEST_ONLY 包已生成；签名预检现能正确识别 `0xE0000241`，但包暂存和设备安装仍未运行。扩展 INF 包含三项精确 ID 与三项待设备验收的兼容 ID 候选。基线工具 schema 2 会只读采集 `DisableProtectedAudioDG`。现有 Realtek 测试机的旧 R6 效果链待核实；第二台 Win10 `.14` 的设备基线待 SSH 认证后采集。[Win10 跨配置验收与 Win11 兼容方案](#apo-cross-windows-plan)
 
 方案始于 2026-11-21，基于 GitHub `v1.0.0`（`d901ae4`），工作分支为 `codex/apo-device-gain-plan`。本文中的增益、时间和测量容差为首轮验收建议值。
 
@@ -113,9 +113,11 @@ Windows 10 x64 与 Windows 11 x64 分别验收。Windows 10 用 `SoftwareCompone
 
 <a id="apo-cross-windows-plan"></a>
 
-### 7.1 解除阻塞并适配不同配置的 Windows 10 和 Windows 11
+### 7.1 Win10 跨配置实机验收与 Win11 兼容交付
 
-**下一次实施从只读预检和可恢复的移除入口开始。** 两项都可在正式签名申请期间开发。首次设备写入放在有恢复镜像、硬件匹配且原有效果链可解释的测试系统上。当前 Realtek 的历史问题只影响这台机器的安装资格。
+**本轮范围。** 用户决定先在两台 Windows 10 电脑上验证，暂不安排 Windows 11 实机测试；Win11 仍是兼容目标。两代系统共用 APO/DSP、设备相对注册和运行时控制，但不能共用一个 APO INF 类：微软要求 Windows 10 使用 `SoftwareComponent`，Windows 11 21H2（build 22000）及以后使用 `AudioProcessingObject`。因此按 OS 保留两种驱动包配置，并以同一份音频处理实现和 `HKR` 隔离注册设置为共同基线。不要为追求单 INF 而把一个类强行用于两代系统。[微软 APO 部署类别要求](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/deploying-audio-processing-objects) · [微软 APO 的 HKR 注册说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/implementing-audio-processing-objects)
+
+**下一步。** 先取得 Win10 `.14` 的 schema 2 基线并与现有 LTSC 清单比较；只依据确切 PnP ID、驱动和效果链证据调整包 profile。随后完成安装/恢复日志的离线故障场景覆盖，再在原值明确且有可恢复镜像的单端点测试系统上评估首次写入。当前 Realtek 的旧 R6 问题只影响该机器的安装资格，不得通过覆盖原值来绕过。
 
 #### 已有签名制品与预检结果
 
@@ -134,10 +136,10 @@ Windows 10 x64 与 Windows 11 x64 分别验收。Windows 10 用 `SoftwareCompone
 
 1. **在每台电脑生成只读设备清单。** 已新增普通权限工具 `meeting_audio_device_baseline.exe <output.json>`，清单用 `P01`/`C01` 等别名记录 OS build/架构、端点方向/友好名/类型/状态/default roles、活动端点 mix format、Windows System Effects 开关、效果链状态和引用数量、完整 PnP 音频祖先链硬件/兼容 ID、驱动 provider/version/INF，以及本产品组件状态。共享报告结构不含完整 endpoint ID、PnP instance ID、容器 GUID、事务 GUID 或注册表原始字节；不可读取字段保留空、`unknown` 或 `null`，PnP 整组快照不可用时附通用告警。报告仍需由测试人员审阅友好名称后再跨机分享。
 2. **让选择器和管理器选择同一份包。** 先按 OS、原生架构筛选，再按已验证的父设备硬件 ID、驱动版本范围及播放模式匹配。用受版本控制的适配记录同时约束 INF 模型表、GUI 展示和管理器二次预检。匹配唯一才列出可请求的安装操作。新型号或驱动更新超出范围时显示具体缺项，保留可用的会话均衡和 0 dB 补偿。换机后重新选择端点。当前父设备预检代码列出 3 个精确硬件 ID（`HDAUDIO\FUNC_01&VEN_10EC&DEV_0298&SUBSYS_10280774、HDAUDIO\FUNC_01&VEN_8086&DEV_280B&SUBSYS_80860101、HDAUDIO\FUNC_01&VEN_10DE&DEV_0083&SUBSYS_102807C0`）及 3 个候选兼容 ID（HDAUDIO audio-function、INTELAUDIO audio-function、Bluetooth A2DP Sink）；候选项只说明包模型可匹配，不代表驱动、系统或 APO 运行已通过。通用 USB Audio Class ID 已因 Inf2Cat B2.6.4.9 的 VID/PID 匹配要求从扩展包和可安装候选中撤回；需采集目标设备基线后再增加具体 VID/PID profile。所有 profile 均须逐项完成对应 OS/架构的包签名、设备安装、效果链隔离、增益和恢复验收。[当前硬件匹配](../src/audio/apo_component_preflight.cpp) · [扩展 INF 模型表](../packaging/system_gain_apo/AudioDeviceExtension.inf)
-3. **一套应用和 DSP，分目标交付驱动包。** Win10 x64 首批评估 build 19041 起的客户端，组件类用 `SoftwareComponent`。Win11 x64 从 build 22000 起用 `AudioProcessingObject`。当前管理器从同级 `apo-packages/` 读取两个 INF、两个配套 CAT 和 DLL。未来合并分发时，每组父设备从随制品发布的适配记录中解析唯一的 OS/架构/硬件子包。同机有两块相同硬件时只链接已勾选端点的 EFX。预检列出其余匹配的父设备，实测它们的效果链和输出保持基线。Windows Update 发布标签分别设 OS 上下界。修改 INF、DLL 或硬件范围后重新生成 CAT、签名并登记哈希。同一已验证组合可在多台机器复用签名包。Win11 ARM64 以及有需求的 Win10 ARM64/x86 使用对应架构的原生 APO、INF、签名包和物理样机，分别列在兼容表。[微软分系统部署要求](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/deploying-audio-processing-objects)
+3. **共用运行实现，分目标交付驱动包。** 本轮在 Windows 10 x64 实机验证 `SoftwareComponent` 配置，优先覆盖 build 19044/19045 与不同厂牌或音频驱动；Win11 x64 的兼容包保留 `AudioProcessingObject` 类，最低目标 build 22000，当前只做包规则和静态检查，不安排实机验收。管理器必须按目标 OS、原生架构和经记录的父设备硬件 ID 选择匹配包，不得交叉安装另一代系统的 INF。共享 APO DLL、DSP 与设备隔离注册采用 Win10 1809 起支持的 `HKR` 模式。Windows Update 发布标签需分别设 OS 上下界。修改 INF、DLL 或硬件范围后重新生成 CAT、签名并登记哈希；相同已验证组合可在多台同配置设备复用。其他架构待有对应样机后再纳入。[微软分系统部署要求](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/deploying-audio-processing-objects) · [微软组件化 APO 注册要求](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/implementing-audio-processing-objects)
 4. **按实际播放路径决定能否补偿。** 在目标端点检查共享模式、媒体/通信模式、增强开关、回调及增益前测量。Win10 19044/19045 先实测进程回环能力，该 API 文档给出的最低 build 为 20348。如果失败，拟用逐端点会话枚举和会话峰值核实只有目标进程树在发声，再从同一 APO 读取增益前 RMS/LUFS。峰值只用于识别活动。同端点混音来源、路由或测量不确定时即撤回增益。OEM、Equalizer APO 和蓝牙模式需分配置核实效果顺序、单一增益级和可恢复性。[进程回环要求](https://learn.microsoft.com/en-us/windows/win32/api/audioclientactivationparams/ns-audioclientactivationparams-audioclient_process_loopback_params) · [Windows 音效放置位置](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/audio-processing-object-architecture)
 
-**Win11 的组件如何核对。** 两份组件 INF 都匹配 `SWC\VEN_MAN&CID_SYSTEM_GAIN_APO`。微软的 SysVAD 源文件同样用 `SWC\` 匹配 `AudioProcessingObject` 类，而实现指南的示例写作 `APO\`。首台 Win11 样机要记录扩展实际创建的子设备硬件 ID、类 GUID、父实例和最终绑定的 INF，与目标包逐项比对。若类或绑定有误，记录 SetupAPI 选包日志，再修改对应包并重新签名。[SysVAD 组件 INF](https://github.com/microsoft/Windows-driver-samples/blob/main/audio/sysvad/TabletAudioSample/ComponentizedApoSample.inx) · [AddComponent 硬件 ID 规则](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/inf-addcomponent-directive) · [APO 注册示例](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/implementing-audio-processing-objects)
+**Win11 首次实机验收时的补充核对（本轮延期）。** 两份组件 INF 都匹配 `SWC\VEN_MAN&CID_SYSTEM_GAIN_APO`。微软的 SysVAD 源文件同样用 `SWC\` 匹配 `AudioProcessingObject` 类，而实现指南的示例写作 `APO\`。取得 Win11 样机后，记录扩展实际创建的子设备硬件 ID、类 GUID、父实例和最终绑定的 INF，与目标包逐项比对。若类或绑定有误，记录 SetupAPI 选包日志，再修改对应包并重新签名。[SysVAD 组件 INF](https://github.com/microsoft/Windows-driver-samples/blob/main/audio/sysvad/TabletAudioSample/ComponentizedApoSample.inx) · [AddComponent 硬件 ID 规则](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/inf-addcomponent-directive) · [APO 注册示例](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/implementing-audio-processing-objects)
 
 #### 实施顺序、负责人和进入下一步的证据
 
@@ -155,16 +157,14 @@ Windows 10 x64 与 Windows 11 x64 分别验收。Windows 10 用 `SoftwareCompone
 
 #### 首批物理设备矩阵与发布判定
 
-以下是拟招募的配置。每行都要求真实输出和至少一个对照端点。第二台 Win10 或 Win11 电脑优先选择不同厂牌、芯片组和驱动栈。同一外设在两代系统各测一次，有助于区分 OS 与驱动差异。
+本轮只登记 Windows 10 实机。每行都要求真实输出和至少一个未选中的对照端点；第二台电脑应优先补足不同厂牌、芯片组或音频驱动栈。Windows 11 不作为本轮设备验收门槛。
 
 | 系统和样机 | 目标输出 | 重点对照 |
 | --- | --- | --- |
-| Win10 LTSC 21H2，19044，板载音频笔记本 | 已取基线的 Realtek 0298，同型号干净系统可先做透传 | NVIDIA HDMI 保持原样。两个端点共享父设备时保留兄弟端点效果，核对旧 R6/OEM 链恢复来源 |
-| Win10 22H2，19045，另一厂牌电脑 | Intel SST/其他 Realtek OEM 驱动及一个具体型号的 USB 耳机 | 默认与非默认互换，44.1/48 kHz，同名设备、拔插和 OEM 增强，分别实测进程捕获 |
-| Win11 24H2，26100，OEM 笔记本 | 板载扬声器和上一行同一只 USB 耳机 | 在样机的正常 Secure Boot/内存完整性配置下验证包加载，复测 USB 非默认路由及驱动更新后的端点重建 |
-| Win11 25H2，26200，另一块主板或桌面 GPU | HDMI/DP 和蓝牙耳机 | 显示器热拔插、立体声/可用多声道、蓝牙 A2DP 与免提切换。对 XinYi 或 LE Audio 作支持声明须附对应模式实测 |
+| Win10 LTSC 21H2，19044，当前笔记本 | 已取基线的 Realtek 0298；另以 NVIDIA HDMI 作未选对照 | 首先厘清旧 R6/OEM 链恢复来源；该设备当前仍不满足安装就绪门槛 |
+| Win10 `.14`，版本/厂牌/音频栈待采集 | 运行 schema 2 基线后，从确切 PnP 硬件 ID、驱动版本及实际输出中选目标 | 比较与首台机器的父设备 ID、驱动模型和效果链；不因名称相同就复用 profile。当前 SSH 网络可达但认证被拒，尚无该机基线 |
 
-首轮发布表按“OS build + 原生架构 + 硬件 ID + 驱动范围 + 模式/格式”列出结果。每代至少两台不同配置电脑、两类实际播放设备通过，其中包括非默认输出，才标注该代已有跨机覆盖。某型号进入支持清单还须有本次尝试的**安装、回调、独立增益、隔离、恢复**五项 `PASS`。表中为旧 build、ARM64/x86、虚拟输出、RAW/独占/硬件卸载和未验证驱动单列结果。捕获端点只读。需要人工操作时交付本次提交/包摘要、脱敏端点代号、操作顺序和报告表，收到对应尝试的日志、测量与恢复结果再推进。[Win10 版本对照](https://learn.microsoft.com/en-us/windows/release-health/release-information) · [Win11 版本对照](https://learn.microsoft.com/en-us/windows/release-health/windows11-release-information)
+首轮 Win10 发布表按“OS build + 原生架构 + 硬件 ID + 驱动范围 + 模式/格式”列出结果。只有两台不同配置 Win10 电脑上相应组合完成**安装、回调、独立增益、隔离、恢复**五项 `PASS`，才对该组合声明跨机覆盖；当前支持声明仍以实际通过的硬件和驱动范围为准。Win11 的静态包检查不能替代 Win11 实机验收，因此对应条目保持 `NOT_RUN`，不得写成已验证支持。旧 build、ARM64/x86、虚拟输出、RAW/独占/硬件卸载和未验证驱动分别列出结果。捕获端点只读。需要人工操作时交付本次提交/包摘要、脱敏端点代号、操作顺序和报告表，收到对应尝试的日志、测量与恢复结果再推进。[Win10 版本对照](https://learn.microsoft.com/en-us/windows/release-health/release-information) · [Win11 版本对照](https://learn.microsoft.com/en-us/windows/release-health/windows11-release-information)
 
 ## 8. 当前实施记录
 
@@ -277,3 +277,5 @@ Release GUI 的只读检查关联到当前 Realtek 默认端点及受支持音�
 2026-11-23 修正 SetupAPI 签名结果分类：微软文档确认 `SetupVerifyInfFileW == FALSE` 且 `GetLastError() == 0xE0000241` 表示 Authenticode 签名有效、发布者已受信但非 WHQL，不能按“不受信”拒绝。现在该结果会继续精确 INF/CAT 路径与摘要核对；`0xE0000242` 和其他签名错误仍 fail-closed。新增离线分类回归用例。Visual Studio 18 2026 x64 Debug/Release 全量构建通过，CTest 各 `21/21`，Graphify 已更新。本轮未调用 `SetupCopyOEMInfW`/`DiInstallDevice`，未安装、暂存驱动或改动证书、启动设置和设备；实际系统安装策略、AudioDG 加载及增益仍待验收。
 
 2026-11-23 为本地验证增加只读 `--verify-signed-inf <path>` 测试模式，并在 `build-vs-verify/apo-test-signed/818e695-TEST_ONLY-20261123` 提取的 Win10、Win11 包上分别核验扩展 INF 与组件 INF。四个 INF 均通过新的 C++ `ReadSignedApoDriverPackageIdentity` 路径，正确得到对应 CAT 路径并计算 INF/CAT SHA-256，证实 `0xE0000241` 分支已不再提前拒绝。该命令只读包文件和 SetupAPI 签名信息，不调用暂存/安装 API；驱动暂存、设备安装和 AudioDG 加载仍 `NOT_RUN`。修改后的测试目标 Debug/Release 构建通过，完整 CTest 两种配置均 `21/21`。
+
+2026-11-23 按用户最新范围收敛实机计划：先验收两种不同配置的 Windows 10，暂不安排 Win11 实机测试；Win11 仍保留兼容目标。依据微软 APO 部署文档，Win10 必须使用 `SoftwareComponent`，Win11 21H2/build 22000 起必须使用 `AudioProcessingObject`，因此保留按 OS 区分的 INF/CAT，而共用 APO/DSP、运行逻辑和 Win10 1809 起可用的设备相对 `HKR` 注册。将 `.14` 加入第二台 Win10 基线矩阵；本机与 `192.168.10.14` TCP/22 可连且主机指纹已受信，但现有 OpenSSH 密钥未通过认证，本机没有活动 SSH agent，未提交密码，也未执行远端命令或产生基线 JSON。拿到可用 SSH 认证后再采集并据证据筛选 profile。此文档更新不表示 Win11 或第二台 Win10 已验收。
