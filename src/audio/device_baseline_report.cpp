@@ -126,6 +126,8 @@ std::string SerializeDeviceBaselineReportJson(
         json.append(endpoint.fxSnapshotAvailable ? L"true" : L"false");
         json.append(L", \"status\": ");
         AppendString(&json, endpoint.fxPreflightStatus);
+        json.append(L", \"reason\": ");
+        AppendString(&json, endpoint.fxPreflightReason);
         json.append(L", \"key_exists\": ");
         json.append(endpoint.fxKeyExists ? L"true" : L"false");
         json.append(L", \"value_count\": ");

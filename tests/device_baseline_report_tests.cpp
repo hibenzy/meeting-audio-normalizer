@@ -34,6 +34,7 @@ bool TestPseudonymizedUtf8Report() {
     endpoint.mixFormat.encoding = L"PCM";
     endpoint.fxSnapshotAvailable = true;
     endpoint.fxPreflightStatus = L"READY_FOR_PACKAGE";
+    endpoint.fxPreflightReason = L"No unvalidated playback effects were found.";
     endpoint.fxKeyExists = true;
     endpoint.fxValueCount = 4;
     endpoint.audioParentMatchingIds.push_back(
@@ -68,6 +69,9 @@ bool TestPseudonymizedUtf8Report() {
         Expect(json.find("\"sample_rate\": 48000") != std::string::npos &&
             json.find("\"valid_bits_per_sample\": 24") != std::string::npos,
             "include the endpoint mix format") &&
+        Expect(json.find("\"effects\": {\"snapshot_available\": true, \"status\": \"READY_FOR_PACKAGE\", \"reason\": \"No unvalidated playback effects were found.\"") !=
+                std::string::npos,
+            "include the safe classifier reason without exporting APO CLSIDs") &&
         Expect(json.find("HDAUDIO\\\\FUNC_01&VEN_10EC&DEV_0298&SUBSYS_10280774") !=
                 std::string::npos &&
             json.find("\"driver_provider\": \"Realtek\"") != std::string::npos,

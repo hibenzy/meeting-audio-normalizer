@@ -215,6 +215,7 @@ void AddFxSummary(const AudioEndpointInfo& endpoint,
         meeting_audio::ClassifyApoEndpointFxSnapshot(snapshot);
     report->fxSnapshotAvailable = true;
     report->fxPreflightStatus = meeting_audio::ToString(preflight.status);
+    report->fxPreflightReason = preflight.reason;
     report->fxKeyExists = snapshot.keyExists;
     report->fxValueCount = static_cast<std::uint32_t>(snapshot.values.size());
     report->referencedEffectCount = static_cast<std::uint32_t>(

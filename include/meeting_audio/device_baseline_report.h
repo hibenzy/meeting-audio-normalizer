@@ -49,6 +49,7 @@ struct DeviceBaselineEndpoint {
 
     bool fxSnapshotAvailable = false;
     std::wstring fxPreflightStatus;
+    std::wstring fxPreflightReason;
     bool fxKeyExists = false;
     std::uint32_t fxValueCount = 0;
     std::uint32_t referencedEffectCount = 0;
