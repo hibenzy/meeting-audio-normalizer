@@ -255,6 +255,42 @@ void TestApoCompensationWaitsForSessionVolumeReadback() {
     assert(step.commands.empty());
 }
 
+void TestApoGainWaitsForEveryActiveSessionAtMaximum() {
+    FeedbackControllerConfig config;
+    config.apoCompensationEnabled = true;
+    config.maxApoCompensationDb = 6.0f;
+    config.maxBoostStepDbPerUpdate = 100.0f;
+    config.maxAttenuationStepDbPerUpdate = 100.0f;
+    NormalizationEngine engine(config);
+    std::wstring error;
+    auto sessions = std::vector<SessionVolumeObservation>{
+        {L"meeting-main", 1.0f, true},
+        {L"meeting-secondary", 0.5f, true},
+    };
+    assert(engine.Start(sessions, &error));
+
+    const auto start = Clock::now();
+    NormalizationStep step;
+    assert(engine.Process(MakeStats(-40.0f), sessions, start, &step, &error));
+    assert(step.apoTargetGainDb == 0.0f);
+    assert(!step.apoGainAuthorized);
+    assert(step.commands.size() == 1);
+    assert(step.commands.front().instanceId == L"meeting-secondary");
+    assert(std::abs(step.commands.front().scalar - 1.0f) < 0.001f);
+    ApplyCommands(&sessions, step);
+
+    for (const auto elapsed : {200, 400, 999}) {
+        assert(engine.Process(MakeStats(-40.0f), sessions,
+            start + std::chrono::milliseconds(elapsed), &step, &error));
+        assert(step.apoTargetGainDb == 0.0f);
+        assert(!step.apoGainAuthorized);
+    }
+    assert(engine.Process(MakeStats(-40.0f), sessions,
+        start + std::chrono::seconds(1), &step, &error));
+    assert(step.apoGainAuthorized);
+    assert(std::abs(step.apoTargetGainDb - 6.0f) < 0.01f);
+}
+
 void TestApoCompensationWaitsWhenSessionWriteDoesNotTakeEffect() {
     FeedbackControllerConfig config;
     config.apoCompensationEnabled = true;
@@ -387,6 +423,7 @@ int main() {
     TestLowLevelNoiseKeepsSessionVolumeUntilAudioReturns();
     TestInvalidSessionInput();
     TestApoCompensationWaitsForSessionVolumeReadback();
+    TestApoGainWaitsForEveryActiveSessionAtMaximum();
     TestApoCompensationWaitsWhenSessionWriteDoesNotTakeEffect();
     TestMutedSessionsDoNotAuthorizeApoGain();
     TestDisablingApoCommandsUnityTarget();

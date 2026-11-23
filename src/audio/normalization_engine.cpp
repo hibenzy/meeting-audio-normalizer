@@ -9,6 +9,7 @@ namespace {
 constexpr float kMinimumCommandChangeDb = 0.05f;
 constexpr float kApoEngagementErrorDb = 2.0f;
 constexpr float kMaximumSessionScalar = 0.999f;
+constexpr float kSessionMaximumSaturationToleranceDb = 0.05f;
 constexpr std::uint32_t kRequiredApoAtLimitObservations = 2;
 constexpr auto kRequiredApoAtLimitDuration = std::chrono::milliseconds(800);
 
@@ -256,7 +257,10 @@ bool NormalizationEngine::Process(
         lastCommandedApoGainDb_ = step->apoTargetGainDb;
     }
 
-    if (step->feedback.shouldSetVolume) {
+    const bool canCommandSessionVolume = controller_.enabled() &&
+        !step->feedback.silent && !step->feedback.metricUnavailable &&
+        !step->feedback.externalHold;
+    if (canCommandSessionVolume) {
         step->commands.reserve(sessions.size());
         for (const auto& session : sessions) {
             auto* state = FindState(session.instanceId);
@@ -268,9 +272,14 @@ bool NormalizationEngine::Process(
                 state->baselineScalar);
             const float stateSessionCorrectionDb = std::min(
                 step->feedback.correctionDb, stateHeadroomDb);
-            const float desiredScalar = FeedbackController::DbToScalar(
-                FeedbackController::ScalarToDb(state->baselineScalar) +
-                stateSessionCorrectionDb);
+            const float remainingHeadroomDb = stateHeadroomDb -
+                stateSessionCorrectionDb;
+            const float desiredScalar = remainingHeadroomDb <=
+                    kSessionMaximumSaturationToleranceDb
+                ? 1.0f
+                : FeedbackController::DbToScalar(
+                    FeedbackController::ScalarToDb(state->baselineScalar) +
+                    stateSessionCorrectionDb);
             const float changeDb = std::abs(
                 FeedbackController::ScalarToDb(desiredScalar) -
                 FeedbackController::ScalarToDb(state->lastCommandedScalar));
