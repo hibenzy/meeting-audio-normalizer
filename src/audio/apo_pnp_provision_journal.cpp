@@ -775,6 +775,78 @@ bool AreApoPnpProvisionEndpointFxSnapshotsUnchanged(
     return true;
 }
 
+bool RebindApoPnpProvisionJournalTargets(
+    ApoPnpProvisionJournal* journal,
+    std::span<const ApoPnpProvisionTarget> targets,
+    std::span<const ApoEndpointFxSnapshot> endpointFxBaselines,
+    std::wstring* errorMessage) {
+    if (errorMessage != nullptr) errorMessage->clear();
+    if (journal == nullptr || !ValidateApoPnpProvisionJournal(*journal,
+            errorMessage)) {
+        if (journal == nullptr) SetError(errorMessage, L"PnP 事务日志为空");
+        return false;
+    }
+    if (journal->phase != ApoPnpProvisionPhase::ComponentReady ||
+        FirstIncompleteOperation(*journal) != journal->operations.size() ||
+        targets.size() != journal->targets.size() ||
+        endpointFxBaselines.size() != journal->targets.size()) {
+        SetError(errorMessage,
+            L"只有 PnP 组件就绪且端点操作尚未创建时才能重绑定端点");
+        return false;
+    }
+
+    bool identityChanged = false;
+    for (std::size_t index = 0; index < targets.size(); ++index) {
+        const auto& target = targets[index];
+        const auto& baseline = endpointFxBaselines[index];
+        const auto& previousTarget = journal->targets[index];
+        const bool sameIdentity =
+            SameName(target.endpointId, previousTarget.endpointId) &&
+            SameName(target.endpointGuid, previousTarget.endpointGuid) &&
+            SameName(target.endpointInstanceId,
+                previousTarget.endpointInstanceId) &&
+            SameName(target.parentInstanceId,
+                previousTarget.parentInstanceId) &&
+            target.renderEndpoint == previousTarget.renderEndpoint;
+        if (!HasValidEndpointGuidIdentity(target) ||
+            !ValidString(target.endpointInstanceId, false) ||
+            !ValidString(target.parentInstanceId, false) ||
+            !target.renderEndpoint ||
+            !SameName(target.parentInstanceId, journal->parentInstanceId) ||
+            !SameName(baseline.endpointId, target.endpointId) ||
+            !SameName(baseline.endpointGuid, target.endpointGuid) ||
+            !CanAppendApoToEndpointEfxChain(
+                ClassifyApoEndpointFxSnapshot(baseline).status)) {
+            SetError(errorMessage,
+                L"重绑定端点未通过同一父设备和安全 FxProperties 基线核验");
+            return false;
+        }
+        if (sameIdentity) {
+            if (!AreApoEndpointFxSnapshotsEqual(
+                    journal->endpointFxBaselines[index], baseline)) {
+                SetError(errorMessage,
+                    L"端点身份未变化但 FxProperties 基线已改变，拒绝重置基线");
+                return false;
+            }
+        } else {
+            identityChanged = true;
+        }
+    }
+
+    if (!identityChanged) return true;
+
+    ApoPnpProvisionJournal candidate = *journal;
+    candidate.targets.assign(targets.begin(), targets.end());
+    candidate.endpointFxBaselines.assign(
+        endpointFxBaselines.begin(), endpointFxBaselines.end());
+    if (!IncrementRevision(&candidate, errorMessage) ||
+        !ValidateApoPnpProvisionJournal(candidate, errorMessage)) {
+        return false;
+    }
+    *journal = std::move(candidate);
+    return true;
+}
+
 ApoPnpProvisionRecoveryPlan PlanApoPnpProvisionRecovery(
     const ApoPnpProvisionJournal& journal, std::size_t operationIndex,
     const ApoPnpProvisionSnapshot& current) {

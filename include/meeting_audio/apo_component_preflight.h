@@ -111,6 +111,13 @@ bool CaptureApoEndpointComponentSnapshots(
     std::vector<ApoEndpointComponentSnapshot>* snapshots,
     std::wstring* errorMessage);
 
+// Captures the component ancestry for every currently active render endpoint.
+// The result can be filtered by stable audio-parent instance ID during resume
+// when Windows has assigned a new MMDevice endpoint ID.
+bool CaptureApoActiveRenderEndpointComponentSnapshots(
+    std::vector<ApoEndpointComponentSnapshot>* snapshots,
+    std::wstring* errorMessage);
+
 ApoComponentPreflightResult ClassifyApoEndpointComponentSnapshot(
     const ApoEndpointComponentSnapshot& snapshot);
 

@@ -319,6 +319,75 @@ bool TestEndpointFxBaselineIsDurableAndCompared() {
         "an incomplete post-provision endpoint snapshot must block installation");
 }
 
+bool TestEndpointRebindAfterPnpReenumeration() {
+    using namespace meeting_audio;
+    auto currentPnp = MakeMissingSnapshot();
+    ApoPnpProvisionJournal journal;
+    if (!Expect(MakeJournal(currentPnp, &journal),
+            "build a parent transaction before endpoint re-enumeration")) {
+        return false;
+    }
+
+    auto reboundTarget = MakeTargetFor(
+        L"{9A223344-5566-7788-99AA-BBCCDDEEFF00}",
+        kParentInstanceId,
+        L"SWD\\MMDEVAPI\\{9A223344-5566-7788-99AA-BBCCDDEEFF00}");
+    const std::vector<ApoPnpProvisionTarget> reboundTargets{reboundTarget};
+    const std::vector<ApoEndpointFxSnapshot> reboundBaselines{
+        MakeCleanEndpointFxSnapshot(reboundTarget)};
+
+    const auto preparedJournal = journal;
+    if (!Expect(!RebindApoPnpProvisionJournalTargets(&journal,
+                reboundTargets, reboundBaselines),
+            "endpoint rebind must wait until the parent component is ready") ||
+        !Expect(journal.revision == preparedJournal.revision &&
+                journal.targets.front().endpointId ==
+                    preparedJournal.targets.front().endpointId,
+            "a rejected early rebind must leave the durable journal unchanged")) {
+        return false;
+    }
+    if (!Expect(AdvanceToComponentReady(&journal, &currentPnp),
+            "advance the parent transaction before endpoint rebind")) {
+        return false;
+    }
+
+    const auto originalRevision = journal.revision;
+    if (!Expect(RebindApoPnpProvisionJournalTargets(&journal,
+                reboundTargets, reboundBaselines),
+            "a newly enumerated endpoint under the same parent can be rebound") ||
+        !Expect(journal.revision == originalRevision + 1 &&
+                journal.targets.front().endpointId == reboundTarget.endpointId &&
+                journal.endpointFxBaselines.front().endpointId ==
+                    reboundTarget.endpointId,
+            "a rebind must update the target and its read-only FxProperties baseline")) {
+        return false;
+    }
+    if (!Expect(AreApoPnpProvisionEndpointFxSnapshotsUnchanged(
+                journal, reboundBaselines),
+            "the rebound endpoint baseline must be checked before endpoint journaling")) {
+        return false;
+    }
+
+    auto changedBaseline = reboundBaselines.front();
+    changedBaseline.values.push_back(
+        {L"UnrelatedDriverSetting", REG_BINARY, {0x01}});
+    const std::vector<ApoEndpointFxSnapshot> changedBaselines{changedBaseline};
+    if (!Expect(!RebindApoPnpProvisionJournalTargets(&journal,
+                reboundTargets, changedBaselines),
+            "an unchanged endpoint identity must not be used to reset its baseline")) {
+        return false;
+    }
+
+    auto otherParentTarget = reboundTarget;
+    otherParentTarget.parentInstanceId = kOtherParentInstanceId;
+    const std::vector<ApoPnpProvisionTarget> otherParentTargets{otherParentTarget};
+    const std::vector<ApoEndpointFxSnapshot> otherParentBaselines{
+        MakeCleanEndpointFxSnapshot(otherParentTarget)};
+    return Expect(!RebindApoPnpProvisionJournalTargets(&journal,
+            otherParentTargets, otherParentBaselines),
+        "endpoint rebind must reject a different audio parent");
+}
+
 bool TestConflictAndTargetValidation() {
     using namespace meeting_audio;
     auto current = MakeMissingSnapshot();
@@ -423,6 +492,7 @@ int RunTests() {
     failures += TestSnapshotIdentityAndWaitStates() ? 0 : 1;
     failures += TestParentBaseDriverIdentity() ? 0 : 1;
     failures += TestEndpointFxBaselineIsDurableAndCompared() ? 0 : 1;
+    failures += TestEndpointRebindAfterPnpReenumeration() ? 0 : 1;
     failures += TestConflictAndTargetValidation() ? 0 : 1;
     failures += TestSelectedTargetsGroupByAudioParent() ? 0 : 1;
     failures += TestPersistenceChecksumAndRevision() ? 0 : 1;

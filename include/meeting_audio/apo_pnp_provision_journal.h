@@ -104,9 +104,9 @@ struct ApoPnpProvisionJournal {
     ApoPnpDriverPackageIdentity extensionPackage;
     ApoPnpDriverPackageIdentity componentPackage;
     std::vector<ApoPnpProvisionTarget> targets;
-    // Captured before any package staging or parent-driver installation.
-    // Endpoint journals are created only after the child component is ready,
-    // so this immutable set preserves the original FxProperties baseline.
+    // Captured before package staging or parent-driver installation. If PnP
+    // re-enumerates a selected endpoint, this baseline may be rebound only
+    // after ComponentReady and before any endpoint journal is created.
     std::vector<ApoEndpointFxSnapshot> endpointFxBaselines;
     std::vector<ApoPnpProvisionOperation> operations;
     ApoPnpProvisionPhase phase = ApoPnpProvisionPhase::Prepared;
@@ -165,6 +165,15 @@ bool BuildApoPnpProvisionJournal(
 bool AreApoPnpProvisionEndpointFxSnapshotsUnchanged(
     const ApoPnpProvisionJournal& journal,
     std::span<const ApoEndpointFxSnapshot> currentSnapshots,
+    std::wstring* errorMessage = nullptr);
+
+// Rebinds a completed PnP transaction to newly enumerated endpoints only
+// when their stable parent is unchanged and each new FxProperties baseline is
+// safe to extend. An unchanged endpoint must retain its exact old baseline.
+bool RebindApoPnpProvisionJournalTargets(
+    ApoPnpProvisionJournal* journal,
+    std::span<const ApoPnpProvisionTarget> targets,
+    std::span<const ApoEndpointFxSnapshot> endpointFxBaselines,
     std::wstring* errorMessage = nullptr);
 
 ApoPnpProvisionRecoveryPlan PlanApoPnpProvisionRecovery(

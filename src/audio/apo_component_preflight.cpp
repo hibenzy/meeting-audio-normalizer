@@ -4,8 +4,10 @@
 #include <cfgmgr32.h>
 #include <initguid.h>
 #include <devpkey.h>
+#include <mmdeviceapi.h>
 #include <setupapi.h>
 #include <winternl.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
@@ -536,6 +538,76 @@ bool CaptureApoEndpointComponentSnapshots(
     }
     *snapshots = std::move(captured);
     return true;
+}
+
+bool CaptureApoActiveRenderEndpointComponentSnapshots(
+    std::vector<ApoEndpointComponentSnapshot>* snapshots,
+    std::wstring* errorMessage) {
+    if (snapshots == nullptr) {
+        SetError(errorMessage, L"组件快照输出不能为空。");
+        return false;
+    }
+    snapshots->clear();
+
+    Microsoft::WRL::ComPtr<IMMDeviceEnumerator> enumerator;
+    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
+        CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
+    if (FAILED(hr)) {
+        SetError(errorMessage, L"无法枚举当前播放端点设备。");
+        return false;
+    }
+    Microsoft::WRL::ComPtr<IMMDeviceCollection> collection;
+    hr = enumerator->EnumAudioEndpoints(eRender, DEVICE_STATEMASK_ALL,
+        &collection);
+    if (FAILED(hr) || collection == nullptr) {
+        SetError(errorMessage, L"无法读取当前播放端点集合。");
+        return false;
+    }
+    UINT endpointCount = 0;
+    hr = collection->GetCount(&endpointCount);
+    if (FAILED(hr)) {
+        SetError(errorMessage, L"无法读取当前播放端点数量。");
+        return false;
+    }
+
+    std::vector<std::wstring> activeEndpointIds;
+    activeEndpointIds.reserve(endpointCount);
+    for (UINT index = 0; index < endpointCount; ++index) {
+        Microsoft::WRL::ComPtr<IMMDevice> device;
+        hr = collection->Item(index, &device);
+        if (FAILED(hr) || device == nullptr) {
+            SetError(errorMessage, L"无法读取当前播放端点。");
+            return false;
+        }
+        DWORD state = 0;
+        hr = device->GetState(&state);
+        if (FAILED(hr)) {
+            SetError(errorMessage, L"无法读取当前播放端点状态。");
+            return false;
+        }
+        if ((state & DEVICE_STATE_ACTIVE) == 0) {
+            continue;
+        }
+        LPWSTR endpointId = nullptr;
+        hr = device->GetId(&endpointId);
+        if (FAILED(hr) || endpointId == nullptr) {
+            CoTaskMemFree(endpointId);
+            SetError(errorMessage, L"无法读取当前播放端点 ID。");
+            return false;
+        }
+        std::wstring currentEndpointId(endpointId);
+        CoTaskMemFree(endpointId);
+        if (std::any_of(activeEndpointIds.begin(), activeEndpointIds.end(),
+                [&currentEndpointId](const std::wstring& existing) {
+                    return SameText(existing, currentEndpointId);
+                })) {
+            SetError(errorMessage, L"当前播放端点枚举包含重复设备 ID。");
+            return false;
+        }
+        activeEndpointIds.push_back(std::move(currentEndpointId));
+    }
+    return CaptureApoEndpointComponentSnapshots(
+        activeEndpointIds, snapshots, errorMessage);
 }
 
 bool CaptureApoEndpointComponentSnapshot(std::wstring_view endpointId,

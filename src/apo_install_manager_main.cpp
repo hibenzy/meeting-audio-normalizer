@@ -374,23 +374,88 @@ bool PrepareMissingEndpointJournals(
         !ExistingEndpointJournalsAreUnstarted(*journalSet, errorMessage)) {
         return false;
     }
-    std::vector<std::wstring> missingGuids;
-    for (const auto& target : journalSet->pnpJournal.targets) {
-        const auto found = std::find_if(journalSet->endpointJournals.begin(),
-            journalSet->endpointJournals.end(), [&target](const auto& stored) {
-                return SameName(stored.journal.endpointGuid, target.endpointGuid);
-            });
-        if (found == journalSet->endpointJournals.end()) {
-            missingGuids.push_back(target.endpointGuid);
-        }
+    std::vector<ApoEndpointComponentSnapshot> currentEndpoints;
+    if (!CaptureApoActiveRenderEndpointComponentSnapshots(
+            &currentEndpoints, errorMessage)) {
+        return false;
     }
-    if (missingGuids.empty()) return true;
+    std::vector<const ApoEndpointComponentSnapshot*> parentEndpoints;
+    for (const auto& endpoint : currentEndpoints) {
+        if (!endpoint.supportedAudioParentFound ||
+            !SameName(endpoint.audioParentInstanceId,
+                journalSet->pnpJournal.parentInstanceId)) {
+            continue;
+        }
+        if (!endpoint.endpointPresent || !endpoint.audioParentPresent ||
+            !endpoint.audioParentStarted ||
+            !IsApoInstallParentHardwareIdSupported(
+                endpoint.audioParentMatchingIds)) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"当前同父设备播放端点尚未通过 PnP 身份和启动状态核验。";
+            }
+            return false;
+        }
+        parentEndpoints.push_back(&endpoint);
+    }
+    if (parentEndpoints.empty()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = L"无法在当前活动播放端点中找到事务记录的音频父设备。";
+        }
+        return false;
+    }
+
+    std::vector<ApoPnpProvisionTarget> currentTargets;
+    currentTargets.reserve(journalSet->pnpJournal.targets.size());
+    bool targetIdentityChanged = false;
+    for (const auto& target : journalSet->pnpJournal.targets) {
+        const ApoEndpointComponentSnapshot* exactMatch = nullptr;
+        for (const auto* endpoint : parentEndpoints) {
+            if (!SameName(endpoint->endpointId, target.endpointId) ||
+                !SameName(endpoint->endpointGuid, target.endpointGuid) ||
+                !SameName(endpoint->endpointInstanceId,
+                    target.endpointInstanceId)) {
+                continue;
+            }
+            if (exactMatch != nullptr) {
+                if (errorMessage != nullptr) {
+                    *errorMessage = L"当前设备枚举包含重复的已选端点身份。";
+                }
+                return false;
+            }
+            exactMatch = endpoint;
+        }
+        if (exactMatch == nullptr) {
+            targetIdentityChanged = true;
+            continue;
+        }
+        ApoPnpProvisionTarget currentTarget;
+        currentTarget.endpointId = exactMatch->endpointId;
+        currentTarget.endpointGuid = exactMatch->endpointGuid;
+        currentTarget.endpointInstanceId = exactMatch->endpointInstanceId;
+        currentTarget.parentInstanceId = exactMatch->audioParentInstanceId;
+        currentTarget.renderEndpoint = true;
+        currentTargets.push_back(std::move(currentTarget));
+    }
+
+    if (targetIdentityChanged) {
+        if (journalSet->pnpJournal.targets.size() != 1 ||
+            parentEndpoints.size() != 1) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"Windows 已重建所选端点；同一父设备下存在多个可能目标，拒绝猜测重绑定。";
+            }
+            return false;
+        }
+        currentTargets.clear();
+        const auto& endpoint = *parentEndpoints.front();
+        currentTargets.push_back({endpoint.endpointId, endpoint.endpointGuid,
+            endpoint.endpointInstanceId, endpoint.audioParentInstanceId, true});
+    }
 
     std::vector<ApoInstallJournalDeviceSnapshot> snapshots;
     std::vector<ApoEndpointFxSnapshot> endpointFxSnapshots;
-    snapshots.reserve(journalSet->pnpJournal.targets.size());
-    endpointFxSnapshots.reserve(journalSet->pnpJournal.targets.size());
-    for (const auto& target : journalSet->pnpJournal.targets) {
+    snapshots.reserve(currentTargets.size());
+    endpointFxSnapshots.reserve(currentTargets.size());
+    for (const auto& target : currentTargets) {
         Win32ApoInstallJournalDeviceStore deviceStore(target.endpointId);
         ApoInstallJournalDeviceSnapshot snapshot;
         if (!deviceStore.Capture(&snapshot, errorMessage)) return false;
@@ -398,6 +463,8 @@ bool PrepareMissingEndpointJournals(
             !SameName(snapshot.endpointFx.endpointGuid, target.endpointGuid) ||
             !SameName(snapshot.endpointInstanceId, target.endpointInstanceId) ||
             !SameName(snapshot.parentInstanceId, target.parentInstanceId) ||
+            !SameName(snapshot.parentInstanceId,
+                journalSet->pnpJournal.parentInstanceId) ||
             snapshot.osBuild != journalSet->pnpJournal.osBuild) {
             if (errorMessage != nullptr) {
                 *errorMessage = L"组件就绪后的端点、父设备或系统身份与父事务不匹配。";
@@ -407,18 +474,41 @@ bool PrepareMissingEndpointJournals(
         endpointFxSnapshots.push_back(snapshot.endpointFx);
         snapshots.push_back(std::move(snapshot));
     }
-    if (!AreApoPnpProvisionEndpointFxSnapshotsUnchanged(
+
+    if (targetIdentityChanged) {
+        ApoPnpProvisionJournal reboundJournal = journalSet->pnpJournal;
+        if (!RebindApoPnpProvisionJournalTargets(&reboundJournal,
+                currentTargets, endpointFxSnapshots, errorMessage)) {
+            return false;
+        }
+        if (reboundJournal.revision != journalSet->pnpJournal.revision &&
+            !SaveApoPnpProvisionJournal(journalSet->pnpJournalPath.wstring(),
+                reboundJournal, errorMessage)) {
+            return false;
+        }
+        journalSet->pnpJournal = std::move(reboundJournal);
+    } else if (!AreApoPnpProvisionEndpointFxSnapshotsUnchanged(
             journalSet->pnpJournal, endpointFxSnapshots, errorMessage)) {
         return false;
     }
 
-    for (std::size_t index = 0; index < journalSet->pnpJournal.targets.size(); ++index) {
-        const auto& target = journalSet->pnpJournal.targets[index];
+    for (std::size_t index = 0; index < currentTargets.size(); ++index) {
+        const auto& target = currentTargets[index];
         const auto found = std::find_if(journalSet->endpointJournals.begin(),
             journalSet->endpointJournals.end(), [&target](const auto& stored) {
                 return SameName(stored.journal.endpointGuid, target.endpointGuid);
             });
-        if (found != journalSet->endpointJournals.end()) continue;
+        if (found != journalSet->endpointJournals.end()) {
+            if (!SameName(found->journal.endpointId, target.endpointId) ||
+                !SameName(found->journal.endpointInstanceId,
+                    target.endpointInstanceId)) {
+                if (errorMessage != nullptr) {
+                    *errorMessage = L"现有端点日志使用相同 GUID、但绑定了不同设备实例；拒绝覆盖。";
+                }
+                return false;
+            }
+            continue;
+        }
         std::wstring transactionId;
         if (!CreateGuid(&transactionId)) {
             if (errorMessage != nullptr) *errorMessage = L"无法创建端点事务 GUID。";

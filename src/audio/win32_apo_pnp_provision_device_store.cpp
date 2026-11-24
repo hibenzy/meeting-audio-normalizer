@@ -354,38 +354,63 @@ bool ObserveComponents(std::wstring_view parentInstanceId, std::uint32_t osBuild
     const ApoPnpDriverPackageIdentity& componentPackage,
     ApoPnpProvisionSnapshot* provisionSnapshot,
     std::wstring* errorMessage) {
-    std::vector<std::wstring> endpointIds;
-    endpointIds.reserve(targets.size());
-    for (const auto& target : targets) endpointIds.push_back(target.endpointId);
+    if (targets.empty()) {
+        SetError(errorMessage, L"父设备事务没有端点目标。");
+        return false;
+    }
+    for (const auto& target : targets) {
+        if (!target.renderEndpoint ||
+            !SameName(target.parentInstanceId, parentInstanceId)) {
+            provisionSnapshot->component = ApoPnpComponentObservation::Different;
+            return true;
+        }
+    }
+
     std::vector<ApoEndpointComponentSnapshot> endpointSnapshots;
-    if (!CaptureApoEndpointComponentSnapshots(endpointIds, &endpointSnapshots,
-            errorMessage) || endpointSnapshots.size() != targets.size()) {
+    if (!CaptureApoActiveRenderEndpointComponentSnapshots(
+            &endpointSnapshots, errorMessage)) {
         return false;
     }
 
+    std::vector<const ApoEndpointComponentSnapshot*> parentEndpoints;
+    parentEndpoints.reserve(endpointSnapshots.size());
+    for (const auto& endpoint : endpointSnapshots) {
+        if (endpoint.supportedAudioParentFound &&
+            SameName(endpoint.audioParentInstanceId, parentInstanceId)) {
+            parentEndpoints.push_back(&endpoint);
+        }
+    }
+    if (parentEndpoints.empty()) {
+        provisionSnapshot->component = ApoPnpComponentObservation::Unknown;
+        return true;
+    }
+
     const ApoComponentDeviceSnapshot* commonComponent = nullptr;
-    bool anyTargetMissing = false;
-    bool allTargetsMissingComponent = true;
-    std::size_t targetsWithComponent = 0;
-    for (std::size_t index = 0; index < endpointSnapshots.size(); ++index) {
-        const auto& endpoint = endpointSnapshots[index];
-        const auto& target = targets[index];
-        if (!endpoint.endpointPresent ||
-            !SameName(endpoint.endpointInstanceId, target.endpointInstanceId)) {
-            anyTargetMissing = true;
-            continue;
+    bool anyEndpointMissingComponent = false;
+    bool allEndpointsMissingComponent = true;
+    std::size_t endpointsWithComponent = 0;
+    for (const auto* endpointPointer : parentEndpoints) {
+        const auto& endpoint = *endpointPointer;
+        if (!endpoint.endpointPresent || !endpoint.audioParentPresent ||
+            !endpoint.audioParentStarted) {
+            provisionSnapshot->component = ApoPnpComponentObservation::Unknown;
+            return true;
+        }
+        if (!IsApoInstallParentHardwareIdSupported(
+                endpoint.audioParentMatchingIds)) {
+            provisionSnapshot->component = ApoPnpComponentObservation::Different;
+            return true;
         }
         if (!endpoint.supportedAudioParentFound ||
             !SameName(endpoint.audioParentInstanceId, parentInstanceId)) {
             provisionSnapshot->component = ApoPnpComponentObservation::Different;
             return true;
         }
-        if (!IsApoInstallParentHardwareIdSupported(endpoint.audioParentMatchingIds)) {
-            provisionSnapshot->component = ApoPnpComponentObservation::Different;
-            return true;
-        }
         const auto classified = ClassifyApoEndpointComponentSnapshot(endpoint);
-        if (classified.status == ApoComponentPreflightStatus::NotInstalled) continue;
+        if (classified.status == ApoComponentPreflightStatus::NotInstalled) {
+            anyEndpointMissingComponent = true;
+            continue;
+        }
         if (classified.status != ApoComponentPreflightStatus::Ready &&
             classified.status != ApoComponentPreflightStatus::ComponentNotStarted) {
             provisionSnapshot->component = classified.status ==
@@ -394,12 +419,12 @@ bool ObserveComponents(std::wstring_view parentInstanceId, std::uint32_t osBuild
                 : ApoPnpComponentObservation::Different;
             return true;
         }
-        allTargetsMissingComponent = false;
+        allEndpointsMissingComponent = false;
         if (endpoint.components.size() != 1) {
             provisionSnapshot->component = ApoPnpComponentObservation::Ambiguous;
             return true;
         }
-        ++targetsWithComponent;
+        ++endpointsWithComponent;
         const auto& component = endpoint.components.front();
         if (commonComponent == nullptr) {
             commonComponent = &component;
@@ -408,17 +433,17 @@ bool ObserveComponents(std::wstring_view parentInstanceId, std::uint32_t osBuild
             return true;
         }
     }
-    if (anyTargetMissing) {
-        provisionSnapshot->component = ApoPnpComponentObservation::Unknown;
-        return true;
-    }
-    if (commonComponent == nullptr) {
-        provisionSnapshot->component = allTargetsMissingComponent
+    if (anyEndpointMissingComponent) {
+        provisionSnapshot->component = allEndpointsMissingComponent
             ? ApoPnpComponentObservation::Missing
             : ApoPnpComponentObservation::Ambiguous;
         return true;
     }
-    if (targetsWithComponent != endpointSnapshots.size()) {
+    if (commonComponent == nullptr) {
+        provisionSnapshot->component = ApoPnpComponentObservation::Unknown;
+        return true;
+    }
+    if (endpointsWithComponent != parentEndpoints.size()) {
         provisionSnapshot->component = ApoPnpComponentObservation::Ambiguous;
         return true;
     }

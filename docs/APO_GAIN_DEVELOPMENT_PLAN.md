@@ -339,3 +339,24 @@ Start-Process -FilePath "$env:TEMP\MNA-APO-67c59b7-A489205E\meeting_normalizer_a
 ```
 
 2026-11-24 用户实际运行上述命令时收到“系统找不到指定的文件”。复核发现 `.14` 的用户级 `TEMP` 实际为 `R:\Temp`，而此前解压目录位于 `C:\Users\benzy\AppData\Local\Temp`，导致命令路径错位。现已将完整 Win10 包解压至 `R:\Temp\MNA-APO-67c59b7-A489205E`；该路径下管理器文件存在、Authenticode 为 `Valid`，`apo-packages\AudioDeviceExtension.inf` 存在。此次只修正临时目录中的测试包位置，没有启动管理器或写设备。使用 `.14` 普通 PowerShell 中的 `$env:TEMP` 路径重试后，再检查同一事务日志和 SetupAPI 记录。
+
+## 2026-11-25 端点重枚举恢复修复与交接
+
+**卡点与根因。** 父设备安装/音频服务重建后，Windows 可为同一物理音频父设备重新分配 MMDevice endpoint GUID。恢复 journal 保存的是旧 GUID；旧实现按该 GUID 查询组件，端点重枚举后返回 `Unknown`，管理器因此安全暂停并提示重新读取设备子组件状态。该暂停是保护行为，不代表安装成功，也不代表设备/APO 已损坏。
+
+**本地修复。** 当前 `codex/apo-device-gain-plan` 分支实现了按稳定音频父设备重新发现活动播放端点，并在满足严格唯一条件时重绑定恢复 journal。只对单一所选目标、且同一父设备下恰好有一个受支持的活动播放端点自动重绑定；没有候选端点、多个端点、父设备不匹配或基线不一致时均拒绝继续。重绑定仅能发生在父设备操作完成、journal 到达 `ComponentReady` 且所有 Endpoint EFX 写入尚未开始时。程序先读取当前 endpoint 身份及 FxProperties 基线、递增 journal revision 并持久化，再开始端点操作；不会用新值覆盖同 GUID 设备已有但发生变化的基线。`ObserveComponents` 现在依据当前活动播放端点及稳定父设备识别组件状态，不再依赖陈旧 endpoint GUID。
+
+新增 journal 用例覆盖过早重绑定拒绝、同父设备唯一端点重绑定及 revision 更新、禁止重置同一身份的变化基线、拒绝父设备不匹配。Release 管理器与 7 个相关测试目标构建成功；选定 CTest 7/7 通过，`git diff --check` 通过，Graphify 已在源码修改后更新。此记录不把离线测试等同于实机安装或运行验收。
+
+**TEST_ONLY 包。** 供续办的 Win10 测试包位于 `.14` 的 `D:\TEMP\999B70E5-rebind-recovery-TEST_ONLY-20261125`，本地对应目录为 `build-vs-verify/apo-test-signed/999B70E5-rebind-recovery-TEST_ONLY-20261125/`。管理器 SHA-256 为 `CC829115533F2CE8D262F1E91DE4A01D88AF29F45B8CF700D7291D631A66FACF`，签名与包内原 Win10 INF/CAT/DLL 文件摘要已核验；远端文件摘要与本地一致。此包使用本地 TEST_ONLY 测试签名，不是生产签名。只读 INF 验证应调用 `apo_pnp_provision_executor_tests.exe --verify-signed-inf`；该参数不属于管理器协议。曾有一次将此验证参数误传给管理器，管理器因无效参数拒绝请求，随后已停止该误启动进程；没有由该错误命令执行设备写入。
+
+**`.14` 当前已知状态。** 2026-11-25 用户报告主机重新上线后，远程桌面显示 Windows 10 LTSC 桌面。只读检查显示 `AudioEndpointBuilder` 与 `Audiosrv` 正在运行；`耳机 (XinYi Stereo)` 端点状态为 `OK`，当前 ID 为 `SWD\MMDEVAPI\{0.0.0.00000000}.{8DF32C08-20EB-4C49-BACA-64C1A9102CB7}`；present SoftwareComponent 查询未发现本产品组件。父事务 `{999B70E5-0D17-41A9-BCB3-0D8C26B7FD47}` 的受保护 journal 仍存在，大小 3652 字节，最后修改时间 `2026-11-25 00:48:42`；恢复尝试后没有变化。临时提升任务 `MNA-APO-Install-015019F9` 已禁用，当前没有管理器进程。最近一次恢复窗口显示“用户取消了恢复”并退出码 4；原因可能是交互输入冲突，现有证据不能认定是用户有意取消。此后没有再次运行安装或恢复，也没有新的设备写入。当前事务需要继续恢复的许可；在确认前不得重试。
+
+**下一步交接顺序。**
+
+1. 先只读重新核对该父事务 journal 的当前 revision/操作阶段、同一父设备下的活动播放端点唯一性、FxProperties 当前内容、SetupAPI 记录及 SoftwareComponent PnP 状态。不要新建事务、清理保护日志或把旧基线改写成当前值。
+2. 用户确认重试后，对同一父事务执行 `--resume {999B70E5-0D17-41A9-BCB3-0D8C26B7FD47}`，在 `.14` 可见桌面逐个观察确认窗口，不用 Enter 盲选。若仍暂停，保存当前管理器日志和 journal revision，按失败阶段继续诊断。
+3. 若事务完成，独立验证所选 XinYi Stereo 的组件存在、Endpoint EFX 恰有一个本产品引用且原链顺序保留、设备与音频服务状态正常。出现重启要求时先记录事务状态，再按用户指示重启并复核。
+4. 随后分别验收 AudioDG 是否加载 DLL、APO 回调/测量是否推进、端点增益是否符合请求、其他播放端点是否隔离，以及恢复是否精确还原 FxProperties。SetupAPI 成功或组件存在都不能替代这些运行时门槛。
+
+目前已验证的仅为 Win10 x64 build 19044 上的选择器观察、包与签名检查、代码构建/单元测试及本轮设备只读状态。`.14` 此次事务恢复、实际 APO 激活、独立增益、设备隔离和回滚均尚未通过；Win11 没有实机验证。
