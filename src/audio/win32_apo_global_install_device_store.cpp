@@ -308,7 +308,8 @@ bool SetRegistryValue(const ApoGlobalInstallJournalOperation& operation,
     HKEY key = nullptr;
     const LSTATUS openStatus = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
         operation.objectPath.c_str(), 0,
-        KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS | DELETE | KEY_WOW64_64KEY,
+        KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_ENUMERATE_SUB_KEYS | DELETE |
+            KEY_WOW64_64KEY,
         &key);
     if (openStatus == ERROR_FILE_NOT_FOUND || openStatus == ERROR_PATH_NOT_FOUND) {
         return true;

@@ -549,6 +549,25 @@ bool ValidateApoGlobalInstallJournal(const ApoGlobalInstallJournal& journal,
     return true;
 }
 
+bool IsApoGlobalRestoreValueSupersededByAppliedKeyRemoval(
+    const ApoGlobalInstallJournal& journal, std::size_t operationIndex) noexcept {
+    if (!journal.isRestore || operationIndex >= journal.operations.size()) return false;
+    const auto& operation = journal.operations[operationIndex];
+    if (operation.kind != ApoGlobalInstallOperationKind::RegistryValue ||
+        operation.state != ApoGlobalInstallOperationState::Applied ||
+        !operation.desiredKeyExists || operation.desiredValue.has_value()) {
+        return false;
+    }
+    return std::any_of(
+        journal.operations.begin() + static_cast<std::ptrdiff_t>(operationIndex + 1),
+        journal.operations.end(), [&operation](const auto& candidate) {
+            return candidate.kind == ApoGlobalInstallOperationKind::RegistryValue &&
+                candidate.state == ApoGlobalInstallOperationState::Applied &&
+                SameName(candidate.objectPath, operation.objectPath) &&
+                !candidate.desiredKeyExists && !candidate.desiredValue.has_value();
+        });
+}
+
 ApoGlobalInstallRecoveryPlan PlanApoGlobalInstallJournalRecovery(
     const ApoGlobalInstallJournal& journal, std::size_t operationIndex,
     const ApoGlobalInstallOperationSnapshot& current) {

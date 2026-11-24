@@ -98,6 +98,9 @@ bool ValidateApoGlobalInstallJournal(
     const ApoGlobalInstallJournal& journal,
     std::wstring* errorMessage = nullptr);
 
+bool IsApoGlobalRestoreValueSupersededByAppliedKeyRemoval(
+    const ApoGlobalInstallJournal& journal, std::size_t operationIndex) noexcept;
+
 ApoGlobalInstallRecoveryPlan PlanApoGlobalInstallJournalRecovery(
     const ApoGlobalInstallJournal& journal,
     std::size_t operationIndex,

@@ -758,16 +758,20 @@ bool BuildGlobalInstallJournal(const std::wstring& endpointGuid,
 }
 
 bool GlobalOperationCurrentMatches(const ApoGlobalInstallJournalOperation& operation,
-    std::wstring* errorMessage) {
+    std::wstring* errorMessage, bool allowMissingRegistryKey = false) {
     ApoGlobalInstallOperationSnapshot current;
     if (!CaptureApoGlobalInstallOperationSnapshot(operation, &current,
             errorMessage)) return false;
-    return operation.kind == ApoGlobalInstallOperationKind::RegistryValue
-        ? operation.desiredKeyExists == current.keyExists &&
-            SameRegistryValue(operation.desiredValue, current.registryValue)
-        : operation.desiredFileExists == current.fileExists &&
-            (!current.fileExists || SameName(operation.desiredFileSha256,
-                current.fileSha256));
+    if (operation.kind == ApoGlobalInstallOperationKind::RegistryValue) {
+        const bool keyMatches = operation.desiredKeyExists == current.keyExists ||
+            (allowMissingRegistryKey && !current.keyExists &&
+                !current.registryValue.has_value());
+        return keyMatches && SameRegistryValue(operation.desiredValue,
+            current.registryValue);
+    }
+    return operation.desiredFileExists == current.fileExists &&
+        (!current.fileExists || SameName(operation.desiredFileSha256,
+            current.fileSha256));
 }
 
 bool SaveGlobalJournal(const std::filesystem::path& path,
@@ -790,7 +794,10 @@ ManagerResult RunGlobalInstallTransaction(
                 operationIndex = index;
                 break;
             }
-            if (!GlobalOperationCurrentMatches(journal->operations[index], &error)) {
+            const bool keyRemovalWasApplied =
+                IsApoGlobalRestoreValueSupersededByAppliedKeyRemoval(*journal, index);
+            if (!GlobalOperationCurrentMatches(journal->operations[index], &error,
+                    keyRemovalWasApplied)) {
                 MarkApoGlobalInstallJournalConflict(journal, index,
                     L"先前完成的全局 APO 操作已被外部修改，拒绝继续。", &error);
                 SaveGlobalJournal(journalPath, *journal, &error);

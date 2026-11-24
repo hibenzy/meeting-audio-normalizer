@@ -274,6 +274,41 @@ int main(int argc, char** argv) {
     failures += !Expect(ValidateApoGlobalInstallJournal(inheritedPolicy, &error),
         "an unchanged inherited policy snapshot is allowed without claiming ownership");
 
+    auto restoredKey = MakeJournal();
+    restoredKey.isRestore = true;
+    restoredKey.relatedTransactionId = restoredKey.transactionId;
+    restoredKey.phase = ApoGlobalInstallJournalPhase::Restoring;
+    restoredKey.operations.clear();
+    const std::wstring audioEnginePath =
+        L"SOFTWARE\\Classes\\AudioEngine\\AudioProcessingObjects\\{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}";
+    ApoGlobalInstallJournalOperation earlierValue;
+    earlierValue.kind = ApoGlobalInstallOperationKind::RegistryValue;
+    earlierValue.state = ApoGlobalInstallOperationState::Applied;
+    earlierValue.objectPath = audioEnginePath;
+    earlierValue.valueName = L"APOInterface0";
+    earlierValue.expectedKeyExists = true;
+    earlierValue.expectedValue = ApoFxRegistryValue{L"APOInterface0", REG_SZ, {0, 0}};
+    earlierValue.desiredKeyExists = true;
+    ApoGlobalInstallJournalOperation finalValue;
+    finalValue.kind = ApoGlobalInstallOperationKind::RegistryValue;
+    finalValue.state = ApoGlobalInstallOperationState::Applied;
+    finalValue.objectPath = audioEnginePath;
+    finalValue.valueName = L"FriendlyName";
+    finalValue.expectedKeyExists = true;
+    finalValue.expectedValue = ApoFxRegistryValue{L"FriendlyName", REG_SZ, {0, 0}};
+    finalValue.desiredKeyExists = false;
+    restoredKey.operations.push_back(earlierValue);
+    restoredKey.operations.push_back(finalValue);
+    failures += !Expect(ValidateApoGlobalInstallJournal(restoredKey, &error),
+        "a completed key removal may follow completed value restorations");
+    failures += !Expect(IsApoGlobalRestoreValueSupersededByAppliedKeyRemoval(
+            restoredKey, 0),
+        "a later applied empty-key removal supersedes earlier value-absent key state");
+    restoredKey.operations[1].state = ApoGlobalInstallOperationState::Planned;
+    failures += !Expect(!IsApoGlobalRestoreValueSupersededByAppliedKeyRemoval(
+            restoredKey, 0),
+        "a planned key removal cannot mask an unexpected missing registry key");
+
     if (failures == 0) {
         std::cout << "All global APO install-journal tests passed.\n";
     }
