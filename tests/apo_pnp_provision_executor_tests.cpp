@@ -141,7 +141,9 @@ public:
     bool ApplyIfExpected(const ApoPnpProvisionJournal& journal,
         const ApoPnpProvisionSnapshot& expected,
         const ApoPnpProvisionOperation& operation,
+        bool* rebootRequired,
         std::wstring* errorMessage) override {
+        if (rebootRequired != nullptr) *rebootRequired = false;
         ++applyCalls;
         ApoPnpProvisionJournal durable;
         std::wstring loadError;
@@ -171,6 +173,11 @@ public:
             snapshot_.observedComponentPackage = MakeComponentPackage();
             break;
         case ApoPnpProvisionOperationKind::InstallParentExtension:
+            if (requestReboot) {
+                requestReboot = false;
+                if (rebootRequired != nullptr) *rebootRequired = true;
+                return true;
+            }
             snapshot_.component = ApoPnpComponentObservation::ExactReady;
             break;
         }
@@ -185,10 +192,15 @@ public:
     bool rejectPackage = false;
     bool failBeforeMutation = false;
     bool reportFailureAfterMutation = false;
+    bool requestReboot = false;
     bool intentWasDurableBeforeApply = false;
     unsigned int captureCalls = 0;
     unsigned int verifyCalls = 0;
     unsigned int applyCalls = 0;
+
+    void MarkComponentReady() {
+        snapshot_.component = ApoPnpComponentObservation::ExactReady;
+    }
 
 private:
     std::wstring journalPath_;
@@ -293,6 +305,41 @@ bool TestRetryAndRecoveryAfterLostCompletion() {
     return Expect(result.status == ApoPnpProvisionExecutionStatus::RecoveredApplied &&
             journal.operations[1].state == ApoPnpProvisionOperationState::Applied,
         "readback should recover a package staged before a lost completion report");
+}
+
+bool TestParentInstallWaitsForRebootAndNeverAutoReplays() {
+    auto current = MakeInitialSnapshot();
+    auto journal = MakeJournal(current);
+    TempJournalFile file;
+    if (!Expect(file.Save(journal), "save parent install reboot test journal")) return false;
+    FakeDeviceStore store(file.Path(), current);
+
+    auto result = ExecuteNextApoPnpProvisionOperation(file.Path(), &journal, store);
+    if (!Expect(result.status == ApoPnpProvisionExecutionStatus::Applied,
+            "stage extension package before reboot test")) return false;
+    result = ExecuteNextApoPnpProvisionOperation(file.Path(), &journal, store);
+    if (!Expect(result.status == ApoPnpProvisionExecutionStatus::Applied,
+            "stage component package before reboot test")) return false;
+
+    store.requestReboot = true;
+    result = ExecuteNextApoPnpProvisionOperation(file.Path(), &journal, store);
+    if (!Expect(result.status == ApoPnpProvisionExecutionStatus::AwaitingDevice &&
+            journal.operations[2].state == ApoPnpProvisionOperationState::AwaitingReboot,
+            "persist the selected-parent installer's reboot request")) return false;
+
+    result = ExecuteNextApoPnpProvisionOperation(file.Path(), &journal, store);
+    if (!Expect(result.status == ApoPnpProvisionExecutionStatus::AwaitingDevice &&
+            store.applyCalls == 3,
+            "a resume before device re-enumeration must not reinstall the base driver")) {
+        return false;
+    }
+
+    store.MarkComponentReady();
+    result = ExecuteNextApoPnpProvisionOperation(file.Path(), &journal, store);
+    return Expect(result.status == ApoPnpProvisionExecutionStatus::RecoveredApplied &&
+            journal.phase == ApoPnpProvisionPhase::ComponentReady &&
+            store.applyCalls == 3,
+        "after re-enumeration, record the installed component without replaying PnP");
 }
 
 bool TestUntrustedPackageStopsBeforeApply() {
@@ -560,6 +607,7 @@ int main(int argc, char* argv[]) {
     const bool passed = TestSetupVerifyInfSignatureResultClassification() &&
         TestOrderedExecutionAndDurableIntent() &&
         TestRetryAndRecoveryAfterLostCompletion() &&
+        TestParentInstallWaitsForRebootAndNeverAutoReplays() &&
         TestUntrustedPackageStopsBeforeApply() &&
         TestPackageStagerRejectsMismatchedSourceHash() &&
         TestPublishedOemInfPathIsValidatedBeforeUsingItsFileName() &&

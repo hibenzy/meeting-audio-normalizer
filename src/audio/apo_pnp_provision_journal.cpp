@@ -13,8 +13,11 @@ namespace meeting_audio {
 namespace {
 
 constexpr std::array<std::uint8_t, 8> kFileMagic = {
+    'M', 'A', 'N', 'A', 'P', 'N', 'P', '4'};
+constexpr std::array<std::uint8_t, 8> kLegacyFileMagic = {
     'M', 'A', 'N', 'A', 'P', 'N', 'P', '3'};
-constexpr std::uint32_t kFileVersion = 3;
+constexpr std::uint32_t kFileVersion = 4;
+constexpr std::uint32_t kLegacyFileVersion = 3;
 constexpr std::size_t kFileHeaderSize = 20;
 constexpr std::size_t kMaxJournalSize = 16 * 1024 * 1024;
 constexpr std::size_t kMaxStringLength = 32767;
@@ -486,7 +489,8 @@ bool ValidateApoPnpProvisionJournal(const ApoPnpProvisionJournal& journal,
         SetError(errorMessage, message);
         return false;
     };
-    if (journal.schemaVersion != 3 || journal.revision == 0 ||
+    if ((journal.schemaVersion != 3 && journal.schemaVersion != 4) ||
+        journal.revision == 0 ||
         !ValidString(journal.transactionId, false) ||
         !ValidString(journal.profile, false) ||
         !ValidString(journal.parentInstanceId, false) ||
@@ -547,7 +551,9 @@ bool ValidateApoPnpProvisionJournal(const ApoPnpProvisionJournal& journal,
         const auto& operation = journal.operations[index];
         if (operation.kind != expectedKinds[index] ||
             static_cast<std::uint32_t>(operation.state) >
-                static_cast<std::uint32_t>(ApoPnpProvisionOperationState::Conflict)) {
+                static_cast<std::uint32_t>(ApoPnpProvisionOperationState::AwaitingReboot) ||
+            (journal.schemaVersion < 4 &&
+                operation.state == ApoPnpProvisionOperationState::AwaitingReboot)) {
             return fail(L"PnP 事务日志的固定操作顺序或操作状态无效");
         }
         if (operation.state == ApoPnpProvisionOperationState::Applied) {
@@ -567,6 +573,11 @@ bool ValidateApoPnpProvisionJournal(const ApoPnpProvisionJournal& journal,
                 return fail(L"冲突必须属于第一条未完成操作");
             }
         }
+        if (operation.state == ApoPnpProvisionOperationState::AwaitingReboot &&
+            (index != FirstIncompleteOperation(journal) ||
+                operation.kind != ApoPnpProvisionOperationKind::InstallParentExtension)) {
+            return fail(L"等待重启状态只能属于第一条父设备 Extension 安装操作");
+        }
     }
     if (intentCount > 1 || conflictCount > 1) {
         return fail(L"PnP 事务日志包含多个活动意图或冲突");
@@ -575,7 +586,11 @@ bool ValidateApoPnpProvisionJournal(const ApoPnpProvisionJournal& journal,
     case ApoPnpProvisionPhase::Prepared:
         if (intentCount != 0 || conflictCount != 0 ||
             !journal.lastError.empty() || FirstIncompleteOperation(journal) ==
-                journal.operations.size()) {
+                journal.operations.size() ||
+            std::any_of(journal.operations.begin(), journal.operations.end(),
+                [](const ApoPnpProvisionOperation& operation) {
+                    return operation.state == ApoPnpProvisionOperationState::AwaitingReboot;
+                })) {
             return fail(L"Prepared 阶段包含活动意图或冲突记录");
         }
         break;
@@ -682,11 +697,29 @@ bool BuildApoPnpProvisionJournal(std::wstring transactionId,
     }
     if (current.extensionPackage != ApoPnpPackageObservation::Missing &&
         current.extensionPackage != ApoPnpPackageObservation::ExactTrusted) {
-        return fail(L"Extension 包状态未知、不可信或与目标包不同");
+        switch (current.extensionPackage) {
+        case ApoPnpPackageObservation::Unknown:
+            return fail(L"Extension 包状态无法读取；请先检查 Driver Store 枚举错误和系统权限");
+        case ApoPnpPackageObservation::Untrusted:
+            return fail(L"Driver Store 中发现同名 Extension INF，但其目录签名或包信任校验失败");
+        case ApoPnpPackageObservation::Different:
+            return fail(L"Driver Store 中发现可信 Extension 包，但 INF/CAT 哈希与本次目标包不同");
+        default:
+            return fail(L"Extension 包观测状态无效");
+        }
     }
     if (current.componentPackage != ApoPnpPackageObservation::Missing &&
         current.componentPackage != ApoPnpPackageObservation::ExactTrusted) {
-        return fail(L"APO 组件包状态未知、不可信或与目标包不同");
+        switch (current.componentPackage) {
+        case ApoPnpPackageObservation::Unknown:
+            return fail(L"APO 组件包状态无法读取；请先检查 Driver Store 枚举错误和系统权限");
+        case ApoPnpPackageObservation::Untrusted:
+            return fail(L"Driver Store 中发现同名 APO 组件 INF，但其目录签名或包信任校验失败");
+        case ApoPnpPackageObservation::Different:
+            return fail(L"Driver Store 中发现可信 APO 组件包，但 INF/CAT 哈希与本次目标包不同");
+        default:
+            return fail(L"APO 组件包观测状态无效");
+        }
     }
     if ((current.extensionPackage == ApoPnpPackageObservation::ExactTrusted &&
             !SamePackageIdentity(current.observedExtensionPackage,
@@ -988,7 +1021,8 @@ ApoPnpProvisionRecoveryPlan PlanApoPnpProvisionRecovery(
 
     if (after) {
         return operation.state == ApoPnpProvisionOperationState::Planned ||
-                operation.state == ApoPnpProvisionOperationState::IntentDurable
+                operation.state == ApoPnpProvisionOperationState::IntentDurable ||
+                operation.state == ApoPnpProvisionOperationState::AwaitingReboot
             ? result(ApoPnpProvisionRecoveryAction::RecordAppliedAfterCrash,
                 L"新快照已确认操作目标状态")
             : result(ApoPnpProvisionRecoveryAction::Conflict,
@@ -999,7 +1033,16 @@ ApoPnpProvisionRecoveryPlan PlanApoPnpProvisionRecovery(
             return result(ApoPnpProvisionRecoveryAction::Execute,
                 L"当前状态符合下一步操作的前置条件");
         }
+        if (operation.state == ApoPnpProvisionOperationState::AwaitingReboot) {
+            return result(ApoPnpProvisionRecoveryAction::AwaitingDevice,
+                L"Windows 已报告父设备安装需要重启；组件尚未就绪，等待重启和设备重新枚举");
+        }
         if (operation.state == ApoPnpProvisionOperationState::IntentDurable) {
+            if (operation.kind ==
+                    ApoPnpProvisionOperationKind::InstallParentExtension) {
+                return result(ApoPnpProvisionRecoveryAction::Conflict,
+                    L"父设备 Extension 安装意图已持久化但组件状态未变化；上次 API 调用结果可能未知，为避免重复重装基础驱动，已禁止自动重放");
+            }
             return result(ApoPnpProvisionRecoveryAction::RetryAfterCrash,
                 L"上次中断前已持久化意图，当前仍为操作前状态");
         }
@@ -1026,9 +1069,43 @@ bool BeginApoPnpProvisionOperation(ApoPnpProvisionJournal* journal,
         return false;
     }
     auto updated = *journal;
+    updated.schemaVersion = 4;
     updated.operations[operationIndex].state =
         ApoPnpProvisionOperationState::IntentDurable;
     updated.phase = ApoPnpProvisionPhase::Applying;
+    if (!IncrementRevision(&updated, errorMessage) ||
+        !ValidateApoPnpProvisionJournal(updated, errorMessage)) {
+        return false;
+    }
+    *journal = std::move(updated);
+    return true;
+}
+
+bool MarkApoPnpProvisionOperationAwaitingReboot(
+    ApoPnpProvisionJournal* journal,
+    std::size_t operationIndex,
+    std::wstring* errorMessage) {
+    if (errorMessage != nullptr) errorMessage->clear();
+    if (journal == nullptr || !ValidateApoPnpProvisionJournal(*journal,
+            errorMessage)) {
+        if (journal == nullptr) SetError(errorMessage, L"PnP 事务日志为空");
+        return false;
+    }
+    if (operationIndex >= journal->operations.size() ||
+        operationIndex != FirstIncompleteOperation(*journal) ||
+        journal->phase != ApoPnpProvisionPhase::Applying ||
+        journal->operations[operationIndex].kind !=
+            ApoPnpProvisionOperationKind::InstallParentExtension ||
+        journal->operations[operationIndex].state !=
+            ApoPnpProvisionOperationState::IntentDurable) {
+        SetError(errorMessage,
+            L"只有处于持久化意图状态的父设备安装操作才能记录等待重启");
+        return false;
+    }
+    auto updated = *journal;
+    updated.schemaVersion = 4;
+    updated.operations[operationIndex].state =
+        ApoPnpProvisionOperationState::AwaitingReboot;
     if (!IncrementRevision(&updated, errorMessage) ||
         !ValidateApoPnpProvisionJournal(updated, errorMessage)) {
         return false;
@@ -1055,6 +1132,7 @@ bool CompleteApoPnpProvisionOperation(ApoPnpProvisionJournal* journal,
         return false;
     }
     auto updated = *journal;
+    updated.schemaVersion = 4;
     updated.operations[operationIndex].state = ApoPnpProvisionOperationState::Applied;
     if (!IncrementRevision(&updated, errorMessage)) return false;
     if (FirstIncompleteOperation(updated) == updated.operations.size()) {
@@ -1078,13 +1156,16 @@ bool RecordApoPnpProvisionOperationRecovered(ApoPnpProvisionJournal* journal,
         (journal->operations[operationIndex].state !=
                 ApoPnpProvisionOperationState::Planned &&
             journal->operations[operationIndex].state !=
-                ApoPnpProvisionOperationState::IntentDurable) ||
+                ApoPnpProvisionOperationState::IntentDurable &&
+            journal->operations[operationIndex].state !=
+                ApoPnpProvisionOperationState::AwaitingReboot) ||
         PlanApoPnpProvisionRecovery(*journal, operationIndex, current).action !=
             ApoPnpProvisionRecoveryAction::RecordAppliedAfterCrash) {
         SetError(errorMessage, L"只有新快照已确认目标状态时才能记录恢复完成");
         return false;
     }
     auto updated = *journal;
+    updated.schemaVersion = 4;
     updated.operations[operationIndex].state = ApoPnpProvisionOperationState::Applied;
     if (!IncrementRevision(&updated, errorMessage)) return false;
     if (FirstIncompleteOperation(updated) == updated.operations.size()) {
@@ -1113,6 +1194,7 @@ bool MarkApoPnpProvisionConflict(ApoPnpProvisionJournal* journal,
         return false;
     }
     auto updated = *journal;
+    updated.schemaVersion = 4;
     updated.operations[operationIndex].state = ApoPnpProvisionOperationState::Conflict;
     updated.phase = ApoPnpProvisionPhase::Conflict;
     updated.lastError = std::move(reason);
@@ -1170,8 +1252,13 @@ bool SaveApoPnpProvisionJournal(const std::wstring& path,
         }
     }
 
+    ApoPnpProvisionJournal serializedJournal = journal;
+    serializedJournal.schemaVersion = 4;
+    if (!ValidateApoPnpProvisionJournal(serializedJournal, errorMessage)) {
+        return false;
+    }
     std::vector<std::uint8_t> payload;
-    if (!SerializePayload(journal, &payload) || payload.size() > kMaxJournalSize ||
+    if (!SerializePayload(serializedJournal, &payload) || payload.size() > kMaxJournalSize ||
         payload.size() > (std::numeric_limits<std::uint32_t>::max)()) {
         SetError(errorMessage, L"PnP 事务日志内容超出格式限制");
         return false;
@@ -1188,7 +1275,7 @@ bool SaveApoPnpProvisionJournal(const std::wstring& path,
     DWORD createError = ERROR_SUCCESS;
     std::wstring temporaryPath;
     for (unsigned int attempt = 0; attempt < 16; ++attempt) {
-        temporaryPath = path + L".tmp." + std::to_wstring(journal.revision) + L"." +
+        temporaryPath = path + L".tmp." + std::to_wstring(serializedJournal.revision) + L"." +
             std::to_wstring(GetCurrentProcessId()) + L"." +
             std::to_wstring(GetTickCount64()) + L"." + std::to_wstring(attempt);
         if (!ValidString(temporaryPath, false)) {
@@ -1261,7 +1348,11 @@ bool LoadApoPnpProvisionJournal(const std::wstring& path,
             Win32ErrorText(GetLastError()));
         return false;
     }
-    if (!std::equal(kFileMagic.begin(), kFileMagic.end(), fileBytes.begin())) {
+    const bool currentMagic = std::equal(kFileMagic.begin(), kFileMagic.end(),
+        fileBytes.begin());
+    const bool legacyMagic = std::equal(kLegacyFileMagic.begin(),
+        kLegacyFileMagic.end(), fileBytes.begin());
+    if (!currentMagic && !legacyMagic) {
         SetError(errorMessage, L"PnP 事务日志文件标识无效");
         return false;
     }
@@ -1271,7 +1362,9 @@ bool LoadApoPnpProvisionJournal(const std::wstring& path,
     std::uint32_t payloadSize = 0;
     std::uint32_t expectedCrc = 0;
     if (!header.GetU32(&version) || !header.GetU32(&payloadSize) ||
-        !header.GetU32(&expectedCrc) || version != kFileVersion ||
+        !header.GetU32(&expectedCrc) ||
+        (currentMagic && version != kFileVersion) ||
+        (legacyMagic && version != kLegacyFileVersion) ||
         payloadSize != header.remaining()) {
         SetError(errorMessage, L"PnP 事务日志版本或长度字段无效");
         return false;
@@ -1287,6 +1380,18 @@ bool LoadApoPnpProvisionJournal(const std::wstring& path,
         if (errorMessage == nullptr || errorMessage->empty()) {
             SetError(errorMessage, L"PnP 事务日志内容无效");
         }
+        return false;
+    }
+    if (legacyMagic) {
+        if (decoded.schemaVersion != 3) {
+            SetError(errorMessage, L"旧版 PnP 事务日志的 schema 版本无效");
+            return false;
+        }
+        // The v4 payload has the same field layout. Upgrade in memory so any
+        // subsequent write uses the new non-replayable parent-install state.
+        decoded.schemaVersion = 4;
+    } else if (decoded.schemaVersion != 4) {
+        SetError(errorMessage, L"PnP 事务日志文件与 payload schema 版本不匹配");
         return false;
     }
     *journal = std::move(decoded);
@@ -1318,6 +1423,7 @@ const wchar_t* ToString(ApoPnpProvisionOperationState state) noexcept {
     case ApoPnpProvisionOperationState::IntentDurable: return L"IntentDurable";
     case ApoPnpProvisionOperationState::Applied: return L"Applied";
     case ApoPnpProvisionOperationState::Conflict: return L"Conflict";
+    case ApoPnpProvisionOperationState::AwaitingReboot: return L"AwaitingReboot";
     }
     return L"Unknown";
 }

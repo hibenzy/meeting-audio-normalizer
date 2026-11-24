@@ -685,3 +685,12 @@ ctest --test-dir build-vs -C Release --output-on-failure
 11. **实现完成门槛与交付。** 安装管理器、选择器、恢复器和实时增益须使用同一组件事务身份与设备匹配结果；由测试覆盖 INF 选择、冲突、重复执行、中断恢复、驱动更新、endpoint GUID 变化、多设备引用计数和恢复 CAS。完成源码批次后运行 `graphify update .`、Debug/Release 构建、全量 CTest、Release self-test、`git diff --check`；只提交任务相关源文件/文档，显式推送 GitHub 分支并记录 SHA。生产发布仍需正式驱动包签名与受支持硬件列表；本地 TEST_ONLY 签名不能替代该门槛。
 
 **停止与判定规则。** 自动化授权允许在 `.14`/`.100` 操作窗口、触发已计划的 UAC 并收集证据；不允许因脚本超时、任务“就绪”、GUI 不可见或设备暂时离线就假定已完成。遇到任何未知状态，保存当前 journal、ETL、事件和 SetupAPI 日志，不执行第二次系统写入；用独立只读回读判定 PASS/FAIL/INCONCLUSIVE。若必须重启，先验证恢复路径和待重启阶段，再执行本事务所需的最小重启并在上线后核对设备与 journal。任何失败都先恢复当前事务，不操作另一台机器。
+
+#### C2-3 执行记录：PnP 重启结果与防重放门禁（2026-11-25）
+
+- 将 PnP journal 升级到 v4，同时保留对旧 v3 文件的读取并在新写入时迁移。新增 `AwaitingReboot` 状态；`DiInstallDevice` 现在传入 `NeedReboot` 输出，不再让 Windows 隐式弹出不可观测的重启对话框。
+- Windows 明确要求重启时，管理器先持久化等待状态，再重新读取组件状态。`--resume` 只核验设备重新枚举后的状态；在组件未出现时不会再次重装当前基础驱动。若旧版 `IntentDurable` 父设备操作仍是写前状态，也禁止自动重放并将事务转为明确冲突，避免再次进入无进展循环。
+- 把预检错误拆分为 Driver Store 不可读、同名包不可信、可信包哈希不同等情况，替代原来“未知、不可信或不同”合并提示。设备操作仍使用按所选父 devnode 的 `DiInstallDevice`；没有改为影响所有匹配设备的 `DiInstallDriver`。
+- `.14` 新只读基线：XinYi Stereo 及当前列出的 Intel Display Audio、Realtek、USB、DroidCam、AudioRelay 设备均为 PnP `OK`；Driver Store 中没有本产品 Extension/APO INF 候选包。该读回发生于新安装之前，不能证明 APO 已安装或运行。
+
+**验证：** Visual Studio 18 2026 x64 Debug/Release 全量构建成功；两种配置的 CTest 均 `22/22` 通过，包含旧 v3 journal 读取并迁移到 v4 的回归用例、重启状态持久化、重启后状态读回和禁止父驱动自动重放。Release CLI `self-test` 通过，`git diff --check` 通过；本批源码完成后已运行 `graphify update .`。TEST_ONLY 包签名与设备级安装仍待执行。

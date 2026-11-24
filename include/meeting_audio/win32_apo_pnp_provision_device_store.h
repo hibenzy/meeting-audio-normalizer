@@ -74,6 +74,7 @@ public:
     bool ApplyIfExpected(const ApoPnpProvisionJournal& journal,
         const ApoPnpProvisionSnapshot& expected,
         const ApoPnpProvisionOperation& operation,
+        bool* rebootRequired,
         std::wstring* errorMessage) override;
 
 private:

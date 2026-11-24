@@ -271,7 +271,9 @@ public:
 
     bool ApplyIfExpected(const ApoPnpProvisionJournal&,
         const ApoPnpProvisionSnapshot&, const ApoPnpProvisionOperation&,
+        bool* rebootRequired,
         std::wstring* errorMessage) override {
+        if (rebootRequired != nullptr) *rebootRequired = false;
         if (errorMessage != nullptr) *errorMessage = L"already-ready PnP store must not apply";
         return false;
     }

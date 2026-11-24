@@ -534,7 +534,9 @@ template <typename CaptureFunction>
 bool InstallCurrentParentDriver(const ApoPnpProvisionJournal& journal,
     const ApoPnpProvisionSnapshot& expected,
     CaptureFunction&& capture,
+    bool* rebootRequired,
     std::wstring* errorMessage) {
+    if (rebootRequired != nullptr) *rebootRequired = false;
     DeviceInfoSet set(SetupDiGetClassDevsW(nullptr, nullptr, nullptr,
         DIGCF_ALLCLASSES | DIGCF_PRESENT));
     if (set.get() == INVALID_HANDLE_VALUE) {
@@ -673,12 +675,14 @@ bool InstallCurrentParentDriver(const ApoPnpProvisionJournal& journal,
         }
         return false;
     }
+    BOOL needReboot = FALSE;
     if (!DiInstallDevice(nullptr, set.get(), &parentDevice,
-            &candidates.front(), 0, nullptr)) {
+            &candidates.front(), 0, &needReboot)) {
         SetError(errorMessage, L"按选定父设备重装当前基础驱动失败: " +
             Win32ErrorText(GetLastError()));
         return false;
     }
+    if (rebootRequired != nullptr) *rebootRequired = needReboot != FALSE;
     return true;
 }
 
@@ -951,8 +955,10 @@ bool Win32ApoPnpProvisionDeviceStore::ApplyIfExpected(
     const ApoPnpProvisionJournal& journal,
     const ApoPnpProvisionSnapshot& expected,
     const ApoPnpProvisionOperation& operation,
+    bool* rebootRequired,
     std::wstring* errorMessage) {
     if (errorMessage != nullptr) errorMessage->clear();
+    if (rebootRequired != nullptr) *rebootRequired = false;
     if (!SameTransactionIdentity(boundJournal_, journal) ||
         operation.state != ApoPnpProvisionOperationState::IntentDurable) {
         SetError(errorMessage, L"PnP 应用请求与绑定事务或持久化意图不一致。");
@@ -1000,7 +1006,7 @@ bool Win32ApoPnpProvisionDeviceStore::ApplyIfExpected(
         return InstallCurrentParentDriver(journal, expected,
             [this](ApoPnpProvisionSnapshot* snapshot, std::wstring* error) {
                 return Capture(snapshot, error);
-            }, errorMessage);
+            }, rebootRequired, errorMessage);
     default:
         SetError(errorMessage, L"未知的 PnP provisioning 操作。");
         return false;

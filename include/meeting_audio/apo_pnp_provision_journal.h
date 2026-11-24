@@ -20,10 +20,10 @@ enum class ApoPnpProvisionPhase : std::uint32_t {
 enum class ApoPnpProvisionOperationKind : std::uint32_t {
     StageExtensionPackage,
     StageComponentPackage,
-    // Semantic step only. A future adapter must use DiInstallDevice with the
-    // selected parent devnode and the exact base driver package captured in
-    // parentBaseDriverPackage. It must not ask Windows to choose a driver or
-    // install the extension package on all matching devices.
+    // Reapplies the exact current base driver through DiInstallDevice on the
+    // selected parent devnode so Windows can process its matching Extension
+    // INF. The adapter must not use a package-wide install across all matching
+    // devices and must preserve an explicit reboot-required result.
     InstallParentExtension,
 };
 
@@ -32,6 +32,7 @@ enum class ApoPnpProvisionOperationState : std::uint32_t {
     IntentDurable,
     Applied,
     Conflict,
+    AwaitingReboot,
 };
 
 enum class ApoPnpPackageObservation : std::uint32_t {
@@ -94,7 +95,7 @@ struct ApoPnpProvisionOperation {
 // parent. It records package identities before any package staging or parent
 // install operation is allowed to run.
 struct ApoPnpProvisionJournal {
-    std::uint32_t schemaVersion = 3;
+    std::uint32_t schemaVersion = 4;
     std::uint64_t revision = 1;
     std::wstring transactionId;
     std::wstring profile;
@@ -192,6 +193,14 @@ bool BeginApoPnpProvisionOperation(ApoPnpProvisionJournal* journal,
 bool CompleteApoPnpProvisionOperation(ApoPnpProvisionJournal* journal,
     std::size_t operationIndex,
     const ApoPnpProvisionSnapshot& current,
+    std::wstring* errorMessage = nullptr);
+
+// Records the selected-parent installer's explicit NeedReboot result. Once
+// persisted, a missing component can only wait for device re-enumeration; it
+// is never an automatic invitation to repeat DiInstallDevice.
+bool MarkApoPnpProvisionOperationAwaitingReboot(
+    ApoPnpProvisionJournal* journal,
+    std::size_t operationIndex,
     std::wstring* errorMessage = nullptr);
 
 bool RecordApoPnpProvisionOperationRecovered(ApoPnpProvisionJournal* journal,

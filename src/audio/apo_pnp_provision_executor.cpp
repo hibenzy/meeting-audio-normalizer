@@ -58,13 +58,41 @@ ApoPnpProvisionExecutionResult FinishAppliedOperation(
     return MakeResult(successStatus, L"PnP 状态已核对并记录完成");
 }
 
+ApoPnpProvisionExecutionResult PersistAwaitingReboot(
+    const std::wstring& journalPath,
+    ApoPnpProvisionJournal* journal,
+    std::size_t operationIndex) {
+    const ApoPnpProvisionJournal before = *journal;
+    std::wstring error;
+    if (!MarkApoPnpProvisionOperationAwaitingReboot(
+            journal, operationIndex, &error) ||
+        !SaveApoPnpProvisionJournal(journalPath, *journal, &error)) {
+        *journal = before;
+        return MakeResult(ApoPnpProvisionExecutionStatus::PersistenceFailure,
+            L"Windows 要求重启，但无法持久化等待重启状态；请保留当前事务并检查日志: " +
+                error);
+    }
+    return MakeResult(ApoPnpProvisionExecutionStatus::AwaitingDevice,
+        L"Windows 已报告父设备安装需要重启；重启并重新枚举后再用 --resume 核验，不会重复安装");
+}
+
 ApoPnpProvisionExecutionResult ResolveApplyOutcome(
     const std::wstring& journalPath,
     ApoPnpProvisionJournal* journal,
     std::size_t operationIndex,
     ApoPnpProvisionDeviceStore& deviceStore,
     bool applyReportedSuccess,
+    bool rebootRequired,
     const std::wstring& applyError) {
+    if (rebootRequired && operationIndex < journal->operations.size() &&
+        journal->operations[operationIndex].kind ==
+            ApoPnpProvisionOperationKind::InstallParentExtension) {
+        const auto persisted = PersistAwaitingReboot(
+            journalPath, journal, operationIndex);
+        if (persisted.status != ApoPnpProvisionExecutionStatus::AwaitingDevice) {
+            return persisted;
+        }
+    }
     ApoPnpProvisionSnapshot current;
     std::wstring captureError;
     if (!deviceStore.Capture(&current, &captureError)) {
@@ -87,6 +115,11 @@ ApoPnpProvisionExecutionResult ResolveApplyOutcome(
                 : L"PnP 操作未完成，持久化意图已保留: " + applyError);
     case ApoPnpProvisionRecoveryAction::Conflict:
     case ApoPnpProvisionRecoveryAction::ParentMismatch:
+        if (!applyError.empty()) {
+            return PersistConflict(journalPath, journal, operationIndex,
+                recovery.reason + L"。Windows 安装结果: " + applyError,
+                ApoPnpProvisionExecutionStatus::Conflict);
+        }
         return PersistConflict(journalPath, journal, operationIndex,
             recovery.reason, ApoPnpProvisionExecutionStatus::Conflict);
     case ApoPnpProvisionRecoveryAction::AwaitingDevice:
@@ -222,10 +255,11 @@ ApoPnpProvisionExecutionResult ExecuteNextApoPnpProvisionOperation(
     }
 
     const auto operation = journal->operations[operationIndex];
+    bool rebootRequired = false;
     const bool applyReportedSuccess = deviceStore.ApplyIfExpected(
-        *journal, current, operation, &error);
+        *journal, current, operation, &rebootRequired, &error);
     return ResolveApplyOutcome(journalPath, journal, operationIndex,
-        deviceStore, applyReportedSuccess, error);
+        deviceStore, applyReportedSuccess, rebootRequired, error);
 }
 
 }  // namespace meeting_audio

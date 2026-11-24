@@ -2,6 +2,7 @@
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -172,6 +173,70 @@ private:
     std::wstring corruptPath_;
 };
 
+void WriteU32Le(std::vector<char>* bytes, std::size_t offset,
+    std::uint32_t value) {
+    for (unsigned int index = 0; index < 4; ++index) {
+        (*bytes)[offset + index] = static_cast<char>((value >> (index * 8)) & 0xff);
+    }
+}
+
+std::uint32_t ComputeCrc32(const std::vector<char>& bytes,
+    std::size_t offset) {
+    std::uint32_t crc = 0xffffffff;
+    for (std::size_t index = offset; index < bytes.size(); ++index) {
+        crc ^= static_cast<std::uint8_t>(bytes[index]);
+        for (unsigned int bit = 0; bit < 8; ++bit) {
+            const std::uint32_t mask = 0u - (crc & 1u);
+            crc = (crc >> 1) ^ (0xedb88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+bool TestLegacyV3JournalMigration() {
+    using namespace meeting_audio;
+    auto current = MakeMissingSnapshot();
+    ApoPnpProvisionJournal journal;
+    JournalFiles files;
+    if (!Expect(MakeJournal(current, &journal) &&
+            SaveApoPnpProvisionJournal(files.Path(), journal),
+            "write a v4 journal for legacy migration fixture")) return false;
+
+    std::ifstream input(std::filesystem::path(files.Path()), std::ios::binary);
+    std::vector<char> bytes((std::istreambuf_iterator<char>(input)),
+        std::istreambuf_iterator<char>());
+    input.close();
+    if (!Expect(bytes.size() > 24, "migration fixture contains a payload")) return false;
+    const char legacyMagic[] = {'M', 'A', 'N', 'A', 'P', 'N', 'P', '3'};
+    std::copy(std::begin(legacyMagic), std::end(legacyMagic), bytes.begin());
+    WriteU32Le(&bytes, 8, 3);
+    WriteU32Le(&bytes, 20, 3);
+    WriteU32Le(&bytes, 16, ComputeCrc32(bytes, 20));
+    std::ofstream legacyOutput(std::filesystem::path(files.Path()),
+        std::ios::binary | std::ios::trunc);
+    legacyOutput.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    legacyOutput.close();
+    if (!Expect(legacyOutput.good(), "write the v3-format journal fixture")) return false;
+
+    ApoPnpProvisionJournal loaded;
+    std::wstring error;
+    if (!Expect(LoadApoPnpProvisionJournal(files.Path(), &loaded, &error) &&
+            loaded.schemaVersion == 4,
+            "legacy v3 journal loads and upgrades in memory to schema v4")) return false;
+    const bool began = BeginApoPnpProvisionOperation(&loaded, 0, current, &error);
+    const bool saved = began && SaveApoPnpProvisionJournal(
+        files.Path(), loaded, &error);
+    if (!saved) std::wcerr << L"Migration save detail: " << error << L'\n';
+    if (!Expect(saved,
+            "a migrated legacy journal can persist its next v4 revision")) return false;
+
+    std::ifstream migratedInput(std::filesystem::path(files.Path()), std::ios::binary);
+    std::vector<char> migrated((std::istreambuf_iterator<char>(migratedInput)),
+        std::istreambuf_iterator<char>());
+    return Expect(migrated.size() > 8 && migrated[7] == '4',
+        "saving a migrated journal writes the v4 file identifier");
+}
+
 bool TestOrderedProvisioningAndCrashRecovery() {
     using namespace meeting_audio;
     auto current = MakeMissingSnapshot();
@@ -208,6 +273,11 @@ bool TestOrderedProvisioningAndCrashRecovery() {
             "parent installation follows both trusted packages")) return false;
     if (!Expect(BeginApoPnpProvisionOperation(&journal, 2, current),
             "persist intent state before parent installation")) return false;
+    if (!Expect(PlanApoPnpProvisionRecovery(journal, 2, current).action ==
+            ApoPnpProvisionRecoveryAction::Conflict,
+            "a parent install with no observed change must never be replayed automatically")) {
+        return false;
+    }
     current.component = ApoPnpComponentObservation::ExactReady;
     if (!Expect(CompleteApoPnpProvisionOperation(&journal, 2, current),
             "parent install completes only after exact component readback")) return false;
@@ -496,6 +566,7 @@ int RunTests() {
     failures += TestConflictAndTargetValidation() ? 0 : 1;
     failures += TestSelectedTargetsGroupByAudioParent() ? 0 : 1;
     failures += TestPersistenceChecksumAndRevision() ? 0 : 1;
+    failures += TestLegacyV3JournalMigration() ? 0 : 1;
     if (failures == 0) std::cout << "All APO PnP provisioning journal tests passed.\n";
     return failures == 0 ? 0 : 1;
 }

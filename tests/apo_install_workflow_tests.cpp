@@ -133,7 +133,9 @@ public:
     bool ApplyIfExpected(const ApoPnpProvisionJournal& journal,
         const ApoPnpProvisionSnapshot& expected,
         const ApoPnpProvisionOperation& operation,
+        bool* rebootRequired,
         std::wstring* errorMessage) override {
+        if (rebootRequired != nullptr) *rebootRequired = false;
         ++applyCalls;
         ApoPnpProvisionJournal durable;
         std::wstring loadError;

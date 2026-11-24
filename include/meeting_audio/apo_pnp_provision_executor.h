@@ -26,6 +26,8 @@ public:
     virtual bool ApplyIfExpected(const ApoPnpProvisionJournal& journal,
         const ApoPnpProvisionSnapshot& expected,
         const ApoPnpProvisionOperation& operation,
+        // Set only when the PnP API explicitly requires a system restart.
+        bool* rebootRequired,
         std::wstring* errorMessage) = 0;
 };
 
