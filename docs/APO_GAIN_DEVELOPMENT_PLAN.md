@@ -1,6 +1,6 @@
 # 会话音量到顶后的 APO 增益与播放设备选择
 
-**当前进度（2026-11-25，方案已记录、尚未实施）**　APO 控制、设备选择、逐端点恢复与多会话音量调度已有离线实现，分析基线为 `codex/apo-device-gain-plan` / `e8bc8f3b6a82c7a200a697c517bd5732cb77b7ca`。`.14` 的两个产品驱动包均已暂存，但父事务 `{999B70E5-0D17-41A9-BCB3-0D8C26B7FD47}` 仍停在父设备操作；最新完整 SetupAPI 安装区段只显示蓝牙基础驱动重装，未发现本产品 Extension 配置或子组件创建。端点 GUID 重绑定修复不能补足该安装环节，最近一次相关 Release 测试 7/7 通过不代表实机激活成功。用户选择下一阶段优先评估传统全局注册，并纳入用户主动选择的兼容模式；本轮只保存方案，不实施、不续办旧事务。当前执行入口见[传统注册评估与推进计划](#apo-global-registration-plan-20261125)。`.14` 的 AudioDG 加载、实际增益及完整恢复仍未通过；Win11 只有兼容设计/静态检查，没有实机验收。
+**当前进度（2026-11-25，C1 完成，C2 进行中）**　APO 控制、设备选择、逐端点恢复与多会话音量调度已有离线实现，分支为 `codex/apo-device-gain-plan`，计划基线为 `e8bc8f3b6a82c7a200a697c517bd5732cb77b7ca`。`.14` 的父事务 `{999B70E5-0D17-41A9-BCB3-0D8C26B7FD47}` 仍保留在 `Applying`，最新 SetupAPI 区段只显示蓝牙基础驱动重装，没有本产品 Extension 配置或子组件创建；旧日志未更改、未续办。C1 已重新采集设备/音量基线，导出核验并正常移除无设备引用的两个旧测试驱动包。现在开始实现传统全局注册的独立事务；实机 AudioDG 加载、实际增益和完整恢复仍未通过。Win11 只有兼容设计/静态检查，没有实机验收。执行方案与 C1 证据见[传统注册推进计划](#apo-global-registration-plan-20261125)及其 C1 执行记录。
 
 **阅读顺序。** 下文原组件化设计和按日期排列的实施记录保留用于追溯；涉及下一步执行顺序时，以文末 2026-11-25 传统注册评估计划为准。旧记录中的 `--resume` 命令及临时目录不是当前执行指令。
 
@@ -537,3 +537,24 @@ ctest --test-dir build-vs -C Release --output-on-failure
 后续每个阶段在本文件记录实际命令、制品身份、报告位置、通过条件和剩余限制。旧组件化方案保留为独立研究方向；重新启用前必须补齐 Extension 实际应用证据、持久重启结果与无进展重试限制。当前优先完成传统路径的真实闭环，不把新方案视为已修复或已部署。
 
 **本次交付范围：** 保存上述分析和开发规格，修正顶部状态与历史续办提示。所有新增实现、驱动包处理、签名变更、注册表/设备写入、音频服务刷新、重启和实机测试均未在本次文档工作中执行。
+
+#### C1 执行记录（2026-11-25）
+
+本次 C1 通过当前目标分支的只读检查和一次性、非强制的旧包清理完成；传统 APO 全局注册、端点 FxProperties、音频策略、音量与服务均未写入或变更。
+
+| 核对项 | 采集结果 |
+| --- | --- |
+| 主机 | `.14`，Windows 10 企业版 LTSC x64，build 19044；本轮采集时间约 `2026-11-25 02:52–02:58 +08:00` |
+| 运行状态 | `AudioEndpointBuilder` 与 `Audiosrv` 均为 Running；当前 XinYi Stereo A2DP 端点 `SWD\\MMDEVAPI\\{0.0.0.00000000}.{8DF32C08-20EB-4C49-BACA-64C1A9102CB7}` 状态 OK，别名 P12、活动、立体声 44.1 kHz IEEE float |
+| 默认音量基线 | Console、Multimedia、Communications 三种角色各为 `0.580000`、未静音；本轮没有改系统端点音量、静音或默认设备 |
+| XinYi 效果链 | 7 项 FxProperties，分类 `READY_FOR_PACKAGE`，未引用产品 EFX；当前无本产品 SoftwareComponent 实例 |
+| 全局注册/策略 | 传统 `{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}` 与组件化 `{5942E524-E2ED-4EAB-A5B7-9B2587240838}` 的 COM 键均不存在；`DisableProtectedAudioDG` 已是 DWORD 1，沿用既有值 |
+| 旧父事务 | `pnp-999B70E5-0D17-41A9-BCB3-0D8C26B7FD47.apo-journal` 3652 字节，时间仍为 `2026-11-25 00:48:42`，SHA-256 `6A9F398B717EFD4952C735CDC4B540613C3972CE4D6B0ACEB8B6F88FEF1F5ABF`；未修改或续办 |
+| 旧测试包 | `oem96.inf` Extension 和 `oem97.inf` SoftwareComponent 均先导出、核验后逐个正常删除。PnPUtil 在 XinYi、Realtek/Intel 音频和断开设备中均未发现已绑定引用；两个产品 INF 不再列于 Driver Store |
+| 导出制品 | 远端 `D:\\TEMP\\MNA-APO-C1-20261125\\oem96`、`oem97`；两个 CAT 签名为 Valid，INF/CAT/DLL SHA-256 与本地同一 TEST_ONLY 包一致。未以 INF 文件自身 Authenticode 状态替代 catalog 签名验证 |
+| 设备基线报告 | 远端 `baseline-after-package-removal.json`，45,056 字节、SHA-256 `5ADB108925BEE3B96B48B4CC796031DB076DD0226EA1099DF3062D61FEAA08EE`；删除前后报告哈希相同，设备状态未改变 |
+| 重启门槛 | CBS 与 Windows Update 的重启标记均不存在；`PendingFileRenameOperations` 有 6 项 Chrome 临时升级路径，没有 MNA/APO、音频驱动或 `oem96/oem97` 项。未请求或执行重启 |
+
+本次 Driver Store 清理只使用 `pnputil /delete-driver oem97.inf` 和 `pnputil /delete-driver oem96.inf`，没有 `/force` 或 `/uninstall`；两条命令均报告成功。候选包只匹配设备但未处于已安装状态，因此移除后 OEM 音频扩展和 XinYi 仍保持原状。原父事务和四个相关历史事务均保留在受保护目录，不表示这些事务已经恢复。
+
+**C1 判定：PASS。** 当前 Win10 19044 设备基线、旧事务和包身份均已留证，旧包无已安装引用并已安全移除，没有产品相关待重启操作。下一阶段从当前代码提交 `07604df5b8920e40036b91930a055f559452357c` 开始；实现阶段不得把本记录误读成传统注册、AudioDG 加载或增益验收结果。
