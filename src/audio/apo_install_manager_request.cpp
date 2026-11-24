@@ -74,6 +74,22 @@ bool ParseApoInstallManagerRequest(
             }
             parsed.endpointGuids.push_back(std::move(canonical));
         }
+    } else if (SameName(arguments.front(), L"--install-global")) {
+        if ((arguments.size() != 2 && arguments.size() != 3) ||
+            (arguments.size() == 3 &&
+                !SameName(arguments[2], L"--allow-unprotected-audio"))) {
+            SetError(errorMessage,
+                L"--install-global 需要一个播放端点 GUID，可选 --allow-unprotected-audio");
+            return false;
+        }
+        parsed.action = ApoInstallManagerAction::InstallGlobalEndpoint;
+        parsed.endpointGuids.reserve(1);
+        if (!ParseCanonicalGuid(arguments[1], &parsed.endpointGuids.emplace_back())) {
+            parsed.endpointGuids.clear();
+            SetError(errorMessage, L"--install-global 参数必须是带大括号的端点 GUID");
+            return false;
+        }
+        parsed.allowUnprotectedAudio = arguments.size() == 3;
     } else if (SameName(arguments.front(), L"--resume")) {
         if (arguments.size() != 2) {
             SetError(errorMessage, L"--resume 只接受一个父事务 GUID");
@@ -117,7 +133,7 @@ bool ParseApoInstallManagerRequest(
         }
     } else {
         SetError(errorMessage,
-            L"只支持 --install、--resume、--restore 或 --resume-restore 请求");
+            L"只支持 --install、--install-global、--resume、--restore 或 --resume-restore 请求");
         return false;
     }
 

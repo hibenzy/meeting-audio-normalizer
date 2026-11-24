@@ -99,6 +99,7 @@ target_link_libraries(meeting_tone_source PRIVATE
 add_library(meeting_audio_system_gain STATIC
     src/audio/apo_component_parent_plan.cpp
     src/audio/apo_component_preflight.cpp
+    src/audio/apo_global_install_journal.cpp
     src/audio/apo_install_journal.cpp
     src/audio/apo_install_journal_executor.cpp
     src/audio/apo_install_manager_journal.cpp
@@ -466,6 +467,18 @@ if(BUILD_TESTING)
     endif()
 
     add_test(NAME apo_install_manager_request_tests COMMAND apo_install_manager_request_tests)
+
+    add_executable(apo_global_install_journal_tests
+        tests/apo_global_install_journal_tests.cpp
+    )
+
+    target_link_libraries(apo_global_install_journal_tests PRIVATE meeting_audio_system_gain)
+
+    if(MSVC)
+        target_compile_options(apo_global_install_journal_tests PRIVATE /W4 /permissive- /EHsc /utf-8)
+    endif()
+
+    add_test(NAME apo_global_install_journal_tests COMMAND apo_global_install_journal_tests)
 
     find_program(POWERSHELL_EXECUTABLE NAMES pwsh powershell)
     if(POWERSHELL_EXECUTABLE)

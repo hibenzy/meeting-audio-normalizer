@@ -879,6 +879,10 @@ ManagerResult RunRequest(const ApoInstallManagerRequest& request) {
     if (request.action == ApoInstallManagerAction::InstallSelectedEndpoints) {
         return RunInstallRequest(request);
     }
+    if (request.action == ApoInstallManagerAction::InstallGlobalEndpoint) {
+        return {kExitBlocked,
+            L"传统全局 APO 安装路径尚未完成离线事务验证；没有修改设备。"};
+    }
     if (request.action == ApoInstallManagerAction::ResumeTransaction) {
         return RunResumeRequest(request);
     }
@@ -911,7 +915,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     std::wstring error;
     if (!ParseApoInstallManagerRequest(arguments, &request, &error)) {
         MessageBoxW(nullptr,
-            (error + L"\n\n支持的请求：--install {endpoint-guid} [...]、--resume {transaction-guid}、--restore {endpoint-guid} 或 --resume-restore {restore-guid}")
+            (error + L"\n\n支持的请求：--install {endpoint-guid} [...]、--install-global {endpoint-guid} [--allow-unprotected-audio]、--resume {transaction-guid}、--restore {endpoint-guid} 或 --resume-restore {restore-guid}")
                 .c_str(),
             L"APO 安装管理器请求无效",
             MB_OK | MB_ICONERROR | MB_SETFOREGROUND);

@@ -9,6 +9,7 @@ namespace meeting_audio {
 
 enum class ApoInstallManagerAction {
     InstallSelectedEndpoints,
+    InstallGlobalEndpoint,
     ResumeTransaction,
     RestoreSelectedEndpoints,
     ResumeRestoreTransaction,
@@ -19,6 +20,7 @@ struct ApoInstallManagerRequest {
         ApoInstallManagerAction::InstallSelectedEndpoints;
     std::vector<std::wstring> endpointGuids;
     std::wstring transactionId;
+    bool allowUnprotectedAudio = false;
 };
 
 // Accepts only endpoint GUIDs or one transaction GUID. The protocol never

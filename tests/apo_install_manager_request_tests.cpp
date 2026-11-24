@@ -32,6 +32,39 @@ int main() {
             request.endpointGuids.front() == L"{01234567-89AB-CDEF-0123-456789ABCDEF}",
         "install requests accept and canonicalize endpoint GUIDs");
 
+    const std::vector<std::wstring_view> installGlobalArguments{
+        L"--install-global", L"{01234567-89ab-cdef-0123-456789abcdef}"};
+    failures += !Expect(ParseApoInstallManagerRequest(
+            installGlobalArguments, &request, &error) &&
+            request.action == ApoInstallManagerAction::InstallGlobalEndpoint &&
+            request.endpointGuids.size() == 1 &&
+            request.endpointGuids.front() == L"{01234567-89AB-CDEF-0123-456789ABCDEF}" &&
+            !request.allowUnprotectedAudio,
+        "global install accepts one canonical endpoint GUID with protected audio unchanged");
+
+    const std::vector<std::wstring_view> installGlobalCompatibilityArguments{
+        L"--install-global", L"{01234567-89AB-CDEF-0123-456789ABCDEF}",
+        L"--allow-unprotected-audio"};
+    failures += !Expect(ParseApoInstallManagerRequest(
+            installGlobalCompatibilityArguments, &request, &error) &&
+            request.action == ApoInstallManagerAction::InstallGlobalEndpoint &&
+            request.endpointGuids.size() == 1 && request.allowUnprotectedAudio,
+        "global install requires an explicit opt-in for the machine-wide compatibility setting");
+
+    const std::vector<std::wstring_view> invalidGlobalFlagArguments{
+        L"--install-global", L"{01234567-89AB-CDEF-0123-456789ABCDEF}",
+        L"--force"};
+    failures += !Expect(!ParseApoInstallManagerRequest(
+            invalidGlobalFlagArguments, &request, &error),
+        "global install rejects unknown flags");
+
+    const std::vector<std::wstring_view> extraGlobalArguments{
+        L"--install-global", L"{01234567-89AB-CDEF-0123-456789ABCDEF}",
+        L"--allow-unprotected-audio", L"extra"};
+    failures += !Expect(!ParseApoInstallManagerRequest(
+            extraGlobalArguments, &request, &error),
+        "global install rejects extra arguments");
+
     const std::vector<std::wstring_view> resumeArguments{
         L"--resume", L"{AAAAAAAA-1111-2222-3333-444444444444}"};
     failures += !Expect(ParseApoInstallManagerRequest(
@@ -110,7 +143,7 @@ int main() {
     const std::vector<std::wstring_view> unknownArguments{L"--execute-anything"};
     failures += !Expect(!ParseApoInstallManagerRequest(
             unknownArguments, &request, &error),
-        "only the fixed install, resume, and restore actions are accepted");
+        "only the fixed install, global-install, resume, and restore actions are accepted");
 
     if (failures == 0) std::cout << "All APO install-manager request tests passed.\n";
     return failures == 0 ? 0 : 1;
