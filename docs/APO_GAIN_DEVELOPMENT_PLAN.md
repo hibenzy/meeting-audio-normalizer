@@ -1,6 +1,6 @@
 # 会话音量到顶后的 APO 增益与播放设备选择
 
-**当前进度（2026-11-25：全局注册路径已恢复；运行时未通过；转向组件化 APO）**　分支为 `codex/apo-device-gain-plan`，计划基线为 `e8bc8f3b6a82c7a200a697c517bd5732cb77b7ca`。`.14` XinYi Stereo A2DP 上的传统全局 TEST_ONLY 注册没有观察到 AudioDG 加载本产品 DLL；该全局安装事务现已完成精确恢复，设备 PnP 为 `OK`，音频服务运行。Win10 1809 起官方 APO 部署采用组件化音频驱动模型：APO 注册属于与音频设备关联的 PnP 子设备，不允许把一个全局 APO 注册共享给不同驱动。当前直接写 COM/AudioEngine 全局注册和端点 EFX 的实验路径不符合该受支持的部署模型；这是未加载现象的架构层强推断，不是已证实的单一 HRESULT 根因。不要重试全局注册。`.14` 不验收，`.100` 暂不开始；旧组件化事务仍留存并需先只读检查。恢复缺陷修复 `08c31f8079074599de1efe4f4143fd8132fd1f0f` 已推送 GitHub。Debug/Release 全量 CTest 各 22/22，Release CLI self-test 通过。最新恢复读回与下一步组件化安装执行单见文末 2026-11-25 记录。Win11 采用兼容的驱动包设置进行静态检查，因无 Win11 测试机，不得标记实机验收。
+**当前进度（2026-11-25：全局注册已恢复；组件化 TEST_ONLY 包已签名并送达；设备安装待执行）**　分支为 `codex/apo-device-gain-plan`，计划基线为 `e8bc8f3b6a82c7a200a697c517bd5732cb77b7ca`。`.14` XinYi Stereo A2DP 上的传统全局 TEST_ONLY 注册没有观察到 AudioDG 加载本产品 DLL；该全局安装事务现已完成精确恢复，设备 PnP 为 `OK`，音频服务运行。Win10 1809 起官方 APO 部署采用组件化音频驱动模型：APO 注册属于与音频设备关联的 PnP 子设备，不允许把一个全局 APO 注册共享给不同驱动。当前直接写 COM/AudioEngine 全局注册和端点 EFX 的实验路径不符合该受支持的部署模型；这是未加载现象的架构层强推断，不是已证实的单一 HRESULT 根因。不要重试全局注册。最新修复提交 `e779b2c` 已推送；组件包离线检查、TEST_ONLY 签名及向 `.14` 的传输已完成，设备安装与运行时验收仍待执行。`.100` 暂不开始；旧组件化事务保留且未经处理。Debug/Release 全量 CTest 各 22/22，Release CLI self-test 通过。最新状态和下一步见文末 C2-4。Win11 采用兼容的驱动包设置进行静态检查，因无 Win11 测试机，不得标记实机验收。
 
 **阅读顺序。** 下文原组件化设计和按日期排列的实施记录保留用于追溯；设备现状和当前执行顺序以文末最新记录为准。C2-2 传统注册实验与它提出的 ETW/重试顺序是历史记录，不是当前安装方案。旧记录中的 `--resume` 命令及临时目录不是当前执行指令。
 
@@ -693,4 +693,12 @@ ctest --test-dir build-vs -C Release --output-on-failure
 - 把预检错误拆分为 Driver Store 不可读、同名包不可信、可信包哈希不同等情况，替代原来“未知、不可信或不同”合并提示。设备操作仍使用按所选父 devnode 的 `DiInstallDevice`；没有改为影响所有匹配设备的 `DiInstallDriver`。
 - `.14` 新只读基线：XinYi Stereo 及当前列出的 Intel Display Audio、Realtek、USB、DroidCam、AudioRelay 设备均为 PnP `OK`；Driver Store 中没有本产品 Extension/APO INF 候选包。该读回发生于新安装之前，不能证明 APO 已安装或运行。
 
-**验证：** Visual Studio 18 2026 x64 Debug/Release 全量构建成功；两种配置的 CTest 均 `22/22` 通过，包含旧 v3 journal 读取并迁移到 v4 的回归用例、重启状态持久化、重启后状态读回和禁止父驱动自动重放。Release CLI `self-test` 通过，`git diff --check` 通过；本批源码完成后已运行 `graphify update .`。TEST_ONLY 包签名与设备级安装仍待执行。
+**验证：** Visual Studio 18 2026 x64 Debug/Release 全量构建成功；两种配置的 CTest 均 `22/22` 通过，包含旧 v3 journal 读取并迁移到 v4 的回归用例、重启状态持久化、重启后状态读回和禁止父驱动自动重放。Release CLI `self-test` 通过，`git diff --check` 通过；本批源码完成后已运行 `graphify update .`。本记录编写时 TEST_ONLY 包签名与设备级安装仍待执行；后续签名状态见 C2-4。
+
+#### C2-4 执行记录：组件化 Win10 TEST_ONLY 包交付与设备门槛（2026-11-25）
+
+- 基于 `e779b2c` 源码构建组件化 APO 包。WDK `InfVerif` 与 `Inf2Cat` 对 Win10 和 Win11 目标配置均通过；此结果是静态包检查，不代表 Win11 实机兼容或 APO 激活通过。
+- 仅生成 Win10 x64 `TEST_ONLY` 签名包；签名证书指纹为 `19B10D644AB89D1A57DE9AB607CB08E2E740874C`。SignTool 验证管理器、APO DLL 和两个 CAT；目录成员验证覆盖 Extension INF、Component INF 和 DLL；离线包核验接受两份 INF。此测试签名不适用于生产分发。
+- 本机 ZIP：`build-vs-verify/apo-test-signed/e779b2c-componentized-TEST_ONLY-20261125-r1.zip`，SHA-256 `758C48A89C944E5435A71E55F455F5216691C1DB7FB0F3D46B764BCDAD02A4A9`。复制到 `.14` `D:\TEMP\MNA-APO-e779b2c-Win10-TEST_ONLY.zip` 后再次计算的 SHA-256 一致。包内提升管理器本机与远端 SHA-256 均为 `257844CBC31417666ABCFDFB7A2FC9DF2366EE6543FA5EC2D5AECD67B0D4C2DE`。
+- 安装前独立读回 `.14`：目标是 `耳机 (XinYi Stereo)`，Endpoint ID 为 `SWD\MMDEVAPI\{0.0.0.00000000}.{8DF32C08-20EB-4C49-BACA-64C1A9102CB7}`，PnP `Status=OK`。这只证明目标仍在线；该次记录没有执行安装或修改其 PnP/音频状态。
+- **当前门槛：** 组件包已准备，XinYi 安装、组件节点创建、AudioDG 激活、非静音流回调、+6 dB 测量及精确恢复均未验证。下一步只在 `.14` 对该 XinYi 端点执行一次此哈希对应的 TEST_ONLY 安装；若出现待重启，则先持久化并复核 `AwaitingReboot`，按需要完成一次重启后只做读回续办，禁止重复基础驱动安装。观察到任何未知状态先保全证据并停止写入。`.14` 全链通过前不得操作 `.100`。
