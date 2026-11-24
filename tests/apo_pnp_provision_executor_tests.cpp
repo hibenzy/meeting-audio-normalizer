@@ -511,6 +511,25 @@ bool TestPnpProvisionRequiresCleanEndpointEffectChains() {
         "empty endpoint effect-chain set is not accepted");
 }
 
+bool TestDriverStoreDirectoryNameIncludesInfExtension() {
+    if (!Expect(IsApoDriverStoreDirectoryNameForInf(
+            L"audiodeviceextension.inf_amd64_f98eb7d64d6059ce",
+            L"AudioDeviceExtension.inf"),
+            "Driver Store directory matches the complete INF filename")) {
+        return false;
+    }
+    if (!Expect(!IsApoDriverStoreDirectoryNameForInf(
+            L"audiodeviceextension_amd64_f98eb7d64d6059ce",
+            L"AudioDeviceExtension.inf"),
+            "Driver Store directory without the INF extension does not match")) {
+        return false;
+    }
+    return Expect(!IsApoDriverStoreDirectoryNameForInf(
+            L"other.inf_amd64_f98eb7d64d6059ce",
+            L"AudioDeviceExtension.inf"),
+        "different Driver Store package is not mistaken for the expected INF");
+}
+
 int VerifySignedInfReadOnly(const char* infPath) {
     if (infPath == nullptr || *infPath == '\0') return 2;
     ApoPnpDriverPackageIdentity identity;
@@ -548,7 +567,8 @@ int main(int argc, char* argv[]) {
         TestPreflightTargetsMustBeBoundToOneParent() &&
         TestInitialPreflightRejectsUnsignedPackage() &&
         TestComponentInfProfileMustMatchOsBuild() &&
-        TestPnpProvisionRequiresCleanEndpointEffectChains();
+        TestPnpProvisionRequiresCleanEndpointEffectChains() &&
+        TestDriverStoreDirectoryNameIncludesInfExtension();
     if (passed) std::cout << "All APO PnP provisioning executor tests passed.\n";
     return passed ? 0 : 1;
 }

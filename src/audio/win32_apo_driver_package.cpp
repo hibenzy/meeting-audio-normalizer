@@ -65,6 +65,15 @@ bool IsSha256(std::wstring_view digest) {
 
 }  // namespace
 
+bool IsApoDriverStoreDirectoryNameForInf(std::wstring_view directoryName,
+    std::wstring_view infFileName) noexcept {
+    if (infFileName.empty() || directoryName.size() <= infFileName.size() ||
+        directoryName[infFileName.size()] != L'_') {
+        return false;
+    }
+    return SameName(directoryName.substr(0, infFileName.size()), infFileName);
+}
+
 bool ReadApoDriverFileSha256(const std::filesystem::path& path,
     std::wstring* digest,
     std::wstring* errorMessage) {

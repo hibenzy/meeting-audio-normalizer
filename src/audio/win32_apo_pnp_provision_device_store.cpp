@@ -242,7 +242,6 @@ ApoPnpPackageObservation ObserveDriverStorePackage(
         return ApoPnpPackageObservation::Unknown;
     }
 
-    const std::wstring stem = std::filesystem::path(expected.infName).stem().native();
     bool foundCandidate = false;
     bool foundDifferent = false;
     bool foundUntrusted = false;
@@ -259,9 +258,8 @@ ApoPnpPackageObservation ObserveDriverStorePackage(
             }
         } else {
             const std::wstring directoryName = entry.path().filename().native();
-            if (directoryName.size() > stem.size() &&
-                directoryName[stem.size()] == L'_' &&
-                SameName(std::wstring_view(directoryName).substr(0, stem.size()), stem)) {
+            if (IsApoDriverStoreDirectoryNameForInf(
+                    directoryName, expected.infName)) {
                 const auto infPath = entry.path() / expected.infName;
                 entryError.clear();
                 const bool infExists = std::filesystem::is_regular_file(infPath,

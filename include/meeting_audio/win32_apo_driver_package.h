@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 namespace meeting_audio {
 
@@ -36,6 +37,11 @@ bool ReadApoDriverFileSha256(const std::filesystem::path& path,
 bool GetApoDriverStoreInfPath(const std::wstring& publishedInfPath,
     std::filesystem::path* driverStoreInf,
     std::wstring* errorMessage);
+
+// Driver Store directory names begin with the complete original INF filename,
+// including its extension, followed by an underscore and an architecture/hash.
+bool IsApoDriverStoreDirectoryNameForInf(std::wstring_view directoryName,
+    std::wstring_view infFileName) noexcept;
 
 // Reads the package identity after SetupAPI has verified its catalog signature.
 bool ReadSignedApoDriverPackageIdentity(const std::filesystem::path& infPath,
