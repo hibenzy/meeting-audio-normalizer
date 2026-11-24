@@ -1,8 +1,8 @@
 # 会话音量到顶后的 APO 增益与播放设备选择
 
-**当前进度（2026-11-25：C1 与 C2-2 离线验证完成；`.14` 安装事务成功，APO 运行时验收未通过）**　分支为 `codex/apo-device-gain-plan`，计划基线为 `e8bc8f3b6a82c7a200a697c517bd5732cb77b7ca`。旧组件化父事务 `{999B70E5-0D17-41A9-BCB3-0D8C26B7FD47}` 仍留存，未续办。C2-2 传统全局注册执行器已在 `.14` XinYi Stereo A2DP 写入并独立回读端点 EFX、COM/AudioEngine 注册和受保护 DLL；设备仍在线。交互会话基线确认 XinYi 是活动的默认播放端点，静音 PCM 探测在会话 2 完成，但随后系统未观察到任何进程加载本产品 APO DLL。APO 初始化、连续回调、增益、端点隔离和精确恢复均未通过或未运行，因此 `.14` 不验收，`.100` 暂不开始。源码修复提交 `422f350f2af1f2ce51289fc7bdcab686dedb2d34` 已推送 GitHub；C2-2 Debug/Release 全量 CTest 各 22/22，Release CLI self-test 通过。TEST_ONLY 包、设备事务、运行时探测及下一步诊断证据见文末 2026-11-25 实机记录。Win11 只有兼容设计/静态检查，没有实机验收。
+**当前进度（2026-11-25：全局注册路径已恢复；运行时未通过；转向组件化 APO）**　分支为 `codex/apo-device-gain-plan`，计划基线为 `e8bc8f3b6a82c7a200a697c517bd5732cb77b7ca`。`.14` XinYi Stereo A2DP 上的传统全局 TEST_ONLY 注册没有观察到 AudioDG 加载本产品 DLL；该全局安装事务现已完成精确恢复，设备 PnP 为 `OK`，音频服务运行。Win10 1809 起官方 APO 部署采用组件化音频驱动模型：APO 注册属于与音频设备关联的 PnP 子设备，不允许把一个全局 APO 注册共享给不同驱动。当前直接写 COM/AudioEngine 全局注册和端点 EFX 的实验路径不符合该受支持的部署模型；这是未加载现象的架构层强推断，不是已证实的单一 HRESULT 根因。不要重试全局注册。`.14` 不验收，`.100` 暂不开始；旧组件化事务仍留存并需先只读检查。恢复缺陷修复 `08c31f8079074599de1efe4f4143fd8132fd1f0f` 已推送 GitHub。Debug/Release 全量 CTest 各 22/22，Release CLI self-test 通过。最新恢复读回与下一步组件化安装执行单见文末 2026-11-25 记录。Win11 采用兼容的驱动包设置进行静态检查，因无 Win11 测试机，不得标记实机验收。
 
-**阅读顺序。** 下文原组件化设计和按日期排列的实施记录保留用于追溯；设备现状以文末最新实机记录为准，后续诊断顺序以 2026-11-25 传统注册计划及其“现阶段阻塞分析与 C2 执行单”为准。旧记录中的 `--resume` 命令及临时目录不是当前执行指令。
+**阅读顺序。** 下文原组件化设计和按日期排列的实施记录保留用于追溯；设备现状和当前执行顺序以文末最新记录为准。C2-2 传统注册实验与它提出的 ETW/重试顺序是历史记录，不是当前安装方案。旧记录中的 `--resume` 命令及临时目录不是当前执行指令。
 
 方案始于 2026-11-21，基于 GitHub `v1.0.0`（`d901ae4`），工作分支为 `codex/apo-device-gain-plan`。本文中的增益、时间和测量容差为首轮验收建议值。
 
@@ -70,7 +70,7 @@ GUI 与 APO 复用 R6 的按端点共享状态。每次控制会话取得新的�
 
 **当前已实现的选择器范围。** “APO 设备...”从 MMDevice 枚举播放和捕获端点，显示设备类型、友好名、默认角色及效果链状态。捕获端点只读。禁用、未连接、带旧 R6、布局不明的双 EFX 槽或带未知/非法非 Endpoint 效果属性的播放端点不能新增选择。标准 Stream/Mode 及已识别的 legacy/Composite Offload SFX/MFX 属性会保持原样；满足其他预检条件时，只允许在有效 Endpoint EFX 槽末尾追加本产品 APO，作为实验性共存路径。已安装状态从端点效果链的本产品 CLSID 检出，不再只依赖本机偏好。取消勾选并保存时，经安装前写入的受保护 journal 逐端点恢复，支持 1–128 个端点；恢复保留共享组件和 Driver Store 包。为避免混合事务，新增安装和移除已安装效果链分成两个操作。“保存选择”把完整 endpoint ID 写入版本 11 的本机设置，已消失的端点可从偏好中移除。“安装所选 APO”另行检查设备、两个驱动包和管理器签名，通过后请求 UAC。运行时还需当前输出已勾选、产品 EFX 已关联且回调有效。跨机验证边界见[实施顺序](#apo-cross-windows-plan)。
 
-**APO 兼容边界。** Equalizer APO 的设备选择流程可作为旧式全局 COM/AudioEngine 注册加所选端点 EFX 链接入的行为参照；该流程不等同于现代组件化 APO 驱动包。Windows 10 1803 及以后提供 Composite EFX：以 `REG_MULTI_SZ` 表示同一 EFX 位置上的多个 APO。当前实验路径只扩展单一、结构有效的端点 EFX 链：复制原 CLSID 顺序、末尾追加本产品；旧式 `REG_SZ` EFX 通过写前日志迁移到 Composite EFX，回滚按原类型、原字节恢复。预检识别并原样保留标准 Stream/Mode 属性（索引 5、6、13、14）及 Offload SFX/MFX 属性（索引 11、12、19、20），但事务只写 Endpoint EFX，硬件卸载播放路径不在当前功能范围。未知或非法辅助效果属性、Endpoint EFX 双槽布局、旧 R6 或产品重复引用仍拒绝安装。Composite 格式能力不证明 OEM APO 与本产品运行时共存，混合效果仍标为实验性；组件化 APO 仍须作为对应音频设备的 PnP 子设备，因此正式支持按操作系统及经过验证的驱动硬件 ID/CHID 提供包，未匹配到兼容包的端点应灰显。[微软 Composite EFX 定义](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/pkey-compositefx-endpointeffectclsid) · [微软 Composite Offload ModeEffect 定义](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/pkey-compositefx-offload-modeeffectclsid) · [微软 Composite Offload StreamEffect 定义](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/pkey-compositefx-offload-streameffectclsid) · [微软组件化 APO 部署说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/implementing-audio-processing-objects) · [Equalizer APO 设备效果链实现参照](https://github.com/mirror/equalizerapo/blob/master/DeviceAPOInfo.cpp)
+**APO 兼容边界。** Equalizer APO 的设备选择器、逐设备状态和原效果链保留可作为产品行为参照；不能据此推导该软件采用的旧式全局 COM/AudioEngine 注册可作为本产品在当前 Windows 上的受支持安装机制。微软文档明确：从 Windows 10 1809 起，APO 注册采用组件化音频驱动模型；驱动扩展 INF 通过 `AddComponent` 添加 APO PnP 子设备，APO INF 在该设备的软件注册区注册 COM/AudioEngine 项并声明效果；该子设备必须是音频设备的 PnP 子设备，与音频端点同级。组件化模型不允许全局注册一个 APO 供不同驱动共用，每个驱动必须注册自己的 APO。Windows 10 1809 起可用 `HKR` 进行包隔离注册；Win11 继续使用兼容的设备关联 INF/HKR 方案。该项目的目标设备范围因此必须由可验证的父设备/兼容 ID 与组件 INF 匹配来限定，不能保证任意 Windows 音频端点都可安装。未找到适配包或父设备关联不明确时，选择器应显示不支持并拒绝安装。**2026-11-25 `.14` 全局路径未加载 DLL 与此部署模型冲突相符，但现有事件/ETW 没有提供唯一 HRESULT，故只作为架构层强推断。** Win10/11 静态兼容不替代两代系统的实机验收。[微软组件化 APO 部署和要求](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/implementing-audio-processing-objects) · [微软 Composite EFX 定义](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/pkey-compositefx-endpointeffectclsid) · [微软 Composite Offload ModeEffect 定义](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/pkey-compositefx-offload-modeeffectclsid) · [微软 Composite Offload StreamEffect 定义](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/pkey-compositefx-offload-streameffectclsid) · [Equalizer APO 设备选择器实现参照](https://github.com/mirror/equalizerapo/blob/master/DeviceAPOInfo.cpp)
 
 2026-11-23 将扩展 INF 和只读父设备预检从 3 个精确子系统配置扩展到明确的通用候选 ID：`HDAUDIO\FUNC_01`、`INTELAUDIO\FUNC_01`、Bluetooth A2DP Sink 服务 ID；USB Audio Class 通用兼容 ID 因 Inf2Cat B2.6.4.9 的 VID/PID 匹配要求而暂不进入包，待基线报告后再加入精确 profile；原 Realtek、Intel Display Audio、NVIDIA Display Audio 精确 profile 仍保留。UI 现在把匹配只称为“设备包配置匹配”，明确签名和实机验证仍未完成。未知硬件 ID 继续拒绝。Microsoft 驱动文档说明 Extension INF 模型可用更通用的兼容 ID，并通过 `AddComponent` 添加 PnP 子组件；HDAUDIO/Bluetooth 标识来自其官方 ID 规则。通用 Intel compatible ID 仍需基线报告核对；所有新增 profile 及跨机 Windows 10/11 加载、AudioDG 增益和恢复仍待实际设备验收，不能视作已支持设备。[Extension INF 匹配规则](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/using-an-extension-inf-file) · [HDAUDIO 标识规则](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/identifiers-for-hdaudio-devices) · [USB Audio Class 标识](https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/support-for-interface-collections) · [Bluetooth PnP 标识](https://learn.microsoft.com/en-us/windows-hardware/drivers/bluetooth/installing-a-bluetooth-device)
 
@@ -584,7 +584,7 @@ ctest --test-dir build-vs -C Release --output-on-failure
 | AudioDG 实际加载与回调 | NOT_RUN | AudioDG 模块加载、选中端点 APO 初始化、连续回调及音频流证据 |
 | 固定增益/自动补偿/完整恢复 | NOT_RUN | 独立采样验证实际增益，停止/故障回退及逐值恢复报告 |
 
-**C2 实施步骤（文档更新完成后按门槛执行）**
+**历史 C2 实施步骤（用于传统全局注册实验；仅供追溯，不是当前执行方案）**
 
 1. **冻结起点与工作范围。** 从当前分支检查点 `8858264` 开始；只在 `codex/apo-device-gain-plan` 操作，不改动主工作区 `Meeting Audio Normalizer` 或 R6 worktree。先复核未提交变更与生成文件，保持 `graphify-out/` 不进入文档提交。保存 C1 证据摘要和本次事务 ID。
 2. **分离事务协议。** 新增传统注册专用的版本化日志格式和读写器，不伪装成现有 PnP journal，不填造 INF/CAT/SoftwareComponent 身份。日志至少保存事务/尝试 ID、端点完整 ID、安装包管理器/DLL 摘要、稳定 DLL 路径、每个注册表值及 FxProperties 原始存在性/类型/字节、兼容策略原值、逐操作意图/结果、revision、错误和重启状态；日志使用现有受保护目录 ACL、原子替换、校验和及拒绝旧 revision 回放。
@@ -599,7 +599,7 @@ ctest --test-dir build-vs -C Release --output-on-failure
 
 **自动化停止条件。** 任何签名或摘要不一致、端点身份变化/离线、未知效果链、事务恢复冲突、设备仍显示不可用、音频服务异常，或“操作已成功”但缺少独立回读证据时，停止后续写入和自动重试；先保留日志/事件/SetupAPI 证据，优先执行该事务自身的精确恢复并验证音频基线。用户已经授权设备窗口与 UAC 自动操作，但该授权不取消这些数据完整性与恢复门槛。
 
-**文档先行记录：** 本方案先于 C2 实施写入开发文档；那次文档提交没有源码修改、构建、签名、安装、注册表写入、音频服务重启或设备测试。之后新增的 C2 实际进度见下方执行记录。设备操作使用用户对 `.14` 与 `.100` 的自动 GUI/UAC 授权，并遵守上述停止条件。
+**文档先行记录：** 本方案先于 C2 实施写入开发文档；那次文档提交没有源码修改、构建、签名、安装、注册表写入、音频服务重启或设备测试。之后新增的 C2 实际进度见下方执行记录。设备操作使用用户对 `.14` 与 `.100` 的自动 GUI/UAC 授权，并遵守上述停止条件。后续架构复核已取代本执行单中“继续诊断/重试传统全局注册”的建议，当前应按文末 2026-11-25 组件化 APO 执行单开展。
 
 #### C2-1 执行记录：请求协议与事务日志（2026-11-25）
 
@@ -651,7 +651,7 @@ ctest --test-dir build-vs -C Release --output-on-failure
 
 **UAC 与自动化记录。** 本轮从 `.14` RDP PowerShell 发起的提升只读探测显示空白安全桌面，`Start-Process -Verb RunAs` 最终返回“操作已被用户取消”；没有观察到提升探测进程，也没有由该次请求产生系统写入。非提升、Interactive 计划任务可运行，但输出必须写到用户有权限的路径；后续不要因 UAC 画面不可见而盲发确认键。需要管理员证据时优先从已有授权的 SSH 管理上下文做只读采集，必须有 GUI/UAC 的操作再定位安全桌面的可视自动化通道。
 
-**下一步执行顺序。**
+**当时提出的下一步执行顺序（已由下文架构结论取代）。**
 
 1. 保留本次 journal 和当前注册表/设备状态，不重复安装、不改写 `DisableProtectedAudioDG`，也不续办旧 PnP journal。
 2. 以只读方式采集 AudioDG/COM 激活失败证据：检查完整 Audio Operational/PlaybackManager 事件区间、可用的 AudioEngine/APO ETW Provider 与 HRESULT；记录 AudioDG PID、Session ID、模块清单。若系统日志没有原因，再用可控 ETW 会话短时跟踪一次端点流建立，结束后导出 ETL 并校验时间窗。
@@ -659,3 +659,29 @@ ctest --test-dir build-vs -C Release --output-on-failure
 4. 通过可见交互任务对 XinYi 默认端点重新触发流；先用全零流复测模块映射，再以限时、低幅度的非零信号验证 APO 初始化及连续回调。对照输入/输出捕获证明 0 dB 路径不改样，且非零增益达到设定值、限幅正常；不以单纯 DLL 存在、注册表引用或 AudioDG 进程存在作为通过。
 5. 运行本事务恢复，逐项比对 FxProperties、共享注册、策略和 DLL 与安装前快照，差异为零且 XinYi 仍可用后，才把 `.14` 这一设备路径标为通过。
 6. 只有 `.14` XinYi 闭环通过后，处理 `.14` Realtek；再先解决 `.100` 的旧版 R6 恢复状态，确认它的基线与恢复门禁后才安装/测试 `.100`。Win11 仍只有兼容检查，不标记实机通过。
+
+#### 传统全局注册恢复闭环与组件化 APO 推进单（2026-11-25）
+
+**结论和当前设备状态。** C2-2 的传统全局 TEST_ONLY 安装虽通过了注册表/EFX 写入和独立结构回读，但 `.14` XinYi 的 AudioDG 中未观察到本产品 APO DLL，因此全局方案没有通过运行时门槛。随后按原受保护 journal 完成恢复。恢复事务 `{8030BBE3-4389-4E2B-A8DC-7FC88C5CC491}`（关联安装事务 `{5F49F80B-6A69-4C64-8319-F6EDE2A228A4}`）由修复后的管理器续办；交互恢复任务 `MNA-APO-ResumeRestore2-8030BBE3-20261125` 结果码为 0，管理器报告“全局 APO 注册、受保护策略与端点 EFX 已恢复到写前状态”。
+
+恢复过程中定位并修复了两处 journal 回放缺陷：删除注册表值时同时删除空键，需要在打开句柄时请求 `KEY_SET_VALUE` 与 `DELETE`；同一路径后续已完成的键删除会使早先已恢复的值删除在下一轮重放时看似偏离目标，回放器现在识别这种由后续操作造成的预期状态。修复提交 `08c31f8079074599de1efe4f4143fd8132fd1f0f`（`Fix global APO restore replay`）已推送 GitHub。续办管理器 SHA-256 为 `95E372A6FC8435F6BFD12E077D78FFF38F82E40C5166207882DFEC16C043A977`，Authenticode 有效，签名指纹仍为本地 TEST_ONLY 证书 `19B10D644AB89D1A57DE9AB607CB08E2E740874C`。
+
+管理员在 `.14` 独立回读：XinYi PnP 状态 `OK`；端点 EFX 中没有产品引用；产品 COM CLSID、AudioEngine APO 项和安装 DLL 均不存在；`Audiosrv` 与 `AudioEndpointBuilder` 正在运行；既有 `DisableProtectedAudioDG=1` 未改动；恢复 journal 长度为 8225 字节。**当前判定：全局安装精确恢复 PASS；产品 APO 运行时加载 FAIL / NOT OBSERVED；设备音频基线可用；增益验收未运行。** 旧组件化父事务 `{999B70E5-0D17-41A9-BCB3-0D8C26B7FD47}` 没有续办或清理，`.100` 未操作。
+
+**为什么进度卡住。** 之前把“注册表值写入成功、EFX 引用存在”当作推进条件，随后使用全零 PCM 只能证明流已建立，不能证明 Audio Engine 接受 APO 类、运行初始化或处理回调。虽然同一轮未发现音频事件错误，缺少 ETW/初始化记录使单一激活 HRESULT 无法确定。更关键的是，回头核对微软部署说明后发现架构前提错误：Windows 10 1809 起官方模型要求用驱动扩展 INF 将 APO 作为对应音频设备的 PnP 子组件加入，再由 APO 组件 INF 进行设备隔离注册；单独全局注册 COM/AudioEngine 并修改运行时 EFX 不构成该组件化部署。此部署差异是当前最强的架构原因推断，但不能声称已证实它就是本次 DLL 未加载的唯一根因。Equalizer APO 的设备选择器仅继续作为产品行为参考，不照搬旧式全局安装路径。`.14` 系统为 Windows 10 Enterprise LTSC 21H2 build `19044.7846`，因此适用该组件化模型。[微软 APO 组件化安装说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/implementing-audio-processing-objects) · [Composite Endpoint EFX 属性要求](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/pkey-compositefx-endpointeffectclsid)
+
+**下一阶段的可执行步骤。** 按顺序推进；每个阶段保存机器可读报告、摘要和日志，失败后停在该门槛，不重复盲装。
+
+1. **冻结并确认基线。** 确认工作树、当前分支和已推送提交；保持 `graphify-out/` 不提交。通过 `.14` 管理员只读采集确认 Win10 build、Secure Boot/测试签名状态、XinYi endpoint 与父 PnP 链、所有相关硬件/兼容 ID、蓝牙 A2DP/HFP 对应节点、当前驱动包、设备状态、默认角色、端点 EFX 全部属性、音频服务、产品文件/注册项缺失状态及待重启标志。把此报告与恢复 journal ID 关联；若产品引用仍在、XinYi 不可用或身份映射有歧义，先调查，不安装。
+2. **审计旧组件化尝试，不写设备。** 只读检查 `.14` 所有 `pnp-*.apo-journal`、候选 INF/CAT/扩展包、SetupAPI.dev.log 对应时间窗、设备安装事件及当前 Driver Store。区分旧组件化事务、尝试事务和已恢复的全局事务，计算每个文件摘要，查明此前“Extension 包未知/不可信/与目标不同”究竟发生在包发现、签名、硬件 ID 匹配、组件创建还是 APO INF 应用阶段。不得删除、续办、覆盖或把旧 journal 重新标成当前事务。
+3. **先确定可支持的设备关联方式。** 依据步骤 1 的父子 PnP 树和官方 SYSVAD 样例，确认 XinYi 的真实适配器/软件组件父节点及 INF 可匹配 ID；不可把 `SWD\MMDEVAPI` endpoint GUID、友好名或仅端点 EFX 当成驱动父节点。检查驱动是否允许 Extension INF 的 `AddComponent`，该组件 ID 是否唯一，组件 INF 的 AudioProcessingObject 类别、HKR CLSID/AudioEngine 注册以及 Composite EFX 由父/扩展包设置的职责是否符合 Win10 19044 和 Win11 文档。若蓝牙栈没有受支持、可隔离的挂接点，XinYi 先标为不支持，转选 `.14` Realtek HDAUDIO 做第一条验证路径；不要为“适配不同设备”退回全局注册。
+4. **先做离线 INF 与签名审查。** 以已证实的硬件/兼容 ID 生成单一目标的扩展 INF 和独立 APO 组件 INF，避免宽泛匹配未知驱动。用 InfVerif、Inf2Cat、SignTool、只读 PnP 设备/驱动枚举和本地包解析工具验证 INF 架构、Decorations、目录签名、组件身份、安装顺序、OS 覆盖、HKR 注册隔离和卸载/恢复行为；不得把 `pnputil /add-driver /install` 当作预检，因为它会暂存/安装驱动并修改系统。核对 Win10 1809+ 与 Win11 的官方设置，不声明未经验证的普适兼容。先通过离线包检查和 Debug/Release 全量 CTest，再制作 TEST_ONLY 安装包。任何 ID、签名、CAT 或包清单不符都停止，不进入设备写入。
+5. **检查并增强自动化证据链。** 生成带时间戳和事务 GUID 的预检/安装/恢复报告；安装过程分开记录扩展包匹配、SoftwareComponent/APO PnP 节点创建、APO INF 安装、驱动存储、HKR/COM/AudioEngine、端点效果发现、音频服务及重启要求。RDP/SSH 下的非交互报告写入 `D:\Documents` 等 benzy 可读位置；管理员临时包放 `D:\TEMP`，不依赖受限用户对该目录的写权限。提升任务必须有可观测的退出码、日志和 UAC 窗口状态；每个阶段独立读回，不能只凭 GUI 的“完成”。
+6. **在 `.14` 执行一次单端点 TEST_ONLY 安装。** 仅当步骤 1–5 全通过且当前 XinYi/Realtek 节点身份未变化才启动已授权的提升流程。先确认组件 PnP 子节点及匹配 INF，再验证签名和设备管理器状态，最后刷新端点效果图。保存安装前后报告。若出现未知/未匹配扩展、签名拒绝、设备 Code、端点离线、待重启、音频服务异常或 journal 冲突，立即停止重试；优先用本次 journal 恢复到步骤 1 快照，按逐值差异和音频功能确认回滚。
+7. **分层验证 APO 运行时。** 用 Session 2 对选定端点建立有限时长的共享模式非静音测试流；先查 AudioDG PID/会话、产品模块加载、`CoCreateInstance`/`Initialize`、格式协商、`LockForProcess` 和连续 `APOProcess` 计数。用 Audio Effects Discovery/API 与 ETW 记录引擎实际使用效果及失败 HRESULT。模块映射但未初始化、初始化但无回调、只有端点 CLSID 引用均分别记为 FAIL/INCONCLUSIVE，不能合并成通过。
+8. **运行音频质量和增益测试。** 先 0 dB 对照输入/输出样本和声道，证明透明路径；再以限幅余量内的固定 +6 dB 输入/输出捕获验证倍率，之后撤回至 0 dB。检查平滑、峰值限幅、不同采样率/声道布局、静音/零帧、超时失联回退、会议会话已达 100% 的触发条件、其他应用发声时的旁路，以及 Windows 主音量与静音不变。每项记录信号、路由、测量算法、误差、实际增益、回调计数和设备状态。
+9. **恢复并完成 `.14` 闭环。** 用当前组件事务的精确恢复流程还原扩展 INF/组件、设备关联注册及由本事务写入的 EFX 属性；保留其他 OEM 属性和由其他受管端点仍在使用的共享文件。把恢复前后逐值快照做机器比较；差异必须为零、XinYi 仍可用、PnP 和服务正常。先完成 XinYi A2DP；通过后在 `.14` Realtek 上独立重复安装、运行、增益、恢复与兄弟端点隔离检查。
+10. **再处理 `.100` 与矩阵。** 只有 `.14` 至少一条正确组件化路径完整通过后，才读取 `.100` 当前状态；先解决并证明 `LEGACY_R6_RECOVERY_REQUIRED` 的精确基线/恢复，不清理未知历史状态。此后依次覆盖 `.100` 已授权设备，再逐一验证 HDMI、USB、蓝牙 HFP 等真实父设备和不同采样/驱动配置。每个经验证的硬件/驱动 profile 才可从灰显升级为“可安装”；Win11 当前只能做 INF 静态兼容和自动化构建检查，保持“未实机验证”。
+11. **实现完成门槛与交付。** 安装管理器、选择器、恢复器和实时增益须使用同一组件事务身份与设备匹配结果；由测试覆盖 INF 选择、冲突、重复执行、中断恢复、驱动更新、endpoint GUID 变化、多设备引用计数和恢复 CAS。完成源码批次后运行 `graphify update .`、Debug/Release 构建、全量 CTest、Release self-test、`git diff --check`；只提交任务相关源文件/文档，显式推送 GitHub 分支并记录 SHA。生产发布仍需正式驱动包签名与受支持硬件列表；本地 TEST_ONLY 签名不能替代该门槛。
+
+**停止与判定规则。** 自动化授权允许在 `.14`/`.100` 操作窗口、触发已计划的 UAC 并收集证据；不允许因脚本超时、任务“就绪”、GUI 不可见或设备暂时离线就假定已完成。遇到任何未知状态，保存当前 journal、ETL、事件和 SetupAPI 日志，不执行第二次系统写入；用独立只读回读判定 PASS/FAIL/INCONCLUSIVE。若必须重启，先验证恢复路径和待重启阶段，再执行本事务所需的最小重启并在上线后核对设备与 journal。任何失败都先恢复当前事务，不操作另一台机器。
