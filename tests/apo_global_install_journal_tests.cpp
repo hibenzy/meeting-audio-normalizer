@@ -1,7 +1,9 @@
 #include "meeting_audio/apo_global_install_journal.h"
+#include "meeting_audio/win32_apo_global_install_device_store.h"
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <filesystem>
@@ -28,6 +30,10 @@ meeting_audio::ApoGlobalInstallJournal MakeJournal() {
     journal.targetDllPath =
         L"C:\\Program Files\\Meeting Audio Normalizer\\APO\\MeetingAudioNormalizerSystemGainAPO.dll";
     journal.dllSha256 = std::wstring(64, L'a');
+    journal.managerSha256 = std::wstring(64, L'b');
+    journal.dllSignerName = L"MNA TEST SIGNER";
+    journal.dllSignerThumbprint = std::wstring(64, L'c');
+    journal.startedAtFileTime = 1;
     journal.originalFx.endpointId = journal.endpointId;
     journal.originalFx.endpointGuid = journal.endpointGuid;
     journal.originalFx.keyExists = true;
@@ -66,9 +72,45 @@ std::wstring MakeTempPath(std::wstring_view suffix) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     using namespace meeting_audio;
     int failures = 0;
+
+    const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool comInitialized = SUCCEEDED(comResult);
+    failures += !Expect(comInitialized,
+        "COM initializes before reading APO registration metadata");
+    if (comInitialized && argc == 2) {
+        const std::filesystem::path apoDll(argv[1]);
+        const std::filesystem::path installedPath(
+            L"C:\\Program Files\\Meeting Audio Normalizer\\APO\\MeetingAudioNormalizerSystemGainAPO.dll");
+        std::vector<ApoGlobalRegistrationValue> registrationValues;
+        std::wstring registrationError;
+        failures += !Expect(ReadSystemGainApoGlobalRegistrationValues(
+                apoDll, installedPath, &registrationValues, &registrationError) &&
+                registrationValues.size() == 15,
+            "registration values are read from the APO class factory");
+        if (registrationValues.size() == 15) {
+            const auto server = std::find_if(registrationValues.begin(),
+                registrationValues.end(), [](const auto& entry) {
+                    return entry.value.name.empty() &&
+                        entry.keyPath.ends_with(L"\\InProcServer32");
+                });
+            failures += !Expect(server != registrationValues.end(),
+                "COM InProcServer32 path is emitted from the requested target path");
+            if (server != registrationValues.end()) {
+                const std::wstring expected = installedPath.native() + L'\0';
+                failures += !Expect(server->value.type == REG_SZ &&
+                        server->value.data.size() == expected.size() * sizeof(wchar_t) &&
+                        std::memcmp(server->value.data.data(), expected.data(),
+                            server->value.data.size()) == 0,
+                    "COM server path value contains the stable installed DLL path");
+            }
+        }
+    } else {
+        failures += !Expect(argc == 2,
+            "test receives the APO DLL built for registration metadata extraction");
+    }
     auto journal = MakeJournal();
     std::wstring error;
     failures += !Expect(ValidateApoGlobalInstallJournal(journal, &error),
@@ -137,6 +179,44 @@ int main() {
                 journal, 1, registered).action ==
                     ApoGlobalInstallRecoveryAction::RecordAppliedAfterCrash,
             "registry intent can be recovered when exact desired bytes are present");
+        failures += !Expect(RecordApoGlobalInstallJournalOperationRecovered(
+                &journal, 1, registered, &error) &&
+                journal.phase == ApoGlobalInstallJournalPhase::AppliedPendingValidation,
+            "installation completes only after the final exact registry readback");
+        failures += !Expect(SaveApoGlobalInstallJournal(journalPath, journal, &error),
+            "completed installation state persists before restoration planning");
+
+        ApoGlobalInstallJournal restore = journal;
+        restore.transactionId = L"{BBBBBBBB-1111-2222-3333-444444444444}";
+        restore.relatedTransactionId = journal.transactionId;
+        restore.isRestore = true;
+        restore.phase = ApoGlobalInstallJournalPhase::RestorePending;
+        restore.revision = 1;
+        restore.operations.clear();
+        for (auto iterator = journal.operations.rbegin();
+             iterator != journal.operations.rend(); ++iterator) {
+            auto inverse = *iterator;
+            inverse.state = ApoGlobalInstallOperationState::Planned;
+            std::swap(inverse.expectedKeyExists, inverse.desiredKeyExists);
+            std::swap(inverse.expectedValue, inverse.desiredValue);
+            std::swap(inverse.expectedFileExists, inverse.desiredFileExists);
+            std::swap(inverse.expectedFileSha256, inverse.desiredFileSha256);
+            restore.operations.push_back(std::move(inverse));
+        }
+        failures += !Expect(ValidateApoGlobalInstallJournal(restore, &error),
+            "separate restore transaction validates against the original install");
+        failures += !Expect(BeginApoGlobalInstallJournalOperation(&restore, 0, &error),
+            "restore intent is written before the first reverse operation");
+        ApoGlobalInstallOperationSnapshot removedRegistration;
+        failures += !Expect(CompleteApoGlobalInstallJournalOperation(
+                &restore, 0, removedRegistration, &error),
+            "restore confirms removal of the transaction-created registration key");
+        failures += !Expect(BeginApoGlobalInstallJournalOperation(&restore, 1, &error),
+            "restore advances to the owned DLL only after registration removal");
+        failures += !Expect(CompleteApoGlobalInstallJournalOperation(
+                &restore, 1, missingFile, &error) &&
+                restore.phase == ApoGlobalInstallJournalPhase::Restored,
+            "restore completes only after the original missing-file state is read back");
 
         HANDLE corrupt = CreateFileW(journalPath.c_str(), GENERIC_WRITE,
             FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -177,8 +257,26 @@ int main() {
     failures += !Expect(ValidateApoGlobalInstallJournal(invalidPolicy, &error),
         "the explicit compatibility choice allows only the recorded policy path");
 
+    auto inheritedPolicy = MakeJournal();
+    ApoGlobalInstallJournalOperation policySnapshot;
+    policySnapshot.kind = ApoGlobalInstallOperationKind::RegistryValue;
+    policySnapshot.objectPath = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Audio";
+    policySnapshot.valueName = L"DisableProtectedAudioDG";
+    policySnapshot.expectedKeyExists = true;
+    policySnapshot.desiredKeyExists = true;
+    ApoFxRegistryValue inheritedValue;
+    inheritedValue.name = policySnapshot.valueName;
+    inheritedValue.type = REG_DWORD;
+    inheritedValue.data = {1, 0, 0, 0};
+    policySnapshot.expectedValue = inheritedValue;
+    policySnapshot.desiredValue = inheritedValue;
+    inheritedPolicy.operations.push_back(std::move(policySnapshot));
+    failures += !Expect(ValidateApoGlobalInstallJournal(inheritedPolicy, &error),
+        "an unchanged inherited policy snapshot is allowed without claiming ownership");
+
     if (failures == 0) {
         std::cout << "All global APO install-journal tests passed.\n";
     }
+    if (comInitialized) CoUninitialize();
     return failures == 0 ? 0 : 1;
 }

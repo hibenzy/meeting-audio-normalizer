@@ -49,7 +49,7 @@ struct ApoGlobalInstallJournalOperation {
 };
 
 struct ApoGlobalInstallJournal {
-    std::uint32_t schemaVersion = 1;
+    std::uint32_t schemaVersion = 2;
     std::uint64_t revision = 1;
     std::wstring transactionId;
     std::wstring relatedTransactionId;
@@ -61,6 +61,10 @@ struct ApoGlobalInstallJournal {
     std::wstring sourceDllPath;
     std::wstring targetDllPath;
     std::wstring dllSha256;
+    std::wstring managerSha256;
+    std::wstring dllSignerName;
+    std::wstring dllSignerThumbprint;
+    std::uint64_t startedAtFileTime = 0;
     bool allowUnprotectedAudio = false;
     ApoEndpointFxSnapshot originalFx;
     std::vector<ApoGlobalInstallJournalOperation> operations;

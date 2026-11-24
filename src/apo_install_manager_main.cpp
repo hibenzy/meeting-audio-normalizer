@@ -1,9 +1,13 @@
 #include "meeting_audio/apo_component_preflight.h"
+#include "meeting_audio/apo_global_install_journal.h"
 #include "meeting_audio/apo_install_journal_executor.h"
 #include "meeting_audio/apo_install_manager_journal.h"
 #include "meeting_audio/apo_install_manager_request.h"
+#include "meeting_audio/apo_install_preflight.h"
 #include "meeting_audio/apo_install_workflow_store.h"
 #include "meeting_audio/session_manager.h"
+#include "meeting_audio/win32_apo_driver_package.h"
+#include "meeting_audio/win32_apo_global_install_device_store.h"
 #include "meeting_audio/win32_apo_install_journal_device_store.h"
 #include "meeting_audio/win32_apo_pnp_provision_device_store.h"
 
@@ -13,9 +17,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <filesystem>
 #include <limits>
+#include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -33,6 +40,14 @@ constexpr int kExitCancelled = 4;
 constexpr int kExitPending = 5;
 constexpr int kExitRuntimeValidation = 6;
 constexpr unsigned int kMaximumWorkflowSteps = 512;
+constexpr wchar_t kSystemGainApoDllName[] =
+    L"MeetingAudioNormalizerSystemGainAPO.dll";
+constexpr wchar_t kAudioPolicyRegistryPath[] =
+    L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Audio";
+constexpr wchar_t kLegacyEfxRegistryValueName[] =
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7";
+constexpr wchar_t kCompositeEfxRegistryValueName[] =
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},15";
 
 struct ManagerResult {
     int exitCode = kExitBlocked;
@@ -60,6 +75,7 @@ private:
 };
 
 bool SameName(std::wstring_view left, std::wstring_view right) noexcept {
+    if (left.empty() || right.empty()) return left.empty() && right.empty();
     if (left.size() != right.size() ||
         left.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
         return false;
@@ -320,6 +336,1034 @@ bool CreateOrLoadStorageDirectory(std::filesystem::path* storageDirectory,
     if (!GetProgramDataDirectory(storageDirectory, errorMessage)) return false;
     return CreateOrVerifyApoInstallWorkflowStorageDirectory(
         *storageDirectory, errorMessage);
+}
+
+bool GetExistingProtectedStorageDirectory(std::filesystem::path* directory,
+    std::wstring* errorMessage);
+
+struct GlobalInstallJournalSet {
+    std::vector<std::pair<std::filesystem::path, ApoGlobalInstallJournal>> installs;
+    std::vector<std::pair<std::filesystem::path, ApoGlobalInstallJournal>> restores;
+};
+
+bool BuildGlobalJournalPath(const std::filesystem::path& storageDirectory,
+    const std::wstring& transactionId, bool isRestore,
+    std::filesystem::path* path) {
+    if (path == nullptr) return false;
+    *path = storageDirectory / ((isRestore ? L"global-restore-" : L"global-") +
+        transactionId + L".apo-journal");
+    return true;
+}
+
+bool LoadGlobalInstallJournalSet(const std::filesystem::path& storageDirectory,
+    GlobalInstallJournalSet* journalSet, std::wstring* errorMessage) {
+    if (journalSet == nullptr) return false;
+    GlobalInstallJournalSet loaded;
+    std::error_code iteratorError;
+    std::filesystem::directory_iterator iterator(storageDirectory, iteratorError);
+    if (iteratorError) {
+        if (errorMessage != nullptr) {
+            *errorMessage = L"无法枚举受保护的全局 APO 事务目录: " +
+                std::to_wstring(iteratorError.value());
+        }
+        return false;
+    }
+    for (const auto& entry : iterator) {
+        const std::wstring filename = entry.path().filename().native();
+        if (filename.size() < 7 || filename.substr(0, 7) != L"global-" ||
+            entry.path().extension().native() != L".apo-journal") {
+            continue;
+        }
+        const DWORD attributes = GetFileAttributesW(entry.path().c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES ||
+            (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+            (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"全局 APO 事务路径不是普通文件: " + filename;
+            }
+            return false;
+        }
+        ApoGlobalInstallJournal journal;
+        std::wstring loadError;
+        if (!LoadApoGlobalInstallJournal(entry.path().wstring(), &journal,
+                &loadError)) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"拒绝忽略损坏的全局 APO 事务日志 " + filename +
+                    L"：" + loadError;
+            }
+            return false;
+        }
+        const bool filenameIsRestore = filename.rfind(L"global-restore-", 0) == 0;
+        if (filenameIsRestore != journal.isRestore) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"全局 APO 事务文件名与日志类型不一致: " + filename;
+            }
+            return false;
+        }
+        std::filesystem::path expectedPath;
+        if (!BuildGlobalJournalPath(storageDirectory, journal.transactionId,
+                journal.isRestore, &expectedPath) ||
+            !SameName(expectedPath.filename().native(), filename)) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"全局 APO 事务文件名与 GUID 不一致: " + filename;
+            }
+            return false;
+        }
+        auto& destination = journal.isRestore ? loaded.restores : loaded.installs;
+        destination.emplace_back(entry.path(), std::move(journal));
+    }
+    *journalSet = std::move(loaded);
+    return true;
+}
+
+const ApoGlobalInstallJournal* FindRestoreForInstall(
+    const GlobalInstallJournalSet& journalSet, std::wstring_view installId) {
+    const ApoGlobalInstallJournal* match = nullptr;
+    for (const auto& entry : journalSet.restores) {
+        if (!SameName(entry.second.relatedTransactionId, installId)) continue;
+        if (match != nullptr) return nullptr;
+        match = &entry.second;
+    }
+    return match;
+}
+
+bool CollectActiveGlobalInstallations(const GlobalInstallJournalSet& journalSet,
+    std::vector<const ApoGlobalInstallJournal*>* active,
+    std::wstring* errorMessage) {
+    if (active == nullptr) return false;
+    std::vector<const ApoGlobalInstallJournal*> found;
+    for (const auto& entry : journalSet.installs) {
+        const auto& journal = entry.second;
+        if (journal.phase == ApoGlobalInstallJournalPhase::Prepared &&
+            std::all_of(journal.operations.begin(), journal.operations.end(),
+                [](const auto& operation) {
+                    return operation.state == ApoGlobalInstallOperationState::Planned;
+                })) {
+            continue;
+        }
+        if (journal.phase != ApoGlobalInstallJournalPhase::AppliedPendingValidation) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"存在未完成或冲突的全局 APO 安装事务，请先用 --resume 处理：" +
+                    journal.transactionId;
+            }
+            return false;
+        }
+        const auto* restore = FindRestoreForInstall(journalSet, journal.transactionId);
+        if (restore == nullptr) {
+            const bool anyRelatedRestore = std::any_of(
+                journalSet.restores.begin(), journalSet.restores.end(),
+                [&journal](const auto& candidate) {
+                    return SameName(candidate.second.relatedTransactionId,
+                        journal.transactionId);
+                });
+            if (anyRelatedRestore) {
+                if (errorMessage != nullptr) {
+                    *errorMessage = L"安装端点已有多个或损坏的关联恢复事务，拒绝修改共享 APO 注册。";
+                }
+                return false;
+            }
+            found.push_back(&journal);
+        } else if (restore->phase != ApoGlobalInstallJournalPhase::Restored) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"存在未完成的全局 APO 恢复事务，请先用 --resume-restore 处理：" +
+                    restore->transactionId;
+            }
+            return false;
+        }
+    }
+    *active = std::move(found);
+    return true;
+}
+
+bool GetWindowsBuildNumber(std::uint32_t* buildNumber) {
+    if (buildNumber == nullptr) return false;
+    using RtlGetVersionFunction = LONG (WINAPI *)(OSVERSIONINFOW*);
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    const auto rtlGetVersion = ntdll != nullptr
+        ? reinterpret_cast<RtlGetVersionFunction>(GetProcAddress(ntdll, "RtlGetVersion"))
+        : nullptr;
+    if (rtlGetVersion == nullptr) return false;
+    OSVERSIONINFOW version{};
+    version.dwOSVersionInfoSize = sizeof(version);
+    if (rtlGetVersion(&version) < 0) return false;
+    *buildNumber = version.dwBuildNumber;
+    return true;
+}
+
+bool SameRegistryValue(const std::optional<ApoFxRegistryValue>& left,
+    const std::optional<ApoFxRegistryValue>& right) {
+    if (left.has_value() != right.has_value()) return false;
+    return !left.has_value() || (left->name == right->name &&
+        left->type == right->type && left->data == right->data);
+}
+
+const ApoFxRegistryValue* FindEndpointFxValue(
+    const ApoEndpointFxSnapshot& snapshot, std::wstring_view name) {
+    const auto found = std::find_if(snapshot.values.begin(), snapshot.values.end(),
+        [name](const auto& value) { return SameName(value.name, name); });
+    return found == snapshot.values.end() ? nullptr : &*found;
+}
+
+ApoFxRegistryValue MakeCompositeEfxValue(
+    std::span<const std::wstring> clsids) {
+    ApoFxRegistryValue value;
+    value.name = kCompositeEfxRegistryValueName;
+    value.type = REG_MULTI_SZ;
+    std::wstring data;
+    for (const auto& clsid : clsids) {
+        data.append(clsid);
+        data.push_back(L'\0');
+    }
+    data.push_back(L'\0');
+    value.data.resize(data.size() * sizeof(wchar_t));
+    std::memcpy(value.data.data(), data.data(), value.data.size());
+    return value;
+}
+
+bool AppendEndpointFxInstallOperation(ApoGlobalInstallJournal* journal,
+    const ApoEndpointFxSnapshot& original, std::wstring valueName,
+    std::optional<ApoFxRegistryValue> desired) {
+    ApoGlobalInstallJournalOperation operation;
+    operation.kind = ApoGlobalInstallOperationKind::RegistryValue;
+    operation.objectPath = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render\\" +
+        journal->endpointGuid + L"\\FxProperties";
+    operation.valueName = std::move(valueName);
+    operation.expectedKeyExists = original.keyExists;
+    operation.desiredKeyExists = true;
+    const auto* existing = FindEndpointFxValue(original, operation.valueName);
+    if (existing != nullptr) operation.expectedValue = *existing;
+    operation.desiredValue = std::move(desired);
+    journal->operations.push_back(std::move(operation));
+    return true;
+}
+
+bool IsGlobalRegistrationPath(std::wstring_view path) {
+    constexpr std::wstring_view classBase =
+        L"SOFTWARE\\Classes\\CLSID\\{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}";
+    return (path.size() >= classBase.size() &&
+            SameName(path.substr(0, classBase.size()), classBase) &&
+            (path.size() == classBase.size() || path[classBase.size()] == L'\\')) ||
+        SameName(path,
+            L"SOFTWARE\\Classes\\AudioEngine\\AudioProcessingObjects\\{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}") ||
+        SameName(path, kAudioPolicyRegistryPath);
+}
+
+bool BuildGlobalInstallJournal(const std::wstring& endpointGuid,
+    const AudioEndpointInfo& endpoint, const std::filesystem::path& sourceDllPath,
+    const std::filesystem::path& targetDllPath, bool allowUnprotectedAudio,
+    const GlobalInstallJournalSet& existingJournals,
+    ApoGlobalInstallJournal* journal, std::wstring* errorMessage) {
+    if (journal == nullptr) return false;
+    std::uint32_t osBuild = 0;
+    if (!GetWindowsBuildNumber(&osBuild) || osBuild < 19041) {
+        if (errorMessage != nullptr) *errorMessage = L"仅支持 Windows 10/11 build 19041 及以上。";
+        return false;
+    }
+    std::wstring transactionId;
+    if (!CreateGuid(&transactionId)) {
+        if (errorMessage != nullptr) *errorMessage = L"无法创建全局 APO 事务 GUID。";
+        return false;
+    }
+    ApoGlobalInstallJournal prepared;
+    prepared.transactionId = std::move(transactionId);
+    prepared.endpointId = endpoint.id;
+    prepared.endpointGuid = endpointGuid;
+    prepared.osBuild = osBuild;
+    prepared.sourceDllPath = sourceDllPath.native();
+    prepared.targetDllPath = targetDllPath.native();
+    prepared.allowUnprotectedAudio = allowUnprotectedAudio;
+    FILETIME startedAt{};
+    GetSystemTimeAsFileTime(&startedAt);
+    prepared.startedAtFileTime = (static_cast<std::uint64_t>(startedAt.dwHighDateTime) << 32) |
+        startedAt.dwLowDateTime;
+    std::array<wchar_t, 32768> managerPath{};
+    const DWORD managerPathLength = GetModuleFileNameW(nullptr,
+        managerPath.data(), static_cast<DWORD>(managerPath.size()));
+    std::wstring managerSignerName;
+    std::wstring managerSignerThumbprint;
+    if (managerPathLength == 0 || managerPathLength >= managerPath.size() ||
+        !VerifyAuthenticodeFileIdentity(
+            std::filesystem::path(managerPath.data()), &managerSignerName,
+            &managerSignerThumbprint, &prepared.managerSha256, errorMessage)) {
+        if (errorMessage != nullptr && errorMessage->empty()) {
+            *errorMessage = L"无法验证安装管理器的 Authenticode 签名与 SHA-256 摘要。";
+        }
+        return false;
+    }
+    if (!VerifyAuthenticodeFileIdentity(sourceDllPath,
+            &prepared.dllSignerName, &prepared.dllSignerThumbprint,
+            &prepared.dllSha256, errorMessage)) {
+        return false;
+    }
+    if (!SameName(managerSignerThumbprint, prepared.dllSignerThumbprint)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = L"安装管理器与 APO DLL 的签名者不同，拒绝混装。";
+        }
+        return false;
+    }
+    std::vector<ApoGlobalRegistrationValue> registrationValues;
+    if (!ReadSystemGainApoGlobalRegistrationValues(sourceDllPath, targetDllPath,
+            &registrationValues, errorMessage) || registrationValues.size() != 15) {
+        if (errorMessage != nullptr && errorMessage->empty()) {
+            *errorMessage = L"从签名 APO DLL 读取的注册元数据数量异常。";
+        }
+        return false;
+    }
+    if (!CaptureApoEndpointFxSnapshot(endpoint.id, &prepared.originalFx,
+            errorMessage)) {
+        return false;
+    }
+    if (!SameName(prepared.originalFx.endpointGuid, endpointGuid)) {
+        if (errorMessage != nullptr) *errorMessage = L"端点完整 ID 与请求 GUID 不一致。";
+        return false;
+    }
+    const auto fxPreflight = ClassifyApoEndpointFxSnapshot(prepared.originalFx);
+    if (!CanAppendApoToEndpointEfxChain(fxPreflight.status)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = L"端点 EFX 预检拒绝安装：" + fxPreflight.reason;
+        }
+        return false;
+    }
+    std::vector<std::wstring> efxChain;
+    if (!ExtractApoEndpointEfxChain(prepared.originalFx, &efxChain)) {
+        if (errorMessage != nullptr) *errorMessage = L"无法安全解析端点现有 EFX 链。";
+        return false;
+    }
+
+    std::vector<const ApoGlobalInstallJournal*> active;
+    if (!CollectActiveGlobalInstallations(existingJournals, &active,
+            errorMessage)) {
+        return false;
+    }
+    if (std::any_of(active.begin(), active.end(), [&endpointGuid](const auto* install) {
+            return SameName(install->endpointGuid, endpointGuid);
+        })) {
+        if (errorMessage != nullptr) *errorMessage = L"所选端点已有未恢复的全局 APO 安装事务。";
+        return false;
+    }
+    for (const auto* install : active) {
+        if (!SameName(install->targetDllPath, prepared.targetDllPath) ||
+            !SameName(install->dllSha256, prepared.dllSha256) ||
+            !SameName(install->dllSignerThumbprint, prepared.dllSignerThumbprint)) {
+            if (errorMessage != nullptr) *errorMessage = L"其他端点正在使用不同身份的全局 APO，拒绝共享注册。";
+            return false;
+        }
+    }
+    ApoGlobalRegistrationSnapshot registrationSnapshot;
+    if (!CaptureApoGlobalRegistrationSnapshot(&registrationSnapshot,
+            errorMessage)) {
+        return false;
+    }
+    const auto registrationStatus =
+        ClassifyApoGlobalRegistrationSnapshot(registrationSnapshot);
+    if (active.empty() && registrationStatus != ApoGlobalRegistrationStatus::NotRegistered) {
+        if (errorMessage != nullptr) {
+            *errorMessage = L"发现没有本产品活动事务可归属的全局 APO 注册；只读快照要求先人工核实，不接管或覆盖。";
+        }
+        return false;
+    }
+    if (!active.empty() && registrationStatus != ApoGlobalRegistrationStatus::Registered) {
+        if (errorMessage != nullptr) *errorMessage = L"已有端点事务存在，但全局 APO 注册不完整；请先恢复原事务。";
+        return false;
+    }
+
+    ApoGlobalInstallJournalOperation fileOperation;
+    fileOperation.kind = ApoGlobalInstallOperationKind::ApoDllFile;
+    fileOperation.objectPath = targetDllPath.native();
+    ApoGlobalInstallOperationSnapshot fileSnapshot;
+    if (!CaptureApoGlobalInstallOperationSnapshot(fileOperation, &fileSnapshot,
+            errorMessage)) {
+        return false;
+    }
+    if (active.empty() && fileSnapshot.fileExists) {
+        if (errorMessage != nullptr) *errorMessage = L"受保护安装路径已有未归属 DLL，拒绝覆盖或接管。";
+        return false;
+    }
+    if (!active.empty() && (!fileSnapshot.fileExists ||
+            !SameName(fileSnapshot.fileSha256, prepared.dllSha256))) {
+        if (errorMessage != nullptr) *errorMessage = L"活动端点的受保护 APO DLL 摘要与本次制品不一致。";
+        return false;
+    }
+    fileOperation.expectedFileExists = fileSnapshot.fileExists;
+    fileOperation.expectedFileSha256 = fileSnapshot.fileSha256;
+    fileOperation.desiredFileExists = true;
+    fileOperation.desiredFileSha256 = prepared.dllSha256;
+    prepared.operations.push_back(std::move(fileOperation));
+
+    std::map<std::wstring, bool> simulatedKeyStates;
+    for (const auto& registration : registrationValues) {
+        ApoGlobalInstallJournalOperation probe;
+        probe.kind = ApoGlobalInstallOperationKind::RegistryValue;
+        probe.objectPath = registration.keyPath;
+        probe.valueName = registration.value.name;
+        ApoGlobalInstallOperationSnapshot current;
+        if (!CaptureApoGlobalInstallOperationSnapshot(probe, &current,
+                errorMessage)) {
+            return false;
+        }
+        if (active.empty() && current.registryValue.has_value()) {
+            if (errorMessage != nullptr) *errorMessage = L"全局 APO 注册值已存在但无活动事务归属，拒绝覆盖。";
+            return false;
+        }
+        if (!active.empty() && !SameRegistryValue(current.registryValue,
+                registration.value)) {
+            if (errorMessage != nullptr) *errorMessage = L"全局 APO 注册与活动制品元数据不一致。";
+            return false;
+        }
+        ApoGlobalInstallJournalOperation operation = std::move(probe);
+        operation.expectedKeyExists = simulatedKeyStates.contains(operation.objectPath)
+            ? simulatedKeyStates[operation.objectPath] : current.keyExists;
+        operation.expectedValue = current.registryValue;
+        operation.desiredKeyExists = true;
+        operation.desiredValue = registration.value;
+        simulatedKeyStates[operation.objectPath] = true;
+        prepared.operations.push_back(std::move(operation));
+    }
+
+    ApoGlobalInstallJournalOperation policyProbe;
+    policyProbe.kind = ApoGlobalInstallOperationKind::RegistryValue;
+    policyProbe.objectPath = kAudioPolicyRegistryPath;
+    policyProbe.valueName = L"DisableProtectedAudioDG";
+    ApoGlobalInstallOperationSnapshot policySnapshot;
+    if (!CaptureApoGlobalInstallOperationSnapshot(policyProbe, &policySnapshot,
+            errorMessage)) {
+        return false;
+    }
+    policyProbe.expectedKeyExists = policySnapshot.keyExists;
+    policyProbe.expectedValue = policySnapshot.registryValue;
+    policyProbe.desiredKeyExists = policySnapshot.keyExists;
+    policyProbe.desiredValue = policySnapshot.registryValue;
+    if (allowUnprotectedAudio) {
+        ApoFxRegistryValue enabled;
+        enabled.name = policyProbe.valueName;
+        enabled.type = REG_DWORD;
+        const DWORD one = 1;
+        enabled.data.resize(sizeof(one));
+        std::memcpy(enabled.data.data(), &one, sizeof(one));
+        policyProbe.desiredKeyExists = true;
+        policyProbe.desiredValue = std::move(enabled);
+    }
+    prepared.operations.push_back(std::move(policyProbe));
+
+    if (FindEndpointFxValue(prepared.originalFx, kLegacyEfxRegistryValueName) != nullptr) {
+        AppendEndpointFxInstallOperation(&prepared, prepared.originalFx,
+            kLegacyEfxRegistryValueName, std::nullopt);
+    }
+    efxChain.push_back(L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}");
+    AppendEndpointFxInstallOperation(&prepared, prepared.originalFx,
+        kCompositeEfxRegistryValueName, MakeCompositeEfxValue(efxChain));
+    if (!ValidateApoGlobalInstallJournal(prepared, errorMessage)) return false;
+    *journal = std::move(prepared);
+    return true;
+}
+
+bool GlobalOperationCurrentMatches(const ApoGlobalInstallJournalOperation& operation,
+    std::wstring* errorMessage) {
+    ApoGlobalInstallOperationSnapshot current;
+    if (!CaptureApoGlobalInstallOperationSnapshot(operation, &current,
+            errorMessage)) return false;
+    return operation.kind == ApoGlobalInstallOperationKind::RegistryValue
+        ? operation.desiredKeyExists == current.keyExists &&
+            SameRegistryValue(operation.desiredValue, current.registryValue)
+        : operation.desiredFileExists == current.fileExists &&
+            (!current.fileExists || SameName(operation.desiredFileSha256,
+                current.fileSha256));
+}
+
+bool SaveGlobalJournal(const std::filesystem::path& path,
+    const ApoGlobalInstallJournal& journal, std::wstring* errorMessage) {
+    return SaveApoGlobalInstallJournal(path.wstring(), journal, errorMessage);
+}
+
+ManagerResult RunGlobalInstallTransaction(
+    const std::filesystem::path& journalPath,
+    ApoGlobalInstallJournal* journal) {
+    if (journal == nullptr) return {kExitBlocked, L"全局 APO 事务日志为空。"};
+    if (journal->phase == ApoGlobalInstallJournalPhase::Conflict) {
+        return {kExitBlocked, L"全局 APO 事务处于冲突状态，拒绝覆盖。\n\n" + journal->lastError};
+    }
+    std::wstring error;
+    for (unsigned int step = 0; step < 1024; ++step) {
+        std::size_t operationIndex = journal->operations.size();
+        for (std::size_t index = 0; index < journal->operations.size(); ++index) {
+            if (journal->operations[index].state != ApoGlobalInstallOperationState::Applied) {
+                operationIndex = index;
+                break;
+            }
+            if (!GlobalOperationCurrentMatches(journal->operations[index], &error)) {
+                MarkApoGlobalInstallJournalConflict(journal, index,
+                    L"先前完成的全局 APO 操作已被外部修改，拒绝继续。", &error);
+                SaveGlobalJournal(journalPath, *journal, &error);
+                return {kExitBlocked, L"全局 APO 事务检测到已完成值发生变化。\n\n" + error};
+            }
+        }
+        if (operationIndex == journal->operations.size()) {
+            return journal->isRestore
+                ? ManagerResult{0, L"全局 APO 注册、受保护策略与端点 EFX 已恢复到写前状态。\n\n恢复事务：" + journal->transactionId}
+                : ManagerResult{kExitRuntimeValidation, L"全局 APO 注册和端点 EFX 已按事务日志写入并逐项读回；AudioDG 加载与实际增益仍待验证。\n\n事务：" + journal->transactionId};
+        }
+        auto recovery = PlanApoGlobalInstallJournalRecovery(*journal,
+            operationIndex, [&]() {
+                ApoGlobalInstallOperationSnapshot current;
+                CaptureApoGlobalInstallOperationSnapshot(
+                    journal->operations[operationIndex], &current, &error);
+                return current;
+            }());
+        if (recovery.action == ApoGlobalInstallRecoveryAction::Conflict ||
+            recovery.action == ApoGlobalInstallRecoveryAction::InvalidJournal ||
+            recovery.action == ApoGlobalInstallRecoveryAction::OutOfOrder) {
+            MarkApoGlobalInstallJournalConflict(journal, operationIndex,
+                recovery.reason, &error);
+            if (!SaveGlobalJournal(journalPath, *journal, &error)) {
+                return {kExitBlocked, L"事务冲突且无法持久化冲突状态。\n\n" + error};
+            }
+            return {kExitBlocked, L"事务停止于状态冲突，未覆盖外部修改。\n\n" + recovery.reason};
+        }
+        auto& operation = journal->operations[operationIndex];
+        if (operation.state == ApoGlobalInstallOperationState::Planned) {
+            if (!BeginApoGlobalInstallJournalOperation(journal, operationIndex,
+                    &error) || !SaveGlobalJournal(journalPath, *journal, &error)) {
+                return {kExitBlocked, L"无法持久化全局 APO 写入意图；未执行该操作。\n\n" + error};
+            }
+        } else if (recovery.action == ApoGlobalInstallRecoveryAction::RecordAppliedAfterCrash) {
+            ApoGlobalInstallOperationSnapshot current;
+            if (!CaptureApoGlobalInstallOperationSnapshot(operation, &current, &error) ||
+                !RecordApoGlobalInstallJournalOperationRecovered(journal,
+                    operationIndex, current, &error) ||
+                !SaveGlobalJournal(journalPath, *journal, &error)) {
+                return {kExitBlocked, L"无法确认已写入的全局 APO 操作。\n\n" + error};
+            }
+            continue;
+        }
+        if (operation.state != ApoGlobalInstallOperationState::IntentDurable) {
+            return {kExitBlocked, L"全局 APO 事务阶段不允许继续执行。"};
+        }
+        if (recovery.action == ApoGlobalInstallRecoveryAction::RecordAppliedAfterCrash) {
+            ApoGlobalInstallOperationSnapshot current;
+            if (!CaptureApoGlobalInstallOperationSnapshot(operation, &current, &error) ||
+                !RecordApoGlobalInstallJournalOperationRecovered(journal,
+                    operationIndex, current, &error) ||
+                !SaveGlobalJournal(journalPath, *journal, &error)) {
+                return {kExitBlocked, L"无法确认写入前已完成的全局 APO 操作。\n\n" + error};
+            }
+            continue;
+        }
+        if (recovery.action == ApoGlobalInstallRecoveryAction::RetryAfterCrash ||
+            recovery.action == ApoGlobalInstallRecoveryAction::Execute) {
+            std::wstring applyError;
+            if (!ApplyApoGlobalInstallOperationIfExpected(operation,
+                    std::filesystem::path(journal->sourceDllPath), &applyError)) {
+                ApoGlobalInstallOperationSnapshot afterFailure;
+                if (CaptureApoGlobalInstallOperationSnapshot(operation,
+                        &afterFailure, &error)) {
+                    const auto afterPlan = PlanApoGlobalInstallJournalRecovery(
+                        *journal, operationIndex, afterFailure);
+                    if (afterPlan.action == ApoGlobalInstallRecoveryAction::RecordAppliedAfterCrash &&
+                        RecordApoGlobalInstallJournalOperationRecovered(journal,
+                            operationIndex, afterFailure, &error) &&
+                        SaveGlobalJournal(journalPath, *journal, &error)) {
+                        continue;
+                    }
+                    if (afterPlan.action == ApoGlobalInstallRecoveryAction::Conflict) {
+                        MarkApoGlobalInstallJournalConflict(journal, operationIndex,
+                            afterPlan.reason, &error);
+                        if (!SaveGlobalJournal(journalPath, *journal, &error)) {
+                            return {kExitBlocked,
+                                L"写入冲突状态时无法持久化事务日志。\n\n" + error};
+                        }
+                        return {kExitBlocked,
+                            L"全局 APO 写入后发现外部冲突，已停止覆盖。\n\n" +
+                                afterPlan.reason};
+                    }
+                }
+                error = std::move(applyError);
+                journal->lastError = error;
+                ++journal->revision;
+                SaveGlobalJournal(journalPath, *journal, nullptr);
+                return {kExitPending, L"全局 APO 事务已安全暂停，可用相同事务 ID 恢复。\n\n事务：" +
+                    journal->transactionId + L"\n\n" + error};
+            }
+            ApoGlobalInstallOperationSnapshot after;
+            if (!CaptureApoGlobalInstallOperationSnapshot(operation, &after,
+                    &error) || !CompleteApoGlobalInstallJournalOperation(
+                    journal, operationIndex, after, &error) ||
+                !SaveGlobalJournal(journalPath, *journal, &error)) {
+                return {kExitPending, L"全局 APO 写后核验或日志落盘尚未完成，可用同一事务恢复。\n\n事务：" +
+                    journal->transactionId + L"\n\n" + error};
+            }
+        }
+    }
+    return {kExitBlocked, L"全局 APO 事务步骤数超过上限。"};
+}
+
+ManagerResult RunGlobalInstallRequest(const ApoInstallManagerRequest& request) {
+    if (request.endpointGuids.size() != 1) {
+        return {kExitUsage, L"全局 APO 安装一次只接受一个播放端点 GUID。"};
+    }
+    std::wstring error;
+    std::filesystem::path storageDirectory;
+    if (!CreateOrLoadStorageDirectory(&storageDirectory, &error)) {
+        return {kExitBlocked, L"无法建立或核验受保护事务目录；没有改动设备。\n\n" + error};
+    }
+    std::filesystem::path executableDirectory;
+    if (!GetExecutableDirectory(&executableDirectory, &error)) {
+        return {kExitBlocked, error};
+    }
+    const auto sourceDllPath = executableDirectory / L"apo-packages" /
+        kSystemGainApoDllName;
+    const auto targetDllPath = storageDirectory / kSystemGainApoDllName;
+    std::vector<AudioEndpointInfo> endpoints;
+    if (!EnumerateRequestedEndpoints(request.endpointGuids, &endpoints, &error) ||
+        endpoints.size() != 1) {
+        return {kExitBlocked, L"只读预检拒绝了端点请求；没有修改设备。\n\n" + error};
+    }
+    GlobalInstallJournalSet existing;
+    if (!LoadGlobalInstallJournalSet(storageDirectory, &existing, &error)) {
+        return {kExitBlocked, L"无法核验已有全局 APO 事务。\n\n" + error};
+    }
+    ApoGlobalInstallJournal journal;
+    if (!BuildGlobalInstallJournal(request.endpointGuids.front(), endpoints.front(),
+            sourceDllPath, targetDllPath, request.allowUnprotectedAudio,
+            existing, &journal, &error)) {
+        return {kExitBlocked, L"只读全局 APO 安装预检拒绝了请求；设备和注册表未修改。\n\n" + error};
+    }
+    std::wstring confirmation = L"将对以下活动播放端点安装 TEST_ONLY 全局 APO：\n\n" +
+        endpoints.front().friendlyName + L"\n" + endpoints.front().id +
+        L"\n\nDLL SHA-256：" + journal.dllSha256 +
+        L"\n签名者：" + journal.dllSignerName +
+        L"\n将写入 APO 注册并只修改该端点 EFX；系统音量、默认设备和其他端点保持不变。";
+    if (request.allowUnprotectedAudio) {
+        confirmation += L"\n\n同时按显式选项设置 DisableProtectedAudioDG=1。";
+    }
+    confirmation += L"\n\n先保存完整写前日志，再逐项执行。继续吗？";
+    if (!Confirm(confirmation, L"Meeting Audio Normalizer 全局 APO 安装")) {
+        return {kExitCancelled, L"用户取消了全局 APO 安装请求。"};
+    }
+    std::filesystem::path journalPath;
+    BuildGlobalJournalPath(storageDirectory, journal.transactionId, false,
+        &journalPath);
+    std::error_code pathError;
+    if (std::filesystem::exists(journalPath, pathError) || pathError) {
+        return {kExitBlocked, L"全局 APO 事务日志路径已存在或无法检查；没有执行设备写入。"};
+    }
+    if (!SaveGlobalJournal(journalPath, journal, &error)) {
+        return {kExitBlocked, L"无法先行保存全局 APO 写前日志；没有执行设备写入。\n\n" + error};
+    }
+    return RunGlobalInstallTransaction(journalPath, &journal);
+}
+
+ManagerResult RunGlobalResumeRequest(const ApoInstallManagerRequest& request,
+    const std::filesystem::path& journalPath,
+    const std::filesystem::path& storageDirectory) {
+    std::wstring error;
+    ApoGlobalInstallJournal journal;
+    if (!LoadApoGlobalInstallJournal(journalPath.wstring(), &journal, &error) ||
+        journal.isRestore || !SameName(journal.transactionId, request.transactionId)) {
+        return {kExitBlocked, L"全局 APO 安装事务 GUID、文件或类型无效。\n\n" + error};
+    }
+    if (journal.phase == ApoGlobalInstallJournalPhase::AppliedPendingValidation) {
+        return RunGlobalInstallTransaction(journalPath, &journal);
+    }
+    if (!Confirm(L"将按受保护全局 APO 日志恢复并继续逐项操作。\n\n事务：" +
+            journal.transactionId + L"\n\n继续吗？",
+            L"Meeting Audio Normalizer APO 安装恢复")) {
+        return {kExitCancelled, L"用户取消了全局 APO 事务恢复。"};
+    }
+    (void)storageDirectory;
+    return RunGlobalInstallTransaction(journalPath, &journal);
+}
+
+bool IsEndpointFxRegistryPath(std::wstring_view path,
+    std::wstring_view endpointGuid) {
+    const std::wstring expected =
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render\\" +
+        std::wstring(endpointGuid) + L"\\FxProperties";
+    return SameName(path, expected);
+}
+
+bool IsGlobalCleanupRestore(const ApoGlobalInstallJournal& journal) {
+    return journal.isRestore &&
+        journal.phase == ApoGlobalInstallJournalPhase::Restored &&
+        std::any_of(journal.operations.begin(), journal.operations.end(),
+            [](const auto& operation) {
+                return operation.kind == ApoGlobalInstallOperationKind::ApoDllFile ||
+                    (operation.kind == ApoGlobalInstallOperationKind::RegistryValue &&
+                        IsGlobalRegistrationPath(operation.objectPath));
+            });
+}
+
+bool SameSharedOperationIdentity(const ApoGlobalInstallJournalOperation& left,
+    const ApoGlobalInstallJournalOperation& right) {
+    if (left.kind != right.kind) return false;
+    if (left.kind == ApoGlobalInstallOperationKind::ApoDllFile) {
+        return SameName(left.objectPath, right.objectPath);
+    }
+    return SameName(left.objectPath, right.objectPath) &&
+        SameName(left.valueName, right.valueName);
+}
+
+const ApoGlobalInstallJournalOperation* FindSharedOperation(
+    const ApoGlobalInstallJournal& journal,
+    const ApoGlobalInstallJournalOperation& identity) {
+    const ApoGlobalInstallJournalOperation* match = nullptr;
+    for (const auto& operation : journal.operations) {
+        if (!SameSharedOperationIdentity(operation, identity)) continue;
+        if (match != nullptr) return nullptr;
+        match = &operation;
+    }
+    return match;
+}
+
+bool BuildCurrentSharedInstallCohort(
+    const ApoGlobalInstallJournal& installation,
+    const GlobalInstallJournalSet& journalSet,
+    std::vector<const ApoGlobalInstallJournal*>* cohort,
+    const ApoGlobalInstallJournal** baseline,
+    std::wstring* errorMessage) {
+    if (cohort == nullptr || baseline == nullptr) return false;
+    std::uint64_t lastCleanupTime = 0;
+    for (const auto& entry : journalSet.restores) {
+        const auto& restore = entry.second;
+        if (!IsGlobalCleanupRestore(restore) ||
+            !SameName(restore.targetDllPath, installation.targetDllPath) ||
+            !SameName(restore.dllSha256, installation.dllSha256) ||
+            !SameName(restore.dllSignerThumbprint,
+                installation.dllSignerThumbprint)) {
+            continue;
+        }
+        lastCleanupTime = std::max(lastCleanupTime, restore.startedAtFileTime);
+    }
+    std::vector<const ApoGlobalInstallJournal*> currentCohort;
+    for (const auto& entry : journalSet.installs) {
+        const auto& candidate = entry.second;
+        if (!SameName(candidate.targetDllPath, installation.targetDllPath) ||
+            !SameName(candidate.dllSha256, installation.dllSha256) ||
+            !SameName(candidate.dllSignerThumbprint,
+                installation.dllSignerThumbprint) ||
+            candidate.startedAtFileTime <= lastCleanupTime ||
+            candidate.phase == ApoGlobalInstallJournalPhase::Prepared) {
+            continue;
+        }
+        currentCohort.push_back(&candidate);
+    }
+    if (currentCohort.empty()) {
+        if (errorMessage != nullptr) *errorMessage = L"找不到当前全局 APO 共享注册周期的写前基线。";
+        return false;
+    }
+    const auto first = std::min_element(currentCohort.begin(), currentCohort.end(),
+        [](const auto* left, const auto* right) {
+            return left->startedAtFileTime < right->startedAtFileTime;
+        });
+    *baseline = *first;
+    *cohort = std::move(currentCohort);
+    return true;
+}
+
+const ApoGlobalInstallJournalOperation* FindLatestOwnedSharedDesired(
+    std::span<const ApoGlobalInstallJournal* const> cohort,
+    const ApoGlobalInstallJournalOperation& identity,
+    const ApoGlobalInstallJournalOperation& baselineOperation) {
+    const ApoGlobalInstallJournal* latestJournal = nullptr;
+    const ApoGlobalInstallJournalOperation* latestOperation = nullptr;
+    for (const auto* journal : cohort) {
+        const auto* operation = FindSharedOperation(*journal, identity);
+        if (operation == nullptr) continue;
+        if (SameName(identity.objectPath, kAudioPolicyRegistryPath)) {
+            if (!journal->allowUnprotectedAudio ||
+                SameRegistryValue(operation->expectedValue,
+                    operation->desiredValue)) {
+                continue;
+            }
+        }
+        if (latestJournal == nullptr || journal->startedAtFileTime >
+                latestJournal->startedAtFileTime) {
+            latestJournal = journal;
+            latestOperation = operation;
+        }
+    }
+    return latestOperation != nullptr ? latestOperation : &baselineOperation;
+}
+
+bool BuildGlobalRestoreJournal(const ApoGlobalInstallJournal& installation,
+    const GlobalInstallJournalSet& journalSet,
+    ApoGlobalInstallJournal* restore, std::wstring* errorMessage) {
+    if (restore == nullptr || installation.isRestore ||
+        installation.phase != ApoGlobalInstallJournalPhase::AppliedPendingValidation ||
+        !std::all_of(installation.operations.begin(), installation.operations.end(),
+            [](const auto& operation) {
+                return operation.state == ApoGlobalInstallOperationState::Applied;
+            })) {
+        if (errorMessage != nullptr) {
+            *errorMessage = L"只能恢复已经完整写入且逐项读回的全局 APO 安装事务。";
+        }
+        return false;
+    }
+    std::vector<const ApoGlobalInstallJournal*> active;
+    if (!CollectActiveGlobalInstallations(journalSet, &active, errorMessage)) return false;
+    std::vector<const ApoGlobalInstallJournal*> otherActive;
+    for (const auto* candidate : active) {
+        if (SameName(candidate->transactionId, installation.transactionId)) continue;
+        if (!SameName(candidate->targetDllPath, installation.targetDllPath) ||
+            !SameName(candidate->dllSha256, installation.dllSha256) ||
+            !SameName(candidate->dllSignerThumbprint,
+                installation.dllSignerThumbprint)) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"其他端点仍使用不同身份的全局 APO，拒绝修改共享注册。";
+            }
+            return false;
+        }
+        otherActive.push_back(candidate);
+    }
+
+    ApoGlobalInstallJournal prepared = installation;
+    if (!CreateGuid(&prepared.transactionId)) {
+        if (errorMessage != nullptr) *errorMessage = L"无法创建全局 APO 恢复事务 GUID。";
+        return false;
+    }
+    prepared.relatedTransactionId = installation.transactionId;
+    prepared.isRestore = true;
+    prepared.phase = ApoGlobalInstallJournalPhase::RestorePending;
+    prepared.revision = 1;
+    FILETIME startedAt{};
+    GetSystemTimeAsFileTime(&startedAt);
+    prepared.startedAtFileTime =
+        (static_cast<std::uint64_t>(startedAt.dwHighDateTime) << 32) |
+        startedAt.dwLowDateTime;
+    prepared.operations.clear();
+
+    for (auto iterator = installation.operations.rbegin();
+         iterator != installation.operations.rend(); ++iterator) {
+        const auto& original = *iterator;
+        if (original.kind != ApoGlobalInstallOperationKind::RegistryValue ||
+            !IsEndpointFxRegistryPath(original.objectPath,
+                installation.endpointGuid)) {
+            continue;
+        }
+        if (!GlobalOperationCurrentMatches(original, errorMessage)) {
+            if (errorMessage != nullptr && errorMessage->empty()) {
+                *errorMessage = L"端点 EFX 已被外部修改，不能按安装前日志恢复。";
+            }
+            return false;
+        }
+        ApoGlobalInstallJournalOperation inverse = original;
+        inverse.state = ApoGlobalInstallOperationState::Planned;
+        inverse.expectedKeyExists = original.desiredKeyExists;
+        inverse.expectedValue = original.desiredValue;
+        inverse.desiredKeyExists = original.expectedKeyExists;
+        inverse.desiredValue = original.expectedValue;
+        prepared.operations.push_back(std::move(inverse));
+    }
+
+    if (otherActive.empty()) {
+        std::vector<const ApoGlobalInstallJournal*> cohort;
+        const ApoGlobalInstallJournal* baseline = nullptr;
+        if (!BuildCurrentSharedInstallCohort(installation, journalSet,
+                &cohort, &baseline, errorMessage)) return false;
+        prepared.allowUnprotectedAudio = baseline->allowUnprotectedAudio ||
+            std::any_of(cohort.begin(), cohort.end(), [](const auto* journal) {
+                if (!journal->allowUnprotectedAudio) return false;
+                return std::any_of(journal->operations.begin(),
+                    journal->operations.end(), [](const auto& operation) {
+                        return SameName(operation.objectPath,
+                                kAudioPolicyRegistryPath) &&
+                            !SameRegistryValue(operation.expectedValue,
+                                operation.desiredValue);
+                    });
+            });
+        for (auto iterator = baseline->operations.rbegin();
+             iterator != baseline->operations.rend(); ++iterator) {
+            const auto& original = *iterator;
+            if (original.kind == ApoGlobalInstallOperationKind::RegistryValue &&
+                !IsGlobalRegistrationPath(original.objectPath)) {
+                continue;
+            }
+            if (original.kind != ApoGlobalInstallOperationKind::ApoDllFile &&
+                !IsGlobalRegistrationPath(original.objectPath)) {
+                continue;
+            }
+            ApoGlobalInstallJournalOperation probe = original;
+            ApoGlobalInstallOperationSnapshot current;
+            if (!CaptureApoGlobalInstallOperationSnapshot(probe, &current,
+                    errorMessage)) {
+                return false;
+            }
+            const auto* latest = FindLatestOwnedSharedDesired(cohort,
+                original, original);
+            bool matchesInstalled = false;
+            if (original.kind == ApoGlobalInstallOperationKind::RegistryValue) {
+                matchesInstalled = latest->desiredKeyExists == current.keyExists &&
+                    SameRegistryValue(latest->desiredValue, current.registryValue);
+            } else {
+                matchesInstalled = latest->desiredFileExists == current.fileExists &&
+                    (!current.fileExists || SameName(latest->desiredFileSha256,
+                        current.fileSha256));
+            }
+            if (!matchesInstalled) {
+                if (errorMessage != nullptr && errorMessage->empty()) {
+                    *errorMessage = L"共享 APO 注册或 DLL 不再匹配最初安装结果，拒绝删除。";
+                }
+                return false;
+            }
+            ApoGlobalInstallJournalOperation inverse = original;
+            inverse.state = ApoGlobalInstallOperationState::Planned;
+            if (original.kind == ApoGlobalInstallOperationKind::RegistryValue) {
+                inverse.expectedKeyExists = current.keyExists;
+                inverse.expectedValue = current.registryValue;
+                inverse.desiredKeyExists = original.expectedKeyExists;
+                inverse.desiredValue = original.expectedValue;
+            } else {
+                inverse.expectedFileExists = current.fileExists;
+                inverse.expectedFileSha256 = current.fileSha256;
+                inverse.desiredFileExists = original.expectedFileExists;
+                inverse.desiredFileSha256 = original.expectedFileSha256;
+            }
+            prepared.operations.push_back(std::move(inverse));
+        }
+    }
+    if (prepared.operations.empty()) {
+        if (errorMessage != nullptr) *errorMessage = L"全局 APO 恢复事务没有可安全恢复的操作。";
+        return false;
+    }
+    if (!ValidateApoGlobalInstallJournal(prepared, errorMessage)) return false;
+    *restore = std::move(prepared);
+    return true;
+}
+
+ManagerResult RunGlobalRestoreTransaction(
+    const std::filesystem::path& restorePath,
+    ApoGlobalInstallJournal* journal) {
+    if (journal == nullptr || !journal->isRestore) {
+        return {kExitBlocked, L"全局 APO 恢复日志类型无效。"};
+    }
+    return RunGlobalInstallTransaction(restorePath, journal);
+}
+
+ManagerResult RunGlobalRestoreRequestForEndpoint(
+    const std::filesystem::path& storageDirectory,
+    const std::wstring& endpointGuid, bool* handled) {
+    if (handled == nullptr) return {kExitBlocked, L"全局 APO 恢复请求状态为空。"};
+    *handled = false;
+    GlobalInstallJournalSet journalSet;
+    std::wstring error;
+    if (!LoadGlobalInstallJournalSet(storageDirectory, &journalSet, &error)) {
+        return {kExitBlocked, L"无法安全读取全局 APO 事务目录。\n\n" + error};
+    }
+    std::vector<const ApoGlobalInstallJournal*> allActive;
+    if (!CollectActiveGlobalInstallations(journalSet, &allActive, &error)) {
+        *handled = true;
+        return {kExitBlocked, L"存在其他未完成的全局 APO 事务；为避免影响共享注册，暂停恢复。\n\n" + error};
+    }
+    (void)allActive;
+    std::vector<const ApoGlobalInstallJournal*> candidates;
+    for (const auto& entry : journalSet.installs) {
+        if (!SameName(entry.second.endpointGuid, endpointGuid)) continue;
+        const auto* existingRestore = FindRestoreForInstall(journalSet,
+            entry.second.transactionId);
+        if (existingRestore != nullptr &&
+            existingRestore->phase == ApoGlobalInstallJournalPhase::Restored) {
+            continue;
+        }
+        if (entry.second.phase == ApoGlobalInstallJournalPhase::Prepared &&
+            std::all_of(entry.second.operations.begin(), entry.second.operations.end(),
+                [](const auto& operation) {
+                    return operation.state == ApoGlobalInstallOperationState::Planned;
+                })) {
+            continue;
+        }
+        candidates.push_back(&entry.second);
+    }
+    if (candidates.empty()) return {0, L""};
+    *handled = true;
+    if (candidates.size() != 1) {
+        return {kExitBlocked, L"所选端点存在多个未恢复的全局 APO 安装事务，拒绝猜测恢复对象。"};
+    }
+    const auto& installation = *candidates.front();
+    const auto* existingRestore = FindRestoreForInstall(journalSet,
+        installation.transactionId);
+    if (existingRestore != nullptr) {
+        if (existingRestore->phase == ApoGlobalInstallJournalPhase::Restored) {
+            return {0, L"所选端点的全局 APO 已恢复。"};
+        }
+        const auto pathEntry = std::find_if(journalSet.restores.begin(),
+            journalSet.restores.end(), [existingRestore](const auto& entry) {
+                return &entry.second == existingRestore;
+            });
+        if (pathEntry == journalSet.restores.end()) {
+            return {kExitBlocked, L"找不到既有全局 APO 恢复日志路径。"};
+        }
+        if (!Confirm(L"将继续受保护日志中的全局 APO 恢复事务。\n\n恢复事务：" +
+                existingRestore->transactionId + L"\n\n继续吗？",
+                L"Meeting Audio Normalizer 全局 APO 恢复")) {
+            return {kExitCancelled, L"用户取消了全局 APO 恢复。"};
+        }
+        ApoGlobalInstallJournal journal = *existingRestore;
+        return RunGlobalRestoreTransaction(pathEntry->first, &journal);
+    }
+    if (installation.phase != ApoGlobalInstallJournalPhase::AppliedPendingValidation) {
+        return {kExitBlocked,
+            L"该端点全局 APO 安装未完成；请先使用 --resume 加安装事务 GUID 恢复，再执行恢复。\n\n事务：" +
+                installation.transactionId};
+    }
+    ApoGlobalInstallJournal restore;
+    if (!BuildGlobalRestoreJournal(installation, journalSet, &restore, &error)) {
+        return {kExitBlocked, L"全局 APO 只读恢复预检拒绝了请求；未修改设备。\n\n" + error};
+    }
+    std::wstring confirmation = L"将把以下端点恢复至本次全局 APO 安装前的 EFX 状态：\n\n" +
+        installation.endpointId;
+    std::vector<const ApoGlobalInstallJournal*> active;
+    if (!CollectActiveGlobalInstallations(journalSet, &active, &error)) {
+        return {kExitBlocked, L"无法确认共享 APO 当前使用端点。\n\n" + error};
+    }
+    const bool anotherEndpointActive = std::any_of(active.begin(), active.end(),
+        [&installation](const auto* candidate) {
+            return !SameName(candidate->transactionId, installation.transactionId) &&
+                !SameName(candidate->endpointGuid, installation.endpointGuid);
+        });
+    confirmation += anotherEndpointActive
+        ? L"\n\n其他端点仍使用共享 APO 注册；只恢复此端点的 EFX。"
+        : L"\n\n此端点是最后一个活动设备，将同时恢复共享注册、兼容策略及 DLL。";
+    confirmation += L"\n\n先保存恢复日志。继续吗？";
+    if (!Confirm(confirmation, L"Meeting Audio Normalizer 全局 APO 恢复")) {
+        return {kExitCancelled, L"用户取消了全局 APO 恢复。"};
+    }
+    std::filesystem::path restorePath;
+    BuildGlobalJournalPath(storageDirectory, restore.transactionId, true,
+        &restorePath);
+    std::error_code pathError;
+    if (std::filesystem::exists(restorePath, pathError) || pathError) {
+        return {kExitBlocked, L"全局 APO 恢复日志路径已存在或无法检查。"};
+    }
+    if (!SaveGlobalJournal(restorePath, restore, &error)) {
+        return {kExitBlocked, L"无法保存全局 APO 恢复写前日志；未修改设备。\n\n" + error};
+    }
+    return RunGlobalRestoreTransaction(restorePath, &restore);
+}
+
+ManagerResult RunGlobalResumeRestoreRequest(
+    const ApoInstallManagerRequest& request,
+    const std::filesystem::path& storageDirectory,
+    const std::filesystem::path& restorePath) {
+    std::wstring error;
+    ApoGlobalInstallJournal journal;
+    if (!LoadApoGlobalInstallJournal(restorePath.wstring(), &journal, &error) ||
+        !journal.isRestore || !SameName(journal.transactionId, request.transactionId)) {
+        return {kExitBlocked, L"全局 APO 恢复事务 GUID、文件或类型无效。\n\n" + error};
+    }
+    ApoGlobalInstallJournal installation;
+    std::filesystem::path installPath;
+    BuildGlobalJournalPath(storageDirectory, journal.relatedTransactionId, false,
+        &installPath);
+    if (!LoadApoGlobalInstallJournal(installPath.wstring(), &installation, &error) ||
+        installation.isRestore || !SameName(installation.endpointGuid,
+            journal.endpointGuid)) {
+        return {kExitBlocked, L"全局 APO 恢复事务无法绑定到原始安装日志。\n\n" + error};
+    }
+    if (!Confirm(L"将继续执行受保护全局 APO 恢复日志中的剩余操作。\n\n恢复事务：" +
+            journal.transactionId + L"\n\n继续吗？",
+            L"Meeting Audio Normalizer 全局 APO 恢复")) {
+        return {kExitCancelled, L"用户取消了全局 APO 恢复事务继续操作。"};
+    }
+    return RunGlobalRestoreTransaction(restorePath, &journal);
 }
 
 bool SavePreparedTransactions(std::span<const PlannedParentTransaction> transactions,
@@ -637,6 +1681,20 @@ ManagerResult RunInstallRequest(const ApoInstallManagerRequest& request) {
 
 ManagerResult RunResumeRequest(const ApoInstallManagerRequest& request) {
     std::wstring error;
+    std::filesystem::path storageDirectory;
+    if (GetExistingProtectedStorageDirectory(&storageDirectory, &error)) {
+        std::filesystem::path globalPath;
+        BuildGlobalJournalPath(storageDirectory, request.transactionId, false,
+            &globalPath);
+        std::error_code pathError;
+        const bool globalExists = std::filesystem::exists(globalPath, pathError);
+        if (pathError) {
+            return {kExitBlocked, L"无法检查全局 APO 恢复日志路径。"};
+        }
+        if (globalExists) {
+            return RunGlobalResumeRequest(request, globalPath, storageDirectory);
+        }
+    }
     std::filesystem::path executableDirectory;
     if (!GetExecutableDirectory(&executableDirectory, &error)) {
         return {kExitBlocked, L"无法定位安装管理器程序目录。\n\n" + error};
@@ -646,7 +1704,6 @@ ManagerResult RunResumeRequest(const ApoInstallManagerRequest& request) {
             L"Meeting Audio Normalizer APO 恢复")) {
         return {kExitCancelled, L"用户取消了事务恢复。"};
     }
-    std::filesystem::path storageDirectory;
     if (!CreateOrLoadStorageDirectory(&storageDirectory, &error)) {
         return {kExitBlocked, L"无法核验受保护事务目录。\n\n" + error};
     }
@@ -729,6 +1786,10 @@ ManagerResult RunRestoreRequestForEndpoint(
     if (!GetExistingProtectedStorageDirectory(&storageDirectory, &error)) {
         return {kExitBlocked, L"没有可安全读取的受保护 APO 安装事务目录。\n\n" + error};
     }
+    bool globalHandled = false;
+    auto globalRestore = RunGlobalRestoreRequestForEndpoint(storageDirectory,
+        endpointGuid, &globalHandled);
+    if (globalHandled || globalRestore.exitCode != 0) return globalRestore;
     ApoInstallJournal installation;
     bool alreadyRestored = false;
     if (!FindCompletedInstallationForEndpoint(storageDirectory,
@@ -841,6 +1902,19 @@ ManagerResult RunResumeRestoreRequest(const ApoInstallManagerRequest& request) {
     if (!GetExistingProtectedStorageDirectory(&storageDirectory, &error)) {
         return {kExitBlocked, L"无法核验受保护恢复事务目录。\n\n" + error};
     }
+    std::filesystem::path globalRestorePath;
+    BuildGlobalJournalPath(storageDirectory, request.transactionId, true,
+        &globalRestorePath);
+    std::error_code globalPathError;
+    const bool globalRestoreExists =
+        std::filesystem::exists(globalRestorePath, globalPathError);
+    if (globalPathError) {
+        return {kExitBlocked, L"无法检查全局 APO 恢复日志路径。"};
+    }
+    if (globalRestoreExists) {
+        return RunGlobalResumeRestoreRequest(request, storageDirectory,
+            globalRestorePath);
+    }
     const std::filesystem::path restorePath = storageDirectory /
         (L"restore-" + request.transactionId + L".apo-journal");
     ApoInstallJournal restoreJournal;
@@ -880,8 +1954,7 @@ ManagerResult RunRequest(const ApoInstallManagerRequest& request) {
         return RunInstallRequest(request);
     }
     if (request.action == ApoInstallManagerAction::InstallGlobalEndpoint) {
-        return {kExitBlocked,
-            L"传统全局 APO 安装路径尚未完成离线事务验证；没有修改设备。"};
+        return RunGlobalInstallRequest(request);
     }
     if (request.action == ApoInstallManagerAction::ResumeTransaction) {
         return RunResumeRequest(request);

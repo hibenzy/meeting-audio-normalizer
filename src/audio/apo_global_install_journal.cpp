@@ -14,8 +14,8 @@ namespace meeting_audio {
 namespace {
 
 constexpr std::array<std::uint8_t, 8> kFileMagic =
-    {'M', 'N', 'A', 'G', 'L', 'J', '1', 0};
-constexpr std::uint32_t kFileVersion = 1;
+    {'M', 'N', 'A', 'G', 'L', 'J', '2', 0};
+constexpr std::uint32_t kFileVersion = 2;
 constexpr std::size_t kFileHeaderSize = kFileMagic.size() + 12;
 constexpr std::size_t kMaxJournalSize = 1024 * 1024;
 constexpr std::size_t kMaxRegistryValueSize = 64 * 1024;
@@ -324,7 +324,11 @@ bool SerializePayload(const ApoGlobalInstallJournal& journal,
     writer.PutU32(journal.osBuild);
     if (!writer.PutString(journal.sourceDllPath) ||
         !writer.PutString(journal.targetDllPath) ||
-        !writer.PutString(journal.dllSha256)) return false;
+        !writer.PutString(journal.dllSha256) ||
+        !writer.PutString(journal.managerSha256) ||
+        !writer.PutString(journal.dllSignerName) ||
+        !writer.PutString(journal.dllSignerThumbprint)) return false;
+    writer.PutU64(journal.startedAtFileTime);
     writer.PutU8(journal.allowUnprotectedAudio ? 1 : 0);
     if (!writer.PutFxSnapshot(journal.originalFx) ||
         journal.operations.size() > kMaxOperations) return false;
@@ -370,6 +374,10 @@ bool DeserializePayload(const std::uint8_t* payload, std::size_t size,
         !reader.GetString(&decoded.sourceDllPath) ||
         !reader.GetString(&decoded.targetDllPath) ||
         !reader.GetString(&decoded.dllSha256) ||
+        !reader.GetString(&decoded.managerSha256) ||
+        !reader.GetString(&decoded.dllSignerName) ||
+        !reader.GetString(&decoded.dllSignerThumbprint) ||
+        !reader.GetU64(&decoded.startedAtFileTime) ||
         !reader.GetU8(&allowUnprotectedAudio) || allowUnprotectedAudio > 1 ||
         !reader.GetFxSnapshot(&decoded.originalFx) ||
         !reader.GetU32(&operationCount) || operationCount > kMaxOperations) {
@@ -443,7 +451,7 @@ bool ValidateApoGlobalInstallJournal(const ApoGlobalInstallJournal& journal,
     const std::filesystem::path source(journal.sourceDllPath);
     const std::filesystem::path target(journal.targetDllPath);
     const std::wstring endpointSuffix = L"." + journal.endpointGuid;
-    if (journal.schemaVersion != 1 || journal.revision == 0 ||
+    if (journal.schemaVersion != 2 || journal.revision == 0 ||
         !IsCanonicalGuid(journal.transactionId) ||
         (journal.isRestore && !IsCanonicalGuid(journal.relatedTransactionId)) ||
         (!journal.isRestore && !journal.relatedTransactionId.empty()) ||
@@ -455,7 +463,10 @@ bool ValidateApoGlobalInstallJournal(const ApoGlobalInstallJournal& journal,
         journal.osBuild < 19041 || !source.is_absolute() || !target.is_absolute() ||
         !SameName(source.filename().native(), kDllFileName) ||
         !SameName(target.filename().native(), kDllFileName) ||
-        !IsSha256(journal.dllSha256) || journal.operations.empty() ||
+        !IsSha256(journal.dllSha256) || !IsSha256(journal.managerSha256) ||
+        !ValidString(journal.dllSignerName, false) ||
+        !IsSha256(journal.dllSignerThumbprint) || journal.startedAtFileTime == 0 ||
+        journal.operations.empty() ||
         journal.operations.size() > kMaxOperations ||
         !ValidString(journal.lastError)) {
         SetError(errorMessage, L"传统 APO 事务日志的版本、身份、路径或长度字段无效。");
@@ -493,8 +504,11 @@ bool ValidateApoGlobalInstallJournal(const ApoGlobalInstallJournal& journal,
             return false;
         }
         if (operation.kind == ApoGlobalInstallOperationKind::RegistryValue) {
-            if (!IsAllowedRegistryPath(operation.objectPath, journal.endpointGuid,
-                    journal.allowUnprotectedAudio) ||
+            const bool policyReadOnly = SameName(operation.objectPath, kAudioPolicyPath) &&
+                operation.expectedKeyExists == operation.desiredKeyExists &&
+                SameValue(operation.expectedValue, operation.desiredValue);
+            if ((!IsAllowedRegistryPath(operation.objectPath, journal.endpointGuid,
+                    journal.allowUnprotectedAudio) && !policyReadOnly) ||
                 (!operation.expectedKeyExists && operation.expectedValue.has_value()) ||
                 (!operation.desiredKeyExists && operation.desiredValue.has_value()) ||
                 operation.expectedFileExists || operation.desiredFileExists ||
@@ -638,6 +652,7 @@ bool CompleteApoGlobalInstallJournalOperation(ApoGlobalInstallJournal* journal,
         return false;
     }
     journal->operations[operationIndex].state = ApoGlobalInstallOperationState::Applied;
+    journal->lastError.clear();
     const bool allApplied = std::all_of(journal->operations.begin(),
         journal->operations.end(), [](const auto& operation) {
             return operation.state == ApoGlobalInstallOperationState::Applied;
@@ -667,6 +682,7 @@ bool RecordApoGlobalInstallJournalOperationRecovered(
         return false;
     }
     journal->operations[operationIndex].state = ApoGlobalInstallOperationState::Applied;
+    journal->lastError.clear();
     const bool allApplied = std::all_of(journal->operations.begin(),
         journal->operations.end(), [](const auto& operation) {
             return operation.state == ApoGlobalInstallOperationState::Applied;

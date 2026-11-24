@@ -111,6 +111,7 @@ add_library(meeting_audio_system_gain STATIC
     src/audio/apo_pnp_provision_journal.cpp
     src/audio/apo_pnp_provision_executor.cpp
     src/audio/win32_apo_driver_package.cpp
+    src/audio/win32_apo_global_install_device_store.cpp
     src/audio/win32_apo_install_journal_device_store.cpp
     src/audio/win32_apo_pnp_package_stager.cpp
     src/audio/win32_apo_pnp_provision_device_store.cpp
@@ -121,7 +122,7 @@ add_library(meeting_audio_system_gain STATIC
 
 target_include_directories(meeting_audio_system_gain PUBLIC include)
 target_link_libraries(meeting_audio_system_gain PUBLIC
-    advapi32 bcrypt cfgmgr32 mmdevapi newdev ole32 setupapi uuid
+    advapi32 bcrypt cfgmgr32 crypt32 mmdevapi newdev ole32 setupapi uuid wintrust
 )
 
 if(MSVC)
@@ -478,7 +479,9 @@ if(BUILD_TESTING)
         target_compile_options(apo_global_install_journal_tests PRIVATE /W4 /permissive- /EHsc /utf-8)
     endif()
 
-    add_test(NAME apo_global_install_journal_tests COMMAND apo_global_install_journal_tests)
+    add_dependencies(apo_global_install_journal_tests meeting_audio_system_apo_test)
+    add_test(NAME apo_global_install_journal_tests
+        COMMAND apo_global_install_journal_tests $<TARGET_FILE:meeting_audio_system_apo_test>)
 
     find_program(POWERSHELL_EXECUTABLE NAMES pwsh powershell)
     if(POWERSHELL_EXECUTABLE)
