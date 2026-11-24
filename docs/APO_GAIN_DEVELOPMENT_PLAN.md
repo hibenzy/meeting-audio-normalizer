@@ -1,8 +1,8 @@
 # 会话音量到顶后的 APO 增益与播放设备选择
 
-**当前进度（2026-11-25，C1 完成；C2 离线实现完成，设备验收待执行）**　APO 控制、设备选择、逐端点恢复与多会话音量调度已有离线实现，分支为 `codex/apo-device-gain-plan`，计划基线为 `e8bc8f3b6a82c7a200a697c517bd5732cb77b7ca`。`.14` 的旧组件化父事务 `{999B70E5-0D17-41A9-BCB3-0D8C26B7FD47}` 仍保留在 `Applying`，没有续办。C1 已重新采集设备/音量基线，并核验、移除无设备引用的两个旧测试驱动包。C2-2 已完成传统全局注册读写、受保护日志执行器、共享端点恢复规划、签名身份校验及离线测试；Debug/Release 全量 CTest 均 22/22 通过，Release CLI self-test 通过。已准备 TEST_ONLY 签名包，但在源代码提交后必须重建并重签以绑定正确 commit。此时尚未在设备安装、注册或刷新音频服务。下一步先复核当前设备状态，再在 `.14` XinYi A2DP 做 0 dB 加载和精确恢复验证，通过后再测 `.100`。实际 AudioDG 加载、回调、增益变化及完整恢复仍未通过。Win11 只有兼容设计/静态检查，没有实机验收。执行顺序与阻塞分析见[传统注册推进计划](#apo-global-registration-plan-20261125)及文末执行记录。
+**当前进度（2026-11-25：C1 与 C2-2 离线验证完成；`.14` 安装事务成功，APO 运行时验收未通过）**　分支为 `codex/apo-device-gain-plan`，计划基线为 `e8bc8f3b6a82c7a200a697c517bd5732cb77b7ca`。旧组件化父事务 `{999B70E5-0D17-41A9-BCB3-0D8C26B7FD47}` 仍留存，未续办。C2-2 传统全局注册执行器已在 `.14` XinYi Stereo A2DP 写入并独立回读端点 EFX、COM/AudioEngine 注册和受保护 DLL；设备仍在线。交互会话基线确认 XinYi 是活动的默认播放端点，静音 PCM 探测在会话 2 完成，但随后系统未观察到任何进程加载本产品 APO DLL。APO 初始化、连续回调、增益、端点隔离和精确恢复均未通过或未运行，因此 `.14` 不验收，`.100` 暂不开始。源码修复提交 `422f350f2af1f2ce51289fc7bdcab686dedb2d34` 已推送 GitHub；C2-2 Debug/Release 全量 CTest 各 22/22，Release CLI self-test 通过。TEST_ONLY 包、设备事务、运行时探测及下一步诊断证据见文末 2026-11-25 实机记录。Win11 只有兼容设计/静态检查，没有实机验收。
 
-**阅读顺序。** 下文原组件化设计和按日期排列的实施记录保留用于追溯；涉及下一步执行顺序时，以文末 2026-11-25 传统注册评估计划及其“现阶段阻塞分析与 C2 执行单”为准。旧记录中的 `--resume` 命令及临时目录不是当前执行指令。
+**阅读顺序。** 下文原组件化设计和按日期排列的实施记录保留用于追溯；设备现状以文末最新实机记录为准，后续诊断顺序以 2026-11-25 传统注册计划及其“现阶段阻塞分析与 C2 执行单”为准。旧记录中的 `--resume` 命令及临时目录不是当前执行指令。
 
 方案始于 2026-11-21，基于 GitHub `v1.0.0`（`d901ae4`），工作分支为 `codex/apo-device-gain-plan`。本文中的增益、时间和测量容差为首轮验收建议值。
 
@@ -623,3 +623,39 @@ ctest --test-dir build-vs -C Release --output-on-failure
 - **设备状态：** 此记录写入时没有启动安装事务；未修改 `.14` 或 `.100` 的设备注册表、EFX、音频服务或驱动。`.14` 最新基线和目标 endpoint GUID 必须现场重采；先在 XinYi Stereo A2DP 上做 0 dB 测试并精确恢复，再决定是否进入 `.100`。实际 APO 注册、AudioDG 模块加载、回调、测得增益和逐值恢复均为 **NOT_RUN**。
 
 **后续执行门槛：** 先提交并推送 C2-2 源码/文档，按提交号重建签名包；逐机核对包摘要、测试证书信任、OS/设备/待重启状态和端点 GUID。首次设备写入仍以单端点 TEST_ONLY 0 dB 为限。只有结构回读、AudioDG 模块、APO 初始化与连续回调均有独立证据且恢复差异为零，才将该设备标记为通过，并进入自动补偿实现与验收。`.14` 通过后才轮到 `.100`；若要求系统重启，保留待重启事务并停下，不自动重启。
+
+#### C2-2 实机执行记录：`.14` 注册安装与运行时门槛（2026-11-25）
+
+**源码修复与制品。** 提交 `422f350f2af1f2ce51289fc7bdcab686dedb2d34`（`Fix APO registry write access`）已推送至 GitHub `codex/apo-device-gain-plan`。修复点是正常注册表值写入句柄曾请求不必要的 `DELETE` 权限；XinYi 的 `FxProperties` ACL 不授予该权限，导致写入返回 Win32 5。安装路径现在只请求读取/设置值所需权限；真正删除键的恢复路径仍独立请求 `DELETE`，没有修改目标 ACL。基于该提交重建的 Win10 TEST_ONLY 包位于 `.14` `D:\TEMP\MNA-APO-C2-TEST_ONLY-422f350-regaccessfix`，ZIP SHA-256 `7F1F936DBAD905E17B5267487CC1E7E4B135102CC87700BF4FB5FF403BECC9AE`。管理器 Authenticode 有效；安装 DLL SHA-256 `1BE4A441C81A845A3CC60D803278B865B75CD7414F8C8965F2C2C7F6AAA98595`，签名者 `CN=Meeting Audio Normalizer APO Local Test`，thumbprint `19B10D644AB89D1A57DE9AB607CB08E2E740874C`。该包是仅供本机验证的 TEST_ONLY 包，不是生产签名。
+
+**安装与独立结构回读。** `.14` 为 Windows 10 Enterprise LTSC x64 build `19044.7846`。目标为活动、默认的 `耳机 (XinYi Stereo)` A2DP 输出，endpoint GUID `{8DF32C08-20EB-4C49-BACA-64C1A9102CB7}`。用户已批准该端点的 0 dB TEST_ONLY 安装。安装事务 `{5F49F80B-6A69-4C64-8319-F6EDE2A228A4}` 写入受保护 journal `C:\ProgramData\MeetingAudioNormalizerApoTransactions\global-{5F49F80B-6A69-4C64-8319-F6EDE2A228A4}.apo-journal`；修复访问权限后管理器报告事务完成，未再次续办旧 PnP 父事务。管理员独立读取确认 Endpoint EFX 的 Composite 链含本产品 CLSID `{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}`，对应 COM `InProcServer32`、AudioEngine APO 元数据及受保护 DLL 均存在，DLL 摘要和签名与包匹配。此项判为 **PASS（安装结构）**，不能替代运行时加载。
+
+安装后 XinYi 端点仍为 PnP `OK`，`AudioEndpointBuilder` 与 `Audiosrv` 均运行；`DisableProtectedAudioDG=1` 是既有策略值，安装未更改。未执行重启，也未恢复本次全局注册事务。旧组件化 journal `{999B70E5-0D17-41A9-BCB3-0D8C26B7FD47}` 保留不动。
+
+**交互会话运行时探测。** `.14` 的交互登录会话为 Session ID 2。此前把受限用户探测日志写到 `D:\TEMP` 时没有生成报告；ACL 回读显示该目录只给 `SYSTEM` 和 `Administrators` 完全控制、`BUILTIN\Users` 只有读取/执行。没有修改 ACL；把小型探测报告改写到用户实际 Documents 路径 `D:\Documents` 后，交互计划任务以 `benzy` Limited/Interactive 身份完成，`LastTaskResult=0`。报告 `D:\Documents\apo-c2-ui-runtime-20261125c.json` SHA-256 `21E4FC646CB9EF1131C7D61AB2A6C6EE763C64B01B2BEAADD9FE9E88636166B8` 记录脚本确在 Session 2 执行，并播放 192,044 字节的全零 PCM WAV；因此没有发出可听测试音。
+
+同一 Session 2 中运行只读设备基线采集器成功，报告 `D:\Documents\apo-c2-interactive-session-20261125.json` SHA-256 `2765DF8D0FB8E9AAC48C780108CE09222406337C1EDF4FB1887CDD92022A9B34`：P12 `耳机 (XinYi Stereo)` 为 `active`、`default_console=true`、`default_communications=true`，并报告 `PRODUCT_APO_REFERENCE_FOUND`、`product_effect_referenced=true`、`legacy_r6_referenced=false`；音频策略仍为 1。该会话基线把静音流的默认路由核实为 XinYi。探测随后只看到 AudioDG PID `4768`（Session 0），脚本结果 `ApoModuleHits` 为空；管理员再运行 `tasklist /m MeetingAudioNormalizerSystemGainAPO.dll` 也没有进程匹配。最近 30 分钟的 `Microsoft-Windows-Audio/Operational` 与 `Microsoft-Windows-Audio/PlaybackManager` 中未找到匹配 APO/效果/端点的 Warning/Error。结论为 **运行时模块加载未观察到，加载门槛未通过**；现有证据不能确定是 EFX 激活、APO 类激活、进程/流创建时序还是其他 Windows 音频兼容原因。
+
+**分层判定。**
+
+| 门槛 | 结果 | 证据/缺口 |
+| --- | --- | --- |
+| 包身份与签名 | PASS | 包、管理器、DLL 的摘要/签名已核验 |
+| 全局注册与端点 EFX 写入 | PASS | 管理器事务完成后由管理员独立读回 |
+| `.14` 设备状态与默认路由 | PASS | PnP `OK`；Session 2 基线确认 XinYi 活动且为 Console/Communications 默认 |
+| AudioDG 加载产品 DLL | FAIL / NOT OBSERVED | 静音默认端点流后无进程映射产品 DLL；AudioDG PID 4768 在 Session 0 |
+| APO `Initialize` 与连续处理回调 | NOT_RUN | 尚无初始化日志、回调计数或流内观测 |
+| 0 dB 独立输出验证、增益、限幅 | NOT_RUN | 本轮只播全零 PCM，没有非零音频测量 |
+| 端点隔离与精确恢复 | NOT_RUN | 尚未恢复 journal，也未比较恢复前后逐值快照 |
+| `.100` 验收 | DEFERRED | 等待 `.14` 完成运行时、增益与恢复闭环；`.100` 另有 `LEGACY_R6_RECOVERY_REQUIRED` 阻塞 |
+
+**UAC 与自动化记录。** 本轮从 `.14` RDP PowerShell 发起的提升只读探测显示空白安全桌面，`Start-Process -Verb RunAs` 最终返回“操作已被用户取消”；没有观察到提升探测进程，也没有由该次请求产生系统写入。非提升、Interactive 计划任务可运行，但输出必须写到用户有权限的路径；后续不要因 UAC 画面不可见而盲发确认键。需要管理员证据时优先从已有授权的 SSH 管理上下文做只读采集，必须有 GUI/UAC 的操作再定位安全桌面的可视自动化通道。
+
+**下一步执行顺序。**
+
+1. 保留本次 journal 和当前注册表/设备状态，不重复安装、不改写 `DisableProtectedAudioDG`，也不续办旧 PnP journal。
+2. 以只读方式采集 AudioDG/COM 激活失败证据：检查完整 Audio Operational/PlaybackManager 事件区间、可用的 AudioEngine/APO ETW Provider 与 HRESULT；记录 AudioDG PID、Session ID、模块清单。若系统日志没有原因，再用可控 ETW 会话短时跟踪一次端点流建立，结束后导出 ETL 并校验时间窗。
+3. 核对该提交生成的 APO 元数据与 Windows 实际 EFX 发现要求（类工厂属性、AudioEngine 注册项、`FxProperties` property key/type/顺序、进程位数与签名）。先用只读报告列出实值与官方约束，确认缺项后才做单字段修复；所有写入都先做本事务 journal 与读回计划。
+4. 通过可见交互任务对 XinYi 默认端点重新触发流；先用全零流复测模块映射，再以限时、低幅度的非零信号验证 APO 初始化及连续回调。对照输入/输出捕获证明 0 dB 路径不改样，且非零增益达到设定值、限幅正常；不以单纯 DLL 存在、注册表引用或 AudioDG 进程存在作为通过。
+5. 运行本事务恢复，逐项比对 FxProperties、共享注册、策略和 DLL 与安装前快照，差异为零且 XinYi 仍可用后，才把 `.14` 这一设备路径标为通过。
+6. 只有 `.14` XinYi 闭环通过后，处理 `.14` Realtek；再先解决 `.100` 的旧版 R6 恢复状态，确认它的基线与恢复门禁后才安装/测试 `.100`。Win11 仍只有兼容检查，不标记实机通过。
