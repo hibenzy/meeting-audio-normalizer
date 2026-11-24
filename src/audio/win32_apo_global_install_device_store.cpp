@@ -228,7 +228,7 @@ bool SetRegistryValue(const ApoGlobalInstallJournalOperation& operation,
         HKEY key = nullptr;
         DWORD disposition = 0;
         const REGSAM access = KEY_QUERY_VALUE | KEY_SET_VALUE |
-            KEY_ENUMERATE_SUB_KEYS | DELETE | KEY_WOW64_64KEY;
+            KEY_ENUMERATE_SUB_KEYS | KEY_WOW64_64KEY;
         const LSTATUS status = operation.expectedKeyExists
             ? RegOpenKeyExW(HKEY_LOCAL_MACHINE, operation.objectPath.c_str(),
                 0, access, &key)
