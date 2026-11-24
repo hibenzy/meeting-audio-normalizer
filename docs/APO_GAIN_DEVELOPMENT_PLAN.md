@@ -337,3 +337,5 @@ Release GUI 的只读检查关联到当前 Realtek 默认端点及受支持音�
 ```powershell
 Start-Process -FilePath "$env:TEMP\MNA-APO-67c59b7-A489205E\meeting_normalizer_apo_manager.exe" -ArgumentList '--resume {A489205E-DEB8-430B-96BD-65AE5A7C733B}' -Verb RunAs -Wait
 ```
+
+2026-11-24 用户实际运行上述命令时收到“系统找不到指定的文件”。复核发现 `.14` 的用户级 `TEMP` 实际为 `R:\Temp`，而此前解压目录位于 `C:\Users\benzy\AppData\Local\Temp`，导致命令路径错位。现已将完整 Win10 包解压至 `R:\Temp\MNA-APO-67c59b7-A489205E`；该路径下管理器文件存在、Authenticode 为 `Valid`，`apo-packages\AudioDeviceExtension.inf` 存在。此次只修正临时目录中的测试包位置，没有启动管理器或写设备。使用 `.14` 普通 PowerShell 中的 `$env:TEMP` 路径重试后，再检查同一事务日志和 SetupAPI 记录。
