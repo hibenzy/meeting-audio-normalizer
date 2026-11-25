@@ -22,12 +22,14 @@ struct ApoPnpProvisionPreflightResult {
 
 namespace detail {
 
-// The caller builds this list with DI_FLAGSEX_INSTALLEDDRIVER. Require exactly
-// one entry and require it to identify the installed INF or its original INF.
-bool HasExactCurrentBaseDriverCandidate(
-    std::span<const std::wstring> candidateInfPaths,
-    std::wstring_view currentPublishedInfPath,
-    std::wstring_view expectedInfName);
+bool SelectMostSpecificApoExtensionHardwareId(
+    std::span<const std::wstring> deviceHardwareIds,
+    std::span<const std::wstring> extensionModelHardwareIds,
+    std::wstring* selectedHardwareId);
+
+bool IsUniqueApoPnpHardwareIdTarget(
+    std::span<const std::wstring> matchingDeviceInstanceIds,
+    std::wstring_view targetParentInstanceId);
 
 bool AreApoPnpProvisionTargetsBound(
     std::wstring_view parentInstanceId,
@@ -79,6 +81,7 @@ public:
 
 private:
     ApoPnpProvisionJournal boundJournal_;
+    std::filesystem::path extensionPackageDirectory_;
     Win32ApoPnpPackageStager extensionPackageStager_;
     Win32ApoPnpPackageStager componentPackageStager_;
 };

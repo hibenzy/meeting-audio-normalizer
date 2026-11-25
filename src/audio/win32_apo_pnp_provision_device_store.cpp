@@ -17,6 +17,7 @@
 #include <setupapi.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <filesystem>
 #include <limits>
@@ -199,6 +200,219 @@ bool ReadDevicePropertyString(HDEVINFO deviceInfoSet,
         return false;
     }
     value->assign(buffer.begin(), end);
+    return true;
+}
+
+bool ReadInfStringField(INFCONTEXT* context, DWORD fieldIndex,
+    std::wstring* value) {
+    if (context == nullptr || value == nullptr) return false;
+    DWORD required = 0;
+    if (!SetupGetStringFieldW(context, fieldIndex, nullptr, 0, &required) ||
+        required == 0 || required > 4096) {
+        return false;
+    }
+    std::vector<wchar_t> buffer(required, L'\0');
+    if (!SetupGetStringFieldW(context, fieldIndex, buffer.data(), required,
+            nullptr)) {
+        return false;
+    }
+    value->assign(buffer.data());
+    return true;
+}
+
+bool ReadDeviceHardwareIds(DEVINST devInst,
+    std::vector<std::wstring>* hardwareIds, bool* hasHardwareIds,
+    std::wstring* errorMessage) {
+    if (hardwareIds == nullptr || hasHardwareIds == nullptr) {
+        SetError(errorMessage, L"PnP 硬件 ID 输出无效。");
+        return false;
+    }
+    hardwareIds->clear();
+    *hasHardwareIds = false;
+    ULONG registryType = 0;
+    ULONG requiredBytes = 0;
+    CONFIGRET status = CM_Get_DevNode_Registry_PropertyW(devInst,
+        CM_DRP_HARDWAREID, &registryType, nullptr, &requiredBytes, 0);
+    if (status == CR_NO_SUCH_VALUE) return true;
+    if ((status != CR_BUFFER_SMALL && status != CR_SUCCESS) ||
+        requiredBytes == 0 || requiredBytes % sizeof(wchar_t) != 0 ||
+        requiredBytes > 1024 * 1024) {
+        SetError(errorMessage, L"读取设备硬件 ID 列表失败: ConfigMgr status " +
+            std::to_wstring(status));
+        return false;
+    }
+    std::vector<wchar_t> buffer(requiredBytes / sizeof(wchar_t) + 1, L'\0');
+    ULONG bufferBytes = static_cast<ULONG>(buffer.size() * sizeof(wchar_t));
+    status = CM_Get_DevNode_Registry_PropertyW(devInst, CM_DRP_HARDWAREID,
+        &registryType, buffer.data(), &bufferBytes, 0);
+    if (status != CR_SUCCESS || registryType != REG_MULTI_SZ ||
+        bufferBytes > buffer.size() * sizeof(wchar_t)) {
+        SetError(errorMessage, L"读取设备硬件 ID 多字符串失败: ConfigMgr status " +
+            std::to_wstring(status));
+        return false;
+    }
+    const std::size_t characterCount = bufferBytes / sizeof(wchar_t);
+    std::size_t offset = 0;
+    while (offset < characterCount && buffer[offset] != L'\0') {
+        const auto begin = buffer.begin() + static_cast<std::ptrdiff_t>(offset);
+        const auto end = std::find(begin,
+            buffer.begin() + static_cast<std::ptrdiff_t>(characterCount), L'\0');
+        if (end == buffer.begin() + static_cast<std::ptrdiff_t>(characterCount)) {
+            SetError(errorMessage, L"设备硬件 ID 多字符串未正确终止。");
+            return false;
+        }
+        hardwareIds->emplace_back(begin, end);
+        offset = static_cast<std::size_t>(std::distance(buffer.begin(), end)) + 1;
+    }
+    *hasHardwareIds = !hardwareIds->empty();
+    return true;
+}
+
+bool ReadExtensionModelHardwareIds(const std::filesystem::path& infPath,
+    std::vector<std::wstring>* hardwareIds, std::wstring* errorMessage) {
+    if (hardwareIds == nullptr || infPath.empty()) {
+        SetError(errorMessage, L"Extension INF 硬件 ID 查询输入无效。");
+        return false;
+    }
+    hardwareIds->clear();
+    const HINF inf = SetupOpenInfFileW(infPath.c_str(), nullptr,
+        INF_STYLE_WIN4, nullptr);
+    if (inf == INVALID_HANDLE_VALUE) {
+        SetError(errorMessage, L"打开 Extension INF 以读取模型失败: " +
+            Win32ErrorText(GetLastError()));
+        return false;
+    }
+    struct InfCloser final {
+        HINF value;
+        ~InfCloser() { SetupCloseInfFile(value); }
+    } closer{inf};
+
+    bool foundApplicableModelSection = false;
+    INFCONTEXT manufacturer{};
+    if (!SetupFindFirstLineW(inf, L"Manufacturer", nullptr, &manufacturer)) {
+        SetError(errorMessage, L"Extension INF 缺少可读取的 Manufacturer 节。");
+        return false;
+    }
+    do {
+        std::array<wchar_t, 256> actualSection{};
+        DWORD required = 0;
+        if (!SetupDiGetActualModelsSectionW(&manufacturer, nullptr,
+                actualSection.data(), static_cast<DWORD>(actualSection.size()),
+                &required, nullptr)) {
+            continue;
+        }
+        INFCONTEXT model{};
+        if (!SetupFindFirstLineW(inf, actualSection.data(), nullptr, &model)) {
+            continue;
+        }
+        foundApplicableModelSection = true;
+        do {
+            const DWORD fieldCount = SetupGetFieldCount(&model);
+            for (DWORD field = 2; field <= fieldCount; ++field) {
+                std::wstring hardwareId;
+                if (!ReadInfStringField(&model, field, &hardwareId)) {
+                    SetError(errorMessage, L"读取 Extension INF 模型硬件 ID 失败。");
+                    return false;
+                }
+                hardwareIds->push_back(std::move(hardwareId));
+            }
+        } while (SetupFindNextLine(&model, &model));
+    } while (SetupFindNextLine(&manufacturer, &manufacturer));
+
+    if (!foundApplicableModelSection || hardwareIds->empty()) {
+        SetError(errorMessage, L"Extension INF 没有当前 Windows 架构和版本适用的设备模型。");
+        return false;
+    }
+    return true;
+}
+
+bool ResolveUniqueApoExtensionHardwareId(
+    std::wstring_view parentInstanceId,
+    const std::filesystem::path& extensionInfPath,
+    std::wstring* selectedHardwareId,
+    std::wstring* errorMessage) {
+    if (selectedHardwareId == nullptr || parentInstanceId.empty()) {
+        SetError(errorMessage, L"Extension 硬件 ID 解析输入无效。");
+        return false;
+    }
+    selectedHardwareId->clear();
+    DeviceInfoSet set(SetupDiGetClassDevsW(nullptr, nullptr, nullptr,
+        DIGCF_ALLCLASSES | DIGCF_PRESENT));
+    if (set.get() == INVALID_HANDLE_VALUE) {
+        SetError(errorMessage, L"枚举当前设备以解析 Extension 硬件 ID 失败: " +
+            Win32ErrorText(GetLastError()));
+        return false;
+    }
+    SP_DEVINFO_DATA parentDevice{};
+    parentDevice.cbSize = sizeof(parentDevice);
+    bool parentFound = false;
+    if (!FindPresentDevice(set.get(), parentInstanceId, &parentDevice,
+            &parentFound, errorMessage)) {
+        return false;
+    }
+    if (!parentFound) {
+        SetError(errorMessage, L"Extension 硬件 ID 解析时目标父设备已离线。");
+        return false;
+    }
+
+    std::vector<std::wstring> parentHardwareIds;
+    bool parentHasHardwareIds = false;
+    if (!ReadDeviceHardwareIds(parentDevice.DevInst, &parentHardwareIds,
+            &parentHasHardwareIds, errorMessage) || !parentHasHardwareIds) {
+        if (errorMessage != nullptr && errorMessage->empty()) {
+            *errorMessage = L"父设备没有可读取的硬件 ID，拒绝安装 Extension 包。";
+        }
+        return false;
+    }
+    std::vector<std::wstring> extensionModelHardwareIds;
+    if (!ReadExtensionModelHardwareIds(extensionInfPath,
+            &extensionModelHardwareIds, errorMessage)) {
+        return false;
+    }
+    if (!detail::SelectMostSpecificApoExtensionHardwareId(parentHardwareIds,
+            extensionModelHardwareIds, selectedHardwareId)) {
+        SetError(errorMessage,
+            L"当前父设备硬件 ID 与已签名 Extension INF 的模型不匹配。");
+        return false;
+    }
+
+    std::vector<std::wstring> matchingInstanceIds;
+    for (DWORD index = 0;; ++index) {
+        SP_DEVINFO_DATA candidate{};
+        candidate.cbSize = sizeof(candidate);
+        if (!SetupDiEnumDeviceInfo(set.get(), index, &candidate)) {
+            if (GetLastError() == ERROR_NO_MORE_ITEMS) break;
+            SetError(errorMessage, L"核对 Extension 硬件 ID 设备范围失败: " +
+                Win32ErrorText(GetLastError()));
+            return false;
+        }
+        std::vector<std::wstring> candidateHardwareIds;
+        bool candidateHasHardwareIds = false;
+        if (!ReadDeviceHardwareIds(candidate.DevInst, &candidateHardwareIds,
+                &candidateHasHardwareIds, errorMessage)) {
+            return false;
+        }
+        if (!candidateHasHardwareIds ||
+            std::none_of(candidateHardwareIds.begin(), candidateHardwareIds.end(),
+                [selectedHardwareId](const std::wstring& candidateHardwareId) {
+                    return SameName(candidateHardwareId, *selectedHardwareId);
+                })) {
+            continue;
+        }
+        std::wstring instanceId;
+        if (!ReadDeviceInstanceId(set.get(), &candidate, &instanceId,
+                errorMessage)) {
+            return false;
+        }
+        matchingInstanceIds.push_back(std::move(instanceId));
+    }
+    if (!detail::IsUniqueApoPnpHardwareIdTarget(matchingInstanceIds,
+            parentInstanceId)) {
+        SetError(errorMessage, L"Extension INF 硬件 ID " + *selectedHardwareId +
+            L" 当前匹配 " + std::to_wstring(matchingInstanceIds.size()) +
+            L" 个在线设备，无法唯一限定到目标父设备；安装已拒绝。");
+        return false;
+    }
     return true;
 }
 
@@ -530,10 +744,9 @@ bool CaptureProvisioningSnapshot(std::wstring_view parentInstanceId,
     return true;
 }
 
-template <typename CaptureFunction>
-bool InstallCurrentParentDriver(const ApoPnpProvisionJournal& journal,
-    const ApoPnpProvisionSnapshot& expected,
-    CaptureFunction&& capture,
+bool InstallExtensionPackageForCurrentParent(
+    const ApoPnpProvisionJournal& journal,
+    const std::filesystem::path& extensionInfPath,
     bool* rebootRequired,
     std::wstring* errorMessage) {
     if (rebootRequired != nullptr) *rebootRequired = false;
@@ -580,106 +793,25 @@ bool InstallCurrentParentDriver(const ApoPnpProvisionJournal& journal,
         return false;
     }
 
-    SP_DEVINSTALL_PARAMS_W installParameters{};
-    installParameters.cbSize = sizeof(installParameters);
-    if (!SetupDiGetDeviceInstallParamsW(set.get(), &parentDevice,
-            &installParameters)) {
-        SetError(errorMessage, L"读取父设备安装参数失败: " +
-            Win32ErrorText(GetLastError()));
-        return false;
-    }
-    installParameters.FlagsEx |= DI_FLAGSEX_INSTALLEDDRIVER |
-        DI_FLAGSEX_ALLOWEXCLUDEDDRVS;
-    if (!SetupDiSetDeviceInstallParamsW(set.get(), &parentDevice,
-            &installParameters)) {
-        SetError(errorMessage, L"限制为当前父设备驱动项失败: " +
-            Win32ErrorText(GetLastError()));
-        return false;
-    }
-    if (!SetupDiBuildDriverInfoList(set.get(), &parentDevice,
-            SPDIT_COMPATDRIVER)) {
-        SetError(errorMessage, L"枚举当前父设备的已安装驱动项失败: " +
-            Win32ErrorText(GetLastError()));
+    std::wstring selectedHardwareId;
+    if (!ResolveUniqueApoExtensionHardwareId(journal.parentInstanceId,
+            extensionInfPath, &selectedHardwareId, errorMessage)) {
         return false;
     }
 
-    std::vector<std::wstring> candidateInfPaths;
-    std::vector<SP_DRVINFO_DATA_W> candidates;
-    for (DWORD index = 0;; ++index) {
-        SP_DRVINFO_DATA_W driver{};
-        driver.cbSize = sizeof(driver);
-        if (!SetupDiEnumDriverInfoW(set.get(), &parentDevice,
-                SPDIT_COMPATDRIVER, index, &driver)) {
-            if (GetLastError() == ERROR_NO_MORE_ITEMS) break;
-            SetError(errorMessage, L"读取当前父设备驱动项失败: " +
-                Win32ErrorText(GetLastError()));
-            return false;
-        }
-        DWORD required = 0;
-        SetupDiGetDriverInfoDetailW(set.get(), &parentDevice, &driver,
-            nullptr, 0, &required);
-        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || required <
-                sizeof(SP_DRVINFO_DETAIL_DATA_W)) {
-            SetError(errorMessage, L"读取当前父设备驱动 INF 身份失败: " +
-                Win32ErrorText(GetLastError()));
-            return false;
-        }
-        const std::size_t units = (required + sizeof(std::max_align_t) - 1) /
-            sizeof(std::max_align_t);
-        std::vector<std::max_align_t> detailStorage(units);
-        auto* detail = reinterpret_cast<SP_DRVINFO_DETAIL_DATA_W*>(
-            detailStorage.data());
-        detail->cbSize = sizeof(*detail);
-        if (!SetupDiGetDriverInfoDetailW(set.get(), &parentDevice, &driver,
-                detail, required, &required)) {
-            SetError(errorMessage, L"读取当前父设备驱动 INF 路径失败: " +
-                Win32ErrorText(GetLastError()));
-            return false;
-        }
-        const auto terminator = std::find(std::begin(detail->InfFileName),
-            std::end(detail->InfFileName), L'\0');
-        if (terminator == std::end(detail->InfFileName)) {
-            SetError(errorMessage, L"SetupAPI 驱动 INF 路径未终止。");
-            return false;
-        }
-        candidateInfPaths.emplace_back(detail->InfFileName);
-        candidates.push_back(driver);
-    }
-    if (!detail::HasExactCurrentBaseDriverCandidate(candidateInfPaths,
-            currentPublishedInfPath, journal.parentBaseDriverPackage.infName)) {
-        SetError(errorMessage, L"SetupAPI 未返回唯一且与事务一致的当前基础驱动项。");
-        return false;
-    }
-    const std::wstring candidateInfPath = candidateInfPaths.front();
-    const std::wstring currentPublishedName =
-        std::filesystem::path(currentPublishedInfPath).filename().native();
-    std::filesystem::path selectedDriverStoreInf;
-    if (SameName(std::filesystem::path(candidateInfPath).filename().native(),
-            currentPublishedName)) {
-        if (!GetApoDriverStoreInfPath(candidateInfPath,
-                &selectedDriverStoreInf, errorMessage)) {
-            return false;
-        }
-    } else {
-        selectedDriverStoreInf = std::filesystem::path(candidateInfPath);
-    }
-    if (!VerifySignedApoDriverPackage(selectedDriverStoreInf,
-            journal.parentBaseDriverPackage, nullptr, errorMessage)) {
-        return false;
-    }
-
-    ApoPnpProvisionSnapshot live;
-    if (!capture(&live, errorMessage) || !SameSnapshot(expected, live)) {
-        if (errorMessage != nullptr && errorMessage->empty()) {
-            *errorMessage = L"枚举驱动项期间父设备或包状态发生变化。";
-        }
+    std::error_code pathError;
+    const std::filesystem::path absoluteInfPath =
+        std::filesystem::absolute(extensionInfPath, pathError);
+    if (pathError || absoluteInfPath.native().size() >= MAX_PATH) {
+        SetError(errorMessage,
+            L"无法解析 Extension INF 的完整路径，或路径超过 MAX_PATH。");
         return false;
     }
     BOOL needReboot = FALSE;
-    if (!DiInstallDevice(nullptr, set.get(), &parentDevice,
-            &candidates.front(), 0, &needReboot)) {
-        SetError(errorMessage, L"按选定父设备重装当前基础驱动失败: " +
-            Win32ErrorText(GetLastError()));
+    if (!UpdateDriverForPlugAndPlayDevicesW(nullptr, selectedHardwareId.c_str(),
+            absoluteInfPath.c_str(), 0, &needReboot)) {
+        SetError(errorMessage, L"按目标父设备硬件 ID 安装 Extension 包失败: " +
+            selectedHardwareId + L"; " + Win32ErrorText(GetLastError()));
         return false;
     }
     if (rebootRequired != nullptr) *rebootRequired = needReboot != FALSE;
@@ -690,22 +822,30 @@ bool InstallCurrentParentDriver(const ApoPnpProvisionJournal& journal,
 
 namespace detail {
 
-bool HasExactCurrentBaseDriverCandidate(
-    std::span<const std::wstring> candidateInfPaths,
-    std::wstring_view currentPublishedInfPath,
-    std::wstring_view expectedInfName) {
-    if (candidateInfPaths.size() != 1 || currentPublishedInfPath.empty() ||
-        expectedInfName.empty()) {
-        return false;
+bool SelectMostSpecificApoExtensionHardwareId(
+    std::span<const std::wstring> deviceHardwareIds,
+    std::span<const std::wstring> extensionModelHardwareIds,
+    std::wstring* selectedHardwareId) {
+    if (selectedHardwareId == nullptr) return false;
+    selectedHardwareId->clear();
+    for (const auto& deviceHardwareId : deviceHardwareIds) {
+        const auto match = std::find_if(extensionModelHardwareIds.begin(),
+            extensionModelHardwareIds.end(),
+            [&deviceHardwareId](const std::wstring& modelHardwareId) {
+                return SameName(deviceHardwareId, modelHardwareId);
+            });
+        if (match == extensionModelHardwareIds.end()) continue;
+        *selectedHardwareId = deviceHardwareId;
+        return true;
     }
-    const std::wstring candidateName =
-        std::filesystem::path(candidateInfPaths.front()).filename().native();
-    const std::wstring currentPublishedName =
-        std::filesystem::path(currentPublishedInfPath).filename().native();
-    const std::wstring expectedName =
-        std::filesystem::path(expectedInfName).filename().native();
-    return SameName(candidateName, currentPublishedName) ||
-        SameName(candidateName, expectedName);
+    return false;
+}
+
+bool IsUniqueApoPnpHardwareIdTarget(
+    std::span<const std::wstring> matchingDeviceInstanceIds,
+    std::wstring_view targetParentInstanceId) {
+    return matchingDeviceInstanceIds.size() == 1 &&
+        SameName(matchingDeviceInstanceIds.front(), targetParentInstanceId);
 }
 
 bool AreApoPnpProvisionTargetsBound(
@@ -828,6 +968,12 @@ bool CaptureApoPnpProvisionPreflight(
             errorMessage)) {
         return false;
     }
+    std::wstring targetExtensionHardwareId;
+    if (!ResolveUniqueApoExtensionHardwareId(parentInstanceId,
+            packageDirectory / L"AudioDeviceExtension.inf",
+            &targetExtensionHardwareId, errorMessage)) {
+        return false;
+    }
     if (!ReadSignedApoDriverPackageIdentity(
             packageDirectory / L"MeetingAudioNormalizerSystemGainAPO.inf",
             &candidate.componentPackage, nullptr, errorMessage) ||
@@ -884,6 +1030,7 @@ Win32ApoPnpProvisionDeviceStore::Win32ApoPnpProvisionDeviceStore(
     std::filesystem::path extensionPackageDirectory,
     std::filesystem::path componentPackageDirectory)
     : boundJournal_(journal),
+      extensionPackageDirectory_(extensionPackageDirectory),
       extensionPackageStager_(std::move(extensionPackageDirectory)),
       componentPackageStager_(std::move(componentPackageDirectory)) {}
 
@@ -1003,10 +1150,9 @@ bool Win32ApoPnpProvisionDeviceStore::ApplyIfExpected(
             &publishedInfName, errorMessage);
     }
     case ApoPnpProvisionOperationKind::InstallParentExtension:
-        return InstallCurrentParentDriver(journal, expected,
-            [this](ApoPnpProvisionSnapshot* snapshot, std::wstring* error) {
-                return Capture(snapshot, error);
-            }, rebootRequired, errorMessage);
+        return InstallExtensionPackageForCurrentParent(journal,
+            extensionPackageDirectory_ / journal.extensionPackage.infName,
+            rebootRequired, errorMessage);
     default:
         SetError(errorMessage, L"未知的 PnP provisioning 操作。");
         return false;

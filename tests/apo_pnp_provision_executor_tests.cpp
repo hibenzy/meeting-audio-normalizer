@@ -403,31 +403,53 @@ bool TestPublishedOemInfPathIsValidatedBeforeUsingItsFileName() {
         "an invalid published OEM INF basename is rejected");
 }
 
-bool TestCurrentDriverCandidateMustBeUniqueAndExact() {
-    const std::vector<std::wstring> exactCandidate{
-        L"C:\\Windows\\INF\\oem42.inf"};
-    const std::vector<std::wstring> wrongCandidate{
-        L"C:\\Windows\\INF\\oem43.inf"};
-    const std::vector<std::wstring> originalInfCandidate{
-        L"C:\\Windows\\System32\\DriverStore\\FileRepository\\hdaudio.inf_amd64_hash\\hdaudio.inf"};
-    const std::vector<std::wstring> multipleCandidates{
-        L"C:\\Windows\\INF\\oem42.inf",
-        L"C:\\Windows\\INF\\oem43.inf"};
-    return Expect(detail::HasExactCurrentBaseDriverCandidate(exactCandidate,
-                L"C:\\Windows\\INF\\OEM42.INF", L"hdaudio.inf"),
-            "unique current published INF is accepted") &&
-        Expect(!detail::HasExactCurrentBaseDriverCandidate(wrongCandidate,
-                L"C:\\Windows\\INF\\oem42.inf", L"hdaudio.inf"),
-            "different published INF is rejected") &&
-        Expect(detail::HasExactCurrentBaseDriverCandidate(originalInfCandidate,
-                L"C:\\Windows\\INF\\oem42.inf", L"hdaudio.inf"),
-            "current base package original INF is accepted") &&
-        Expect(!detail::HasExactCurrentBaseDriverCandidate(multipleCandidates,
-                L"C:\\Windows\\INF\\oem42.inf", L"hdaudio.inf"),
-            "multiple driver candidates are rejected") &&
-        Expect(!detail::HasExactCurrentBaseDriverCandidate({},
-                L"C:\\Windows\\INF\\oem42.inf", L"hdaudio.inf"),
-            "empty current driver list is rejected");
+bool TestExtensionInstallTargetIsExactAndUnique() {
+    const std::vector<std::wstring> deviceHardwareIds{
+        L"HDAUDIO\\FUNC_01&VEN_10EC&DEV_0298&SUBSYS_10280774",
+        L"HDAUDIO\\FUNC_01"};
+    const std::vector<std::wstring> extensionModelHardwareIds{
+        L"hdaudio\\func_01",
+        L"HDAUDIO\\FUNC_01&VEN_10EC&DEV_0298&SUBSYS_10280774"};
+    std::wstring selectedHardwareId;
+    if (!Expect(detail::SelectMostSpecificApoExtensionHardwareId(
+                deviceHardwareIds, extensionModelHardwareIds,
+                &selectedHardwareId),
+            "the extension hardware ID is selected") ||
+        !Expect(selectedHardwareId == deviceHardwareIds.front(),
+            "the most specific matching hardware ID is preferred")) {
+        return false;
+    }
+    const std::vector<std::wstring> unrelatedModelHardwareIds{
+        L"HDAUDIO\\FUNC_01&VEN_10EC&DEV_0295"};
+    if (!Expect(!detail::SelectMostSpecificApoExtensionHardwareId(
+                deviceHardwareIds, unrelatedModelHardwareIds,
+                &selectedHardwareId),
+            "a nonmatching extension hardware ID is rejected") ||
+        !Expect(!detail::SelectMostSpecificApoExtensionHardwareId(
+                deviceHardwareIds, extensionModelHardwareIds, nullptr),
+            "a missing hardware ID output is rejected")) {
+        return false;
+    }
+
+    const std::wstring targetParent =
+        L"HDAUDIO\\FUNC_01&VEN_10EC&DEV_0298&SUBSYS_10280774\\4&ABCD&0&0001";
+    const std::vector<std::wstring> onlyTarget{targetParent};
+    const std::vector<std::wstring> siblingAlsoMatches{
+        targetParent,
+        L"HDAUDIO\\FUNC_01&VEN_10EC&DEV_0298&SUBSYS_10280774\\4&EFGH&0&0001"};
+    const std::vector<std::wstring> differentDevice{
+        L"HDAUDIO\\FUNC_01&VEN_10EC&DEV_0298&SUBSYS_10280774\\4&EFGH&0&0001"};
+    return Expect(detail::IsUniqueApoPnpHardwareIdTarget(onlyTarget,
+                targetParent),
+            "a single matching hardware-ID device is accepted") &&
+        Expect(!detail::IsUniqueApoPnpHardwareIdTarget(siblingAlsoMatches,
+                targetParent),
+            "duplicate matching devices are rejected") &&
+        Expect(!detail::IsUniqueApoPnpHardwareIdTarget(differentDevice,
+                targetParent),
+            "a different matching device is rejected") &&
+        Expect(!detail::IsUniqueApoPnpHardwareIdTarget({}, targetParent),
+            "a missing hardware-ID match is rejected");
 }
 
 bool TestPreflightTargetsMustBeBoundToOneParent() {
@@ -611,7 +633,7 @@ int main(int argc, char* argv[]) {
         TestUntrustedPackageStopsBeforeApply() &&
         TestPackageStagerRejectsMismatchedSourceHash() &&
         TestPublishedOemInfPathIsValidatedBeforeUsingItsFileName() &&
-        TestCurrentDriverCandidateMustBeUniqueAndExact() &&
+        TestExtensionInstallTargetIsExactAndUnique() &&
         TestPreflightTargetsMustBeBoundToOneParent() &&
         TestInitialPreflightRejectsUnsignedPackage() &&
         TestComponentInfProfileMustMatchOsBuild() &&

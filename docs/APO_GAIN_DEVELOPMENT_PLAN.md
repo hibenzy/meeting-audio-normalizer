@@ -702,3 +702,17 @@ ctest --test-dir build-vs -C Release --output-on-failure
 - 本机 ZIP：`build-vs-verify/apo-test-signed/e779b2c-componentized-TEST_ONLY-20261125-r1.zip`，SHA-256 `758C48A89C944E5435A71E55F455F5216691C1DB7FB0F3D46B764BCDAD02A4A9`。复制到 `.14` `D:\TEMP\MNA-APO-e779b2c-Win10-TEST_ONLY.zip` 后再次计算的 SHA-256 一致。包内提升管理器本机与远端 SHA-256 均为 `257844CBC31417666ABCFDFB7A2FC9DF2366EE6543FA5EC2D5AECD67B0D4C2DE`。
 - 安装前独立读回 `.14`：目标是 `耳机 (XinYi Stereo)`，Endpoint ID 为 `SWD\MMDEVAPI\{0.0.0.00000000}.{8DF32C08-20EB-4C49-BACA-64C1A9102CB7}`，PnP `Status=OK`。这只证明目标仍在线；该次记录没有执行安装或修改其 PnP/音频状态。
 - **当前门槛：** 组件包已准备，XinYi 安装、组件节点创建、AudioDG 激活、非静音流回调、+6 dB 测量及精确恢复均未验证。下一步只在 `.14` 对该 XinYi 端点执行一次此哈希对应的 TEST_ONLY 安装；若出现待重启，则先持久化并复核 `AwaitingReboot`，按需要完成一次重启后只做读回续办，禁止重复基础驱动安装。观察到任何未知状态先保全证据并停止写入。`.14` 全链通过前不得操作 `.100`。
+
+#### C2-5 执行记录：Extension INF 设备匹配安装修正（2026-11-25）
+
+**卡点证据与原因。** `.14` 上一次组件化事务 `{CE1B68FC-AF4A-4CC9-A039-90F988340BFB}` 在父设备安装阶段停止。独立读回显示 `AudioDeviceExtension.inf` 与 `MeetingAudioNormalizerSystemGainAPO.inf` 已进入 Driver Store（当时发布名 `oem96.inf`、`oem97.inf`），但 XinYi 的父设备没有由产品 Extension INF 创建的 SoftwareComponent 子节点；父设备仍使用 Microsoft Bluetooth A2DP 基础驱动。旧实现筛选出当前基础驱动候选并对该候选调用 `DiInstallDevice`，其效果是重装/重新枚举基础驱动，不能证明 Extension INF 已按匹配硬件 ID 安装。包已暂存不等于扩展 INF 已应用，也不等于 APO 运行。
+
+**本批实现。** 只读预检现在解析签名 Extension INF 当前 Windows 版本/架构实际适用的 Models 节，并读取目标父设备硬件 ID，优先选择 INF 与设备共同声明的最具体 ID。预检枚举在线 PnP 设备，只有该 ID 唯一匹配到事务绑定的父设备时才允许继续；无匹配、同 ID 多设备或 INF 模型不适用均在写设备前拒绝。正式操作改为以该确切硬件 ID 和包内 Extension INF 调用 `UpdateDriverForPlugAndPlayDevicesW`，不设置强制覆盖标志，保留 Windows 的包排名，并返回重启状态；事务既有的后置快照仍核验父设备基础驱动与已记录身份。实现依据是微软 Extension INF 的本机验证示例使用 `pnputil /add-driver <extension.inf> /install` 创建 SoftwareComponent 子节点，以及微软建议按已匹配设备安装驱动包的 PnP API 指引。API 按硬件 ID 扫描在线设备，因此预检遇到重复 ID 会拒绝；设备在预检后新接入的并发竞态仍需在实机验证中关注。
+
+**离线验证。** Visual Studio 18 2026 x64 Debug 与 Release 全量构建通过；Debug 和 Release 全量 CTest 均 22/22 通过；Release `meeting_normalizer.exe self-test` 与 `git diff --check` 通过。代码图谱已更新，`graphify-out/` 为本地生成文件，不纳入提交。此验证不代表 Extension INF 已在任何设备成功安装。
+
+**设备边界。** 旧事务 `{CE1B68FC-AF4A-4CC9-A039-90F988340BFB}` 不恢复、不重放；不卸载当前 Driver Store 中已有的 `oem96.inf`/`oem97.inf`，也不修改其他设备。`.14` 最近只读观察确认仍为 Windows 10 Enterprise LTSC build 19044，`TEMP` 仍指向 RAM disk `R:\Temp`；安装包和报告继续使用 `D:\TEMP` / `D:\Documents`。SetupAPI 是否因 RAM disk 产生限制尚无证据，不将其认定为此次原因。此记录完成时，新代码尚未在设备上运行；组件节点、AudioDG 加载、0 dB 回调、固定 +6 dB 响应、恢复差异为零均待验证。严格按顺序先 `.14` XinYi，全部通过后才准许 `.100`；Win11 仍只有静态兼容目标、没有实机验收。
+
+**下一步门槛。** 先把本批源码、测试与记录提交并推送到 `codex/apo-device-gain-plan`，再从提交构建并重签一份 Win10 x64 TEST_ONLY 包。转移前后核验 ZIP、管理器、APO DLL、INF、CAT 与签名者摘要；`.14` 现场重新读取 XinYi Endpoint ID、父 PnP 实例、硬件 ID、当前基础 INF、服务和重启状态。全部一致且旧事务仍停止时，创建全新事务执行一次安装。若操作失败、得到冲突、设备重枚举、需重启或出现任何未预期 PnP 状态，先保留本次日志并按事务恢复门禁处理，禁止自动重试同一安装动作。`.14` 全链与逐值恢复通过后，才重新读 `.100` 并逐设备验收。
+
+**微软参考：** [Storage Firmware Update Driver 中安装 Extension INF 并核验 SoftwareComponent 子节点的示例](https://learn.microsoft.com/en-ca/windows-hardware/drivers/sfu/storage-firmware-update-driver#install-the-extension-inf-to-create-new-software-hardware-identity)；[PnP 驱动安装 API 选择指引](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/functions-that-simplify-driver-installation)；[UpdateDriverForPlugAndPlayDevicesW](https://learn.microsoft.com/en-us/windows/win32/api/newdev/nf-newdev-updatedriverforplugandplaydevicesw)。
