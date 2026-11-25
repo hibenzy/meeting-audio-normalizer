@@ -481,10 +481,9 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
     }
 
     std::vector<std::wstring> endpointEffectClsids;
+    std::vector<std::wstring> compositeEndpointEffectClsids;
     std::vector<std::wstring> unsupportedNonEndpointEffectClsids;
     std::vector<std::wstring> seenPropertyNames;
-    bool hasLegacyEfxValue = false;
-    bool hasCompositeEfxValue = false;
     bool hasKnownOffloadEffectValue = false;
     for (const auto& value : snapshot.values) {
         if (!IsRelevantValueName(value.name)) continue;
@@ -502,13 +501,14 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
         result.referencedClsids.insert(result.referencedClsids.end(),
             propertyClsids.begin(), propertyClsids.end());
         if (IsEndpointEffectValueName(value.name)) {
-            hasLegacyEfxValue = hasLegacyEfxValue ||
-                SameRegistryName(value.name, kLegacyEfxEndpointEffectValueName);
-            hasCompositeEfxValue = hasCompositeEfxValue ||
-                SameRegistryName(value.name,
-                    kCompositeEfxEndpointEffectValueName);
             endpointEffectClsids.insert(endpointEffectClsids.end(),
                 propertyClsids.begin(), propertyClsids.end());
+            if (SameRegistryName(value.name,
+                    kCompositeEfxEndpointEffectValueName)) {
+                compositeEndpointEffectClsids.insert(
+                    compositeEndpointEffectClsids.end(),
+                    propertyClsids.begin(), propertyClsids.end());
+            }
         } else if (IsStandardStreamOrModeEffectValueName(value.name)) {
             // Preserve standard shared-mode SFX/MFX values unchanged.
         } else if (IsKnownOffloadEffectValueName(value.name)) {
@@ -532,12 +532,6 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
         result.reason = L"The endpoint effect chain still references the legacy R6 APO CLSID; installation is blocked until its effect-chain baseline is recovered.";
         return result;
     }
-    if (hasLegacyEfxValue && hasCompositeEfxValue) {
-        result.status = ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation;
-        result.reason = L"Both legacy and composite EFX values are present; their processing order is ambiguous.";
-        return result;
-    }
-
     const std::vector<std::wstring> productClsids = {
         UpperInvariant(ClsidString(CLSID_SystemGainApo)),
         UpperInvariant(ClsidString(CLSID_SystemGainApoComponentized)),
@@ -569,6 +563,12 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
             [&isProductClsid](const std::wstring& clsid) {
                 return isProductClsid(clsid);
             }));
+    const std::size_t compositeProductReferenceCount = static_cast<std::size_t>(
+        std::count_if(compositeEndpointEffectClsids.begin(),
+            compositeEndpointEffectClsids.end(),
+            [&isProductClsid](const std::wstring& clsid) {
+                return isProductClsid(clsid);
+            }));
     if (hasUnvalidatedReference(unsupportedNonEndpointEffectClsids)) {
         result.status = ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation;
         result.reason = L"A non-standard non-endpoint effect slot is present; coexistence with this endpoint APO has not been validated.";
@@ -584,16 +584,13 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
         return result;
     }
 
-    if (hasUnvalidatedReference(endpointEffectClsids)) {
-        result.status = ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation;
-        result.reason = L"The endpoint EFX slot contains a product APO and another APO whose coexistence has not been validated.";
-        return result;
-    }
-
     if (productReferenceCount == 1) {
-        if (endpointProductReferenceCount == 1) {
+        if (endpointProductReferenceCount == 1 &&
+            compositeProductReferenceCount == 1) {
             result.status = ApoInstallPreflightStatus::ProductApoReferenceFound;
-            result.reason = L"The endpoint effect slot references this product APO; verify package ownership and runtime state before changing it.";
+            result.reason = hasUnvalidatedReference(endpointEffectClsids)
+                ? L"The Composite EFX slot references this product APO once; other endpoint APOs are retained, and combined runtime behavior remains experimental."
+                : L"The Composite EFX slot references this product APO once; verify package ownership and runtime state before changing it.";
             return result;
         }
         result.status = ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation;
@@ -628,11 +625,9 @@ bool ExtractApoEndpointEfxChain(const ApoEndpointFxSnapshot& snapshot,
         kLegacyEfxEndpointEffectValueName);
     const auto* composite = FindFxValue(snapshot,
         kCompositeEfxEndpointEffectValueName);
-    if (legacy != nullptr && composite != nullptr) return false;
-
     std::vector<std::wstring> extracted;
-    if ((legacy != nullptr && !ParseRelevantValue(*legacy, &extracted)) ||
-        (composite != nullptr && !ParseRelevantValue(*composite, &extracted))) {
+    const auto* selected = composite != nullptr ? composite : legacy;
+    if (selected != nullptr && !ParseRelevantValue(*selected, &extracted)) {
         return false;
     }
     *clsids = std::move(extracted);

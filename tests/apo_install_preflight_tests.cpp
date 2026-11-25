@@ -59,6 +59,7 @@ int main() {
     using meeting_audio::ClassifyApoEndpointComponentSnapshot;
     using meeting_audio::ClassifyApoGlobalRegistrationSnapshot;
     using meeting_audio::ClassifyApoEndpointFxSnapshot;
+    using meeting_audio::CanInstallApoEndpoint;
     using meeting_audio::CanSelectApoEndpointForGain;
     using meeting_audio::ExtractApoEndpointEfxChain;
     using meeting_audio::IsApoInstallParentHardwareIdSupported;
@@ -230,6 +231,23 @@ int main() {
             ApoInstallPreflightStatus::ReadyForPackage,
             ApoComponentPreflightStatus::UnsupportedAudioFamily, false),
         "selection requires a safe effect-chain/component pair for the selected endpoint");
+
+    failures += !Expect(CanInstallApoEndpoint(
+            ApoInstallPreflightStatus::ReadyForPackage,
+            ApoComponentPreflightStatus::NotInstalled, true) &&
+        CanInstallApoEndpoint(
+            ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended,
+            ApoComponentPreflightStatus::Ready, true) &&
+        !CanInstallApoEndpoint(
+            ApoInstallPreflightStatus::ReadyForPackage,
+            ApoComponentPreflightStatus::Ready, false) &&
+        !CanInstallApoEndpoint(
+            ApoInstallPreflightStatus::ProductApoReferenceFound,
+            ApoComponentPreflightStatus::Ready, true) &&
+        !CanInstallApoEndpoint(
+            ApoInstallPreflightStatus::ReadyForPackage,
+            ApoComponentPreflightStatus::ComponentNotStarted, true),
+        "installation accepts a safe unlinked endpoint with an exact ready component and supported parent");
 
     componentSnapshot.osBuild = 22621;
     componentSnapshot.components[0].deviceClass = L"AudioProcessingObject";
@@ -435,8 +453,8 @@ int main() {
     snapshot.values.push_back(MakeStringValue(kLegacyEfx, REG_SZ,
         {L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"}));
     failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
-        ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation,
-        "an unvalidated APO alongside the product keeps compensation locked");
+        ApoInstallPreflightStatus::ProductApoReferenceFound,
+        "an existing legacy EFX APO remains alongside the product in Composite EFX");
 
     snapshot = EmptySnapshot();
     snapshot.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,
@@ -557,9 +575,12 @@ int main() {
     snapshot.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,
         {L"{11111111-2222-3333-4444-555555555555}"}));
     failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
-        ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation &&
-        !ExtractApoEndpointEfxChain(snapshot, &extractedEfxChain),
-        "simultaneous legacy and composite EFX values are blocked as an ambiguous layout");
+        ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended &&
+        ExtractApoEndpointEfxChain(snapshot, &extractedEfxChain) &&
+        extractedEfxChain.size() == 1 &&
+        extractedEfxChain.front() ==
+            L"{11111111-2222-3333-4444-555555555555}",
+        "both EFX values are accepted and Composite EFX is selected as the append chain");
 
     snapshot = EmptySnapshot();
     snapshot.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,

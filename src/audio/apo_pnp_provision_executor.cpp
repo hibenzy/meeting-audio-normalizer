@@ -1,6 +1,7 @@
 #include "meeting_audio/apo_pnp_provision_executor.h"
 
 #include <algorithm>
+#include <thread>
 #include <utility>
 
 namespace meeting_audio {
@@ -76,6 +77,63 @@ ApoPnpProvisionExecutionResult PersistAwaitingReboot(
         L"Windows 已报告父设备安装需要重启；重启并重新枚举后再用 --resume 核验，不会重复安装");
 }
 
+bool IsTransientInstallSnapshotAction(ApoPnpProvisionRecoveryAction action) {
+    return action == ApoPnpProvisionRecoveryAction::AwaitingDevice ||
+        action == ApoPnpProvisionRecoveryAction::AwaitingSnapshot;
+}
+
+struct InstallSnapshotObservation {
+    bool captured = false;
+    ApoPnpProvisionSnapshot snapshot;
+    ApoPnpProvisionRecoveryPlan recovery;
+    std::wstring captureError;
+};
+
+InstallSnapshotObservation ObserveInstallParentOutcome(
+    const ApoPnpProvisionJournal& journal,
+    std::size_t operationIndex,
+    ApoPnpProvisionDeviceStore& deviceStore,
+    const ApoPnpProvisionWaitPolicy& waitPolicy) {
+    InstallSnapshotObservation observation;
+    const unsigned int maxWaits = (std::min)(waitPolicy.maxWaits, 30u);
+    const auto interval = (std::clamp)(waitPolicy.interval,
+        std::chrono::milliseconds::zero(), std::chrono::milliseconds(2000));
+    for (unsigned int attempt = 0; attempt <= maxWaits; ++attempt) {
+        observation.captureError.clear();
+        observation.captured = deviceStore.Capture(
+            &observation.snapshot, &observation.captureError);
+        if (observation.captured) {
+            observation.recovery = PlanApoPnpProvisionRecovery(
+                journal, operationIndex, observation.snapshot);
+            if (!IsTransientInstallSnapshotAction(observation.recovery.action)) {
+                return observation;
+            }
+        }
+        if (attempt == maxWaits) break;
+        if (waitPolicy.wait) {
+            waitPolicy.wait(interval);
+        } else {
+            std::this_thread::sleep_for(interval);
+        }
+    }
+    return observation;
+}
+
+ApoPnpProvisionExecutionResult AwaitingInstallSnapshot(
+    const InstallSnapshotObservation& observation) {
+    if (!observation.captured) {
+        return MakeResult(ApoPnpProvisionExecutionStatus::AwaitingSnapshot,
+            L"PnP 操作结果仍待确认；持久化意图已保留，读取设备状态失败: " +
+                observation.captureError);
+    }
+    const auto status = observation.recovery.action ==
+            ApoPnpProvisionRecoveryAction::AwaitingDevice
+        ? ApoPnpProvisionExecutionStatus::AwaitingDevice
+        : ApoPnpProvisionExecutionStatus::AwaitingSnapshot;
+    return MakeResult(status,
+        observation.recovery.reason + L"；本次只读等待已到上限，持久化意图仍保留，未重复安装");
+}
+
 ApoPnpProvisionExecutionResult ResolveApplyOutcome(
     const std::wstring& journalPath,
     ApoPnpProvisionJournal* journal,
@@ -83,25 +141,33 @@ ApoPnpProvisionExecutionResult ResolveApplyOutcome(
     ApoPnpProvisionDeviceStore& deviceStore,
     bool applyReportedSuccess,
     bool rebootRequired,
-    const std::wstring& applyError) {
+    const std::wstring& applyError,
+    const ApoPnpProvisionWaitPolicy& waitPolicy) {
     if (rebootRequired && operationIndex < journal->operations.size() &&
         journal->operations[operationIndex].kind ==
             ApoPnpProvisionOperationKind::InstallParentExtension) {
-        const auto persisted = PersistAwaitingReboot(
-            journalPath, journal, operationIndex);
-        if (persisted.status != ApoPnpProvisionExecutionStatus::AwaitingDevice) {
-            return persisted;
-        }
+        return PersistAwaitingReboot(journalPath, journal, operationIndex);
     }
     ApoPnpProvisionSnapshot current;
-    std::wstring captureError;
-    if (!deviceStore.Capture(&current, &captureError)) {
-        return MakeResult(ApoPnpProvisionExecutionStatus::AwaitingSnapshot,
-            L"PnP 操作结果待确认；持久化意图已保留: " + captureError);
+    ApoPnpProvisionRecoveryPlan recovery;
+    if (journal->operations[operationIndex].kind ==
+        ApoPnpProvisionOperationKind::InstallParentExtension) {
+        const auto observation = ObserveInstallParentOutcome(
+            *journal, operationIndex, deviceStore, waitPolicy);
+        if (!observation.captured || IsTransientInstallSnapshotAction(
+                observation.recovery.action)) {
+            return AwaitingInstallSnapshot(observation);
+        }
+        current = observation.snapshot;
+        recovery = observation.recovery;
+    } else {
+        std::wstring captureError;
+        if (!deviceStore.Capture(&current, &captureError)) {
+            return MakeResult(ApoPnpProvisionExecutionStatus::AwaitingSnapshot,
+                L"PnP 操作结果待确认；持久化意图已保留: " + captureError);
+        }
+        recovery = PlanApoPnpProvisionRecovery(*journal, operationIndex, current);
     }
-
-    const auto recovery = PlanApoPnpProvisionRecovery(
-        *journal, operationIndex, current);
     switch (recovery.action) {
     case ApoPnpProvisionRecoveryAction::RecordAppliedAfterCrash:
         return FinishAppliedOperation(journalPath, journal, operationIndex,
@@ -150,7 +216,8 @@ ApoPnpProvisionExecutionResult ResolveApplyOutcome(
 ApoPnpProvisionExecutionResult ExecuteNextApoPnpProvisionOperation(
     const std::wstring& journalPath,
     ApoPnpProvisionJournal* journal,
-    ApoPnpProvisionDeviceStore& deviceStore) {
+    ApoPnpProvisionDeviceStore& deviceStore,
+    const ApoPnpProvisionWaitPolicy& waitPolicy) {
     if (journal == nullptr) {
         return MakeResult(ApoPnpProvisionExecutionStatus::JournalInvalid,
             L"PnP 事务日志为空");
@@ -198,12 +265,29 @@ ApoPnpProvisionExecutionResult ExecuteNextApoPnpProvisionOperation(
     }
 
     ApoPnpProvisionSnapshot current;
-    if (!deviceStore.Capture(&current, &error)) {
-        return MakeResult(ApoPnpProvisionExecutionStatus::AwaitingSnapshot,
-            L"无法读取当前 PnP 状态: " + error);
+    ApoPnpProvisionRecoveryPlan recovery;
+    const bool waitForInstallRecovery =
+        journal->operations[operationIndex].kind ==
+            ApoPnpProvisionOperationKind::InstallParentExtension &&
+        journal->operations[operationIndex].state ==
+            ApoPnpProvisionOperationState::IntentDurable;
+    if (waitForInstallRecovery) {
+        const auto observation = ObserveInstallParentOutcome(
+            *journal, operationIndex, deviceStore, waitPolicy);
+        if (!observation.captured) return AwaitingInstallSnapshot(observation);
+        current = observation.snapshot;
+        recovery = observation.recovery;
+        if (IsTransientInstallSnapshotAction(recovery.action)) {
+            return AwaitingInstallSnapshot(observation);
+        }
+    } else {
+        if (!deviceStore.Capture(&current, &error)) {
+            return MakeResult(ApoPnpProvisionExecutionStatus::AwaitingSnapshot,
+                L"无法读取当前 PnP 状态: " + error);
+        }
+        recovery = PlanApoPnpProvisionRecovery(
+            *journal, operationIndex, current);
     }
-    const auto recovery = PlanApoPnpProvisionRecovery(
-        *journal, operationIndex, current);
     switch (recovery.action) {
     case ApoPnpProvisionRecoveryAction::Conflict:
     case ApoPnpProvisionRecoveryAction::ParentMismatch:
@@ -259,7 +343,7 @@ ApoPnpProvisionExecutionResult ExecuteNextApoPnpProvisionOperation(
     const bool applyReportedSuccess = deviceStore.ApplyIfExpected(
         *journal, current, operation, &rebootRequired, &error);
     return ResolveApplyOutcome(journalPath, journal, operationIndex,
-        deviceStore, applyReportedSuccess, rebootRequired, error);
+        deviceStore, applyReportedSuccess, rebootRequired, error, waitPolicy);
 }
 
 }  // namespace meeting_audio

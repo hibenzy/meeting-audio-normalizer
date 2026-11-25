@@ -290,9 +290,10 @@ bool BuildInstallTransactions(
             return false;
         }
         const auto component = ClassifyApoEndpointComponentSnapshot(*snapshot);
-        if (component.status != ApoComponentPreflightStatus::NotInstalled) {
+        if (component.status != ApoComponentPreflightStatus::NotInstalled &&
+            component.status != ApoComponentPreflightStatus::Ready) {
             if (errorMessage != nullptr) {
-                *errorMessage = L"安装请求只接受尚未安装本产品组件的干净播放端点；修复或恢复需走独立流程。";
+                *errorMessage = L"安装请求只接受组件尚未安装或本版本组件已精确就绪的播放端点；其他状态需先独立修复或恢复。";
             }
             return false;
         }
@@ -320,6 +321,25 @@ bool BuildInstallTransactions(
                 group.targets, packageDirectory, &preflight, errorMessage)) {
             return false;
         }
+        for (std::size_t targetIndex = 0;
+                targetIndex < group.targets.size(); ++targetIndex) {
+            const auto* componentSnapshot = FindComponentSnapshot(
+                componentSnapshots, group.targets[targetIndex].endpointId);
+            if (componentSnapshot == nullptr ||
+                targetIndex >= preflight.endpointFxSnapshots.size() ||
+                !CanInstallApoEndpoint(
+                    ClassifyApoEndpointFxSnapshot(
+                        preflight.endpointFxSnapshots[targetIndex]).status,
+                    ClassifyApoEndpointComponentSnapshot(
+                        *componentSnapshot).status,
+                    IsApoInstallParentHardwareIdSupported(
+                        componentSnapshot->audioParentMatchingIds))) {
+                if (errorMessage != nullptr) {
+                    *errorMessage = L"所选端点必须具有可安全追加的效果链、受支持父设备，以及未安装或精确就绪的本产品组件。";
+                }
+                return false;
+            }
+        }
         std::wstring transactionId;
         if (!CreateGuid(&transactionId)) {
             if (errorMessage != nullptr) *errorMessage = L"无法创建父设备事务 GUID。";
@@ -345,12 +365,24 @@ bool BuildInstallTransactions(
 std::wstring BuildInstallConfirmation(
     std::span<const AudioEndpointInfo> endpoints,
     std::span<const PlannedParentTransaction> transactions) {
-    std::wstring text = L"Meeting Audio Normalizer 将在以下播放设备安装 APO 组件：\n\n";
+    std::wstring text = L"Meeting Audio Normalizer 将在以下播放设备安装或关联 APO：\n\n";
     for (const auto& endpoint : endpoints) {
         text += L"• " + endpoint.friendlyName + L"\n";
     }
-    text += L"\n将创建 " + std::to_wstring(transactions.size()) +
-        L" 个父设备事务，并可能重新安装对应的当前音频父驱动。";
+    const auto readyTransactions = static_cast<std::size_t>(std::count_if(
+        transactions.begin(), transactions.end(), [](const auto& transaction) {
+            return transaction.journal.phase == ApoPnpProvisionPhase::ComponentReady;
+        }));
+    const auto provisionTransactions = transactions.size() - readyTransactions;
+    text += L"\n将创建 " + std::to_wstring(transactions.size()) + L" 个父设备事务。";
+    if (readyTransactions != 0) {
+        text += L"\n其中 " + std::to_wstring(readyTransactions) +
+            L" 个父设备的精确 APO 组件已安装并启动；只会为所选端点追加 EFX，不重新安装父驱动。";
+    }
+    if (provisionTransactions != 0) {
+        text += L"\n另有 " + std::to_wstring(provisionTransactions) +
+            L" 个父设备需要完成组件包与 Extension INF 配置，可能重新安装对应的当前音频父驱动。";
+    }
     text += L"\n\n此操作只会在每个事务保存写前日志后逐步执行。继续吗？";
     return text;
 }
@@ -774,7 +806,9 @@ bool BuildGlobalInstallJournal(const std::wstring& endpointGuid,
     }
     prepared.operations.push_back(std::move(policyProbe));
 
-    if (FindEndpointFxValue(prepared.originalFx, kLegacyEfxRegistryValueName) != nullptr) {
+    if (FindEndpointFxValue(prepared.originalFx, kLegacyEfxRegistryValueName) != nullptr &&
+        FindEndpointFxValue(prepared.originalFx,
+            kCompositeEfxRegistryValueName) == nullptr) {
         AppendEndpointFxInstallOperation(&prepared, prepared.originalFx,
             kLegacyEfxRegistryValueName, std::nullopt);
     }
@@ -1655,6 +1689,29 @@ ManagerResult RunTransaction(const std::filesystem::path& storageDirectory,
             }
             continue;
         case ApoInstallWorkflowStatus::ReadyForRuntimeValidation:
+            for (const auto& target : journalSet.pnpJournal.targets) {
+                Win32ApoInstallJournalDeviceStore deviceStore(target.endpointId);
+                ApoInstallJournalDeviceSnapshot current;
+                if (!deviceStore.Capture(&current, &error)) {
+                    return {kExitBlocked,
+                        L"事务日志已完成，但无法重新读取当前目标端点；停止运行时验证。请刷新设备列表并对当前端点重新执行安装。\n\n" + error};
+                }
+                if (!SameName(current.endpointFx.endpointId, target.endpointId) ||
+                    !SameName(current.endpointFx.endpointGuid, target.endpointGuid) ||
+                    !SameName(current.endpointInstanceId,
+                        target.endpointInstanceId) ||
+                    !SameName(current.parentInstanceId, target.parentInstanceId) ||
+                    !SameName(current.parentInstanceId,
+                        journalSet.pnpJournal.parentInstanceId)) {
+                    return {kExitBlocked,
+                        L"事务日志已完成，但当前活动端点身份或父设备与写入目标不符；停止运行时验证。请刷新设备列表并对当前端点重新执行安装。"};
+                }
+                if (ClassifyApoEndpointFxSnapshot(current.endpointFx).status !=
+                        ApoInstallPreflightStatus::ProductApoReferenceFound) {
+                    return {kExitBlocked,
+                        L"事务日志已完成，但当前目标端点未回读到本产品 EFX 引用；停止运行时验证。请刷新设备列表并对当前端点重新执行安装。"};
+                }
+            }
             return {kExitRuntimeValidation,
                 L"安装日志已完成；APO 仍待 AudioDG 加载、回调与实际增益验证。\n\n父事务：" +
                     transactionId};
@@ -2217,14 +2274,20 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
         return kExitUsage;
     }
-    std::vector<std::wstring_view> arguments;
+    std::vector<std::wstring> ownedArguments;
     if (argumentCount > 1) {
-        arguments.reserve(static_cast<std::size_t>(argumentCount - 1));
+        ownedArguments.reserve(static_cast<std::size_t>(argumentCount - 1));
         for (int index = 1; index < argumentCount; ++index) {
-            arguments.emplace_back(rawArguments[index]);
+            ownedArguments.emplace_back(rawArguments[index]);
         }
     }
     LocalFree(rawArguments);
+
+    std::vector<std::wstring_view> arguments;
+    arguments.reserve(ownedArguments.size());
+    for (const auto& argument : ownedArguments) {
+        arguments.emplace_back(argument);
+    }
 
     ApoInstallManagerRequest request;
     std::wstring error;

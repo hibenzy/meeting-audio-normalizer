@@ -709,6 +709,16 @@ bool CanSelectApoEndpointForGain(ApoInstallPreflightStatus endpointStatus,
     return false;
 }
 
+bool CanInstallApoEndpoint(ApoInstallPreflightStatus endpointStatus,
+    ApoComponentPreflightStatus componentStatus,
+    bool supportedAudioParent) noexcept {
+    if (!supportedAudioParent || !CanAppendApoToEndpointEfxChain(endpointStatus)) {
+        return false;
+    }
+    return componentStatus == ApoComponentPreflightStatus::NotInstalled ||
+        componentStatus == ApoComponentPreflightStatus::Ready;
+}
+
 bool IsApoInstallParentHardwareIdSupported(
     std::span<const std::wstring> hardwareAndCompatibleIds) noexcept {
     constexpr std::wstring_view supportedHardwareIds[]{

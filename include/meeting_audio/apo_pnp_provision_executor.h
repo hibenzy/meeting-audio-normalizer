@@ -2,7 +2,9 @@
 
 #include "meeting_audio/apo_pnp_provision_journal.h"
 
+#include <chrono>
 #include <cstddef>
+#include <functional>
 #include <string>
 
 namespace meeting_audio {
@@ -51,11 +53,21 @@ struct ApoPnpProvisionExecutionResult {
     std::wstring reason;
 };
 
+struct ApoPnpProvisionWaitPolicy {
+    // Additional read-only snapshots while the selected parent is re-enumerating.
+    // The production default is a bounded 60-second wait (30 x 2 seconds).
+    unsigned int maxWaits = 30;
+    std::chrono::milliseconds interval{2000};
+    // Tests can supply a no-delay callback. An empty callback uses sleep_for.
+    std::function<void(std::chrono::milliseconds)> wait;
+};
+
 // Executes at most one provisioning operation. It saves the intent before the
 // adapter can stage a package or request a selected-parent PnP installation.
 ApoPnpProvisionExecutionResult ExecuteNextApoPnpProvisionOperation(
     const std::wstring& journalPath,
     ApoPnpProvisionJournal* journal,
-    ApoPnpProvisionDeviceStore& deviceStore);
+    ApoPnpProvisionDeviceStore& deviceStore,
+    const ApoPnpProvisionWaitPolicy& waitPolicy = {});
 
 }  // namespace meeting_audio

@@ -5,6 +5,7 @@
 
 #include <Windows.h>
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -178,7 +179,9 @@ public:
                 if (rebootRequired != nullptr) *rebootRequired = true;
                 return true;
             }
-            snapshot_.component = ApoPnpComponentObservation::ExactReady;
+            snapshot_.component = componentUnknownAfterInstall
+                ? ApoPnpComponentObservation::Unknown
+                : ApoPnpComponentObservation::ExactReady;
             break;
         }
         if (reportFailureAfterMutation) {
@@ -193,6 +196,7 @@ public:
     bool failBeforeMutation = false;
     bool reportFailureAfterMutation = false;
     bool requestReboot = false;
+    bool componentUnknownAfterInstall = false;
     bool intentWasDurableBeforeApply = false;
     unsigned int captureCalls = 0;
     unsigned int verifyCalls = 0;
@@ -340,6 +344,71 @@ bool TestParentInstallWaitsForRebootAndNeverAutoReplays() {
             journal.phase == ApoPnpProvisionPhase::ComponentReady &&
             store.applyCalls == 3,
         "after re-enumeration, record the installed component without replaying PnP");
+}
+
+bool TestParentInstallWaitsForTransientComponentSnapshot() {
+    auto current = MakeInitialSnapshot();
+    auto journal = MakeJournal(current);
+    TempJournalFile file;
+    if (!Expect(file.Save(journal), "save transient enumeration test journal")) return false;
+    FakeDeviceStore store(file.Path(), current);
+    ApoPnpProvisionWaitPolicy waitPolicy;
+    waitPolicy.maxWaits = 2;
+    unsigned int waitCalls = 0;
+    waitPolicy.wait = [&store, &waitCalls](std::chrono::milliseconds) {
+        ++waitCalls;
+        store.MarkComponentReady();
+    };
+
+    for (unsigned int index = 0; index < 2; ++index) {
+        const auto result = ExecuteNextApoPnpProvisionOperation(
+            file.Path(), &journal, store);
+        if (!Expect(result.status == ApoPnpProvisionExecutionStatus::Applied,
+                "stage exact packages before selected-parent re-enumeration")) return false;
+    }
+    store.componentUnknownAfterInstall = true;
+    const auto result = ExecuteNextApoPnpProvisionOperation(
+        file.Path(), &journal, store, waitPolicy);
+    return Expect(result.status == ApoPnpProvisionExecutionStatus::Applied &&
+            waitCalls == 1 && store.applyCalls == 3 &&
+            journal.phase == ApoPnpProvisionPhase::ComponentReady,
+        "a transient unknown child-component snapshot should be polled read-only until ready without replaying PnP");
+}
+
+bool TestParentInstallWaitTimeoutRetainsIntentWithoutReplay() {
+    auto current = MakeInitialSnapshot();
+    auto journal = MakeJournal(current);
+    TempJournalFile file;
+    if (!Expect(file.Save(journal), "save bounded wait timeout journal")) return false;
+    FakeDeviceStore store(file.Path(), current);
+    ApoPnpProvisionWaitPolicy waitPolicy;
+    waitPolicy.maxWaits = 2;
+    unsigned int waitCalls = 0;
+    waitPolicy.wait = [&waitCalls](std::chrono::milliseconds) { ++waitCalls; };
+
+    for (unsigned int index = 0; index < 2; ++index) {
+        const auto result = ExecuteNextApoPnpProvisionOperation(
+            file.Path(), &journal, store);
+        if (!Expect(result.status == ApoPnpProvisionExecutionStatus::Applied,
+                "stage exact packages before bounded wait timeout")) return false;
+    }
+    store.componentUnknownAfterInstall = true;
+    const auto pending = ExecuteNextApoPnpProvisionOperation(
+        file.Path(), &journal, store, waitPolicy);
+    if (!Expect(pending.status == ApoPnpProvisionExecutionStatus::AwaitingSnapshot &&
+            waitCalls == 2 && store.applyCalls == 3 &&
+            journal.operations[2].state ==
+                ApoPnpProvisionOperationState::IntentDurable,
+            "timeout must retain the durable intent and must not repeat parent installation")) {
+        return false;
+    }
+
+    store.MarkComponentReady();
+    const auto recovered = ExecuteNextApoPnpProvisionOperation(
+        file.Path(), &journal, store, waitPolicy);
+    return Expect(recovered.status == ApoPnpProvisionExecutionStatus::RecoveredApplied &&
+            store.applyCalls == 3 && journal.phase == ApoPnpProvisionPhase::ComponentReady,
+        "a later resume should record the ready component without repeating PnP installation");
 }
 
 bool TestUntrustedPackageStopsBeforeApply() {
@@ -630,6 +699,8 @@ int main(int argc, char* argv[]) {
         TestOrderedExecutionAndDurableIntent() &&
         TestRetryAndRecoveryAfterLostCompletion() &&
         TestParentInstallWaitsForRebootAndNeverAutoReplays() &&
+        TestParentInstallWaitsForTransientComponentSnapshot() &&
+        TestParentInstallWaitTimeoutRetainsIntentWithoutReplay() &&
         TestUntrustedPackageStopsBeforeApply() &&
         TestPackageStagerRejectsMismatchedSourceHash() &&
         TestPublishedOemInfPathIsValidatedBeforeUsingItsFileName() &&

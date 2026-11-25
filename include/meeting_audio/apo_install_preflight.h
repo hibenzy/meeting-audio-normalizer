@@ -118,13 +118,13 @@ bool CaptureApoEndpointFxSnapshot(std::wstring_view endpointId,
     ApoEndpointFxSnapshot* snapshot, std::wstring* errorMessage);
 
 // Classifies only the EFX and composite EFX entries used by the installer.
-// Third-party SFX/MFX chains and ambiguous EFX layouts require validation.
-// A sole existing legacy/composite EFX chain can be extended experimentally.
+// Third-party SFX/MFX chains and unsupported effect slots require validation.
+// Composite EFX is the append target when both legacy and composite values exist.
 ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
     const ApoEndpointFxSnapshot& snapshot);
 
-// Extracts the validated EFX CLSID list from a snapshot in chain order.
-// Returns false when legacy and composite EFX values are both present.
+// Extracts the EFX CLSID list used for append in chain order. Composite EFX
+// takes precedence when both legacy and composite values are present.
 bool ExtractApoEndpointEfxChain(const ApoEndpointFxSnapshot& snapshot,
     std::vector<std::wstring>* clsids);
 

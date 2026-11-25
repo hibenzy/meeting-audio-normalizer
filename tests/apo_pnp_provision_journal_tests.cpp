@@ -193,6 +193,88 @@ std::uint32_t ComputeCrc32(const std::vector<char>& bytes,
     return ~crc;
 }
 
+bool ReadU32Le(const std::vector<char>& bytes, std::size_t* offset,
+    std::uint32_t* value) {
+    if (offset == nullptr || value == nullptr || *offset > bytes.size() ||
+        bytes.size() - *offset < 4) return false;
+    *value = 0;
+    for (unsigned int index = 0; index < 4; ++index) {
+        *value |= static_cast<std::uint32_t>(
+            static_cast<std::uint8_t>(bytes[*offset + index])) << (index * 8);
+    }
+    *offset += 4;
+    return true;
+}
+
+bool SkipString(const std::vector<char>& bytes, std::size_t* offset) {
+    std::uint32_t length = 0;
+    if (!ReadU32Le(bytes, offset, &length) || *offset > bytes.size() ||
+        static_cast<std::size_t>(length) > (bytes.size() - *offset) / 2) {
+        return false;
+    }
+    *offset += static_cast<std::size_t>(length) * 2;
+    return true;
+}
+
+bool FindV5OriginalBaselineExtension(const std::vector<char>& bytes,
+    std::size_t* extensionOffset) {
+    if (extensionOffset == nullptr || bytes.size() < 24) return false;
+    std::size_t offset = 20;
+    std::uint32_t count = 0;
+    offset += 4 + 8;
+    if (!SkipString(bytes, &offset) || !SkipString(bytes, &offset) ||
+        !SkipString(bytes, &offset)) return false;
+    offset += 4;
+    for (unsigned int package = 0; package < 3; ++package) {
+        for (unsigned int field = 0; field < 4; ++field) {
+            if (!SkipString(bytes, &offset)) return false;
+        }
+    }
+    if (!ReadU32Le(bytes, &offset, &count)) return false;
+    for (std::uint32_t index = 0; index < count; ++index) {
+        for (unsigned int field = 0; field < 4; ++field) {
+            if (!SkipString(bytes, &offset)) return false;
+        }
+        if (offset >= bytes.size()) return false;
+        ++offset;
+    }
+    if (!ReadU32Le(bytes, &offset, &count)) return false;
+    for (std::uint32_t snapshot = 0; snapshot < count; ++snapshot) {
+        if (!SkipString(bytes, &offset) || !SkipString(bytes, &offset) ||
+            offset >= bytes.size()) return false;
+        ++offset;
+        std::uint32_t valueCount = 0;
+        if (!ReadU32Le(bytes, &offset, &valueCount)) return false;
+        for (std::uint32_t value = 0; value < valueCount; ++value) {
+            if (!SkipString(bytes, &offset)) return false;
+            offset += 4;
+            std::uint32_t dataSize = 0;
+            if (!ReadU32Le(bytes, &offset, &dataSize) || offset > bytes.size() ||
+                dataSize > bytes.size() - offset) return false;
+            offset += dataSize;
+        }
+    }
+    if (!ReadU32Le(bytes, &offset, &count) || offset > bytes.size() ||
+        count > (bytes.size() - offset) / 8) return false;
+    offset += static_cast<std::size_t>(count) * 8 + 4;
+    if (!SkipString(bytes, &offset) || offset + 4 > bytes.size()) return false;
+    *extensionOffset = offset;
+    return true;
+}
+
+bool MakeLegacyJournalBytes(std::vector<char>* bytes, char version) {
+    if (bytes == nullptr || version < '3' || version > '4') return false;
+    std::size_t extensionOffset = 0;
+    if (!FindV5OriginalBaselineExtension(*bytes, &extensionOffset)) return false;
+    bytes->resize(extensionOffset);
+    (*bytes)[7] = version;
+    WriteU32Le(bytes, 8, static_cast<std::uint32_t>(version - '0'));
+    WriteU32Le(bytes, 12, static_cast<std::uint32_t>(bytes->size() - 20));
+    WriteU32Le(bytes, 20, static_cast<std::uint32_t>(version - '0'));
+    WriteU32Le(bytes, 16, ComputeCrc32(*bytes, 20));
+    return true;
+}
+
 bool TestLegacyV3JournalMigration() {
     using namespace meeting_audio;
     auto current = MakeMissingSnapshot();
@@ -203,15 +285,14 @@ bool TestLegacyV3JournalMigration() {
             "write a v4 journal for legacy migration fixture")) return false;
 
     std::ifstream input(std::filesystem::path(files.Path()), std::ios::binary);
-    std::vector<char> bytes((std::istreambuf_iterator<char>(input)),
+    std::vector<char> currentBytes((std::istreambuf_iterator<char>(input)),
         std::istreambuf_iterator<char>());
     input.close();
-    if (!Expect(bytes.size() > 24, "migration fixture contains a payload")) return false;
-    const char legacyMagic[] = {'M', 'A', 'N', 'A', 'P', 'N', 'P', '3'};
-    std::copy(std::begin(legacyMagic), std::end(legacyMagic), bytes.begin());
-    WriteU32Le(&bytes, 8, 3);
-    WriteU32Le(&bytes, 20, 3);
-    WriteU32Le(&bytes, 16, ComputeCrc32(bytes, 20));
+    if (!Expect(currentBytes.size() > 24,
+            "migration fixture contains a v5 payload")) return false;
+    auto bytes = currentBytes;
+    if (!Expect(MakeLegacyJournalBytes(&bytes, '3'),
+            "convert the fixture to the v3 layout without the v5 extension")) return false;
     std::ofstream legacyOutput(std::filesystem::path(files.Path()),
         std::ios::binary | std::ios::trunc);
     legacyOutput.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
@@ -221,20 +302,36 @@ bool TestLegacyV3JournalMigration() {
     ApoPnpProvisionJournal loaded;
     std::wstring error;
     if (!Expect(LoadApoPnpProvisionJournal(files.Path(), &loaded, &error) &&
-            loaded.schemaVersion == 4,
-            "legacy v3 journal loads and upgrades in memory to schema v4")) return false;
+            loaded.schemaVersion == 5 &&
+            loaded.originalTargets.size() == loaded.targets.size() &&
+            loaded.originalEndpointFxBaselines.size() == loaded.targets.size(),
+            "legacy v3 journal loads and upgrades in memory with its original baseline")) return false;
     const bool began = BeginApoPnpProvisionOperation(&loaded, 0, current, &error);
     const bool saved = began && SaveApoPnpProvisionJournal(
         files.Path(), loaded, &error);
     if (!saved) std::wcerr << L"Migration save detail: " << error << L'\n';
     if (!Expect(saved,
-            "a migrated legacy journal can persist its next v4 revision")) return false;
+            "a migrated legacy journal can persist its next v5 revision")) return false;
 
     std::ifstream migratedInput(std::filesystem::path(files.Path()), std::ios::binary);
     std::vector<char> migrated((std::istreambuf_iterator<char>(migratedInput)),
         std::istreambuf_iterator<char>());
-    return Expect(migrated.size() > 8 && migrated[7] == '4',
-        "saving a migrated journal writes the v4 file identifier");
+    if (!Expect(migrated.size() > 8 && migrated[7] == '5',
+            "saving a migrated journal writes the v5 file identifier")) return false;
+
+    JournalFiles v4Files;
+    auto v4Bytes = currentBytes;
+    if (!Expect(MakeLegacyJournalBytes(&v4Bytes, '4'),
+            "convert the fixture to the v4 layout without the v5 extension")) return false;
+    std::ofstream v4Output(std::filesystem::path(v4Files.Path()),
+        std::ios::binary | std::ios::trunc);
+    v4Output.write(v4Bytes.data(), static_cast<std::streamsize>(v4Bytes.size()));
+    v4Output.close();
+    ApoPnpProvisionJournal v4Loaded;
+    return Expect(v4Output.good() && LoadApoPnpProvisionJournal(
+                v4Files.Path(), &v4Loaded, &error) && v4Loaded.schemaVersion == 5 &&
+                v4Loaded.originalTargets.size() == v4Loaded.targets.size(),
+        "legacy v4 journal loads and upgrades with its available original baseline");
 }
 
 bool TestOrderedProvisioningAndCrashRecovery() {
@@ -428,8 +525,13 @@ bool TestEndpointRebindAfterPnpReenumeration() {
         !Expect(journal.revision == originalRevision + 1 &&
                 journal.targets.front().endpointId == reboundTarget.endpointId &&
                 journal.endpointFxBaselines.front().endpointId ==
-                    reboundTarget.endpointId,
-            "a rebind must update the target and its read-only FxProperties baseline")) {
+                    reboundTarget.endpointId &&
+                journal.originalTargets.front().endpointId ==
+                    preparedJournal.originalTargets.front().endpointId &&
+                AreApoEndpointFxSnapshotsEqual(
+                    journal.originalEndpointFxBaselines.front(),
+                    preparedJournal.originalEndpointFxBaselines.front()),
+            "a rebind updates current state while preserving immutable original recovery evidence")) {
         return false;
     }
     if (!Expect(AreApoPnpProvisionEndpointFxSnapshotsUnchanged(
@@ -536,9 +638,14 @@ bool TestPersistenceChecksumAndRevision() {
                 journal.parentBaseDriverPackage.infSha256 &&
             loaded.targets.size() == 1 && loaded.operations.size() == 3 &&
             loaded.endpointFxBaselines.size() == 1 &&
+            loaded.originalTargets.size() == 1 &&
+            loaded.originalEndpointFxBaselines.size() == 1 &&
             AreApoEndpointFxSnapshotsEqual(loaded.endpointFxBaselines.front(),
-                journal.endpointFxBaselines.front()),
-            "serialized journal should round-trip package, target, and original FxProperties baseline")) return false;
+                journal.endpointFxBaselines.front()) &&
+            AreApoEndpointFxSnapshotsEqual(
+                loaded.originalEndpointFxBaselines.front(),
+                journal.originalEndpointFxBaselines.front()),
+            "serialized journal should round-trip current and immutable original FxProperties baselines")) return false;
     if (!Expect(!SaveApoPnpProvisionJournal(files.Path(), journal, &error),
             "same or older revision must not overwrite a journal")) return false;
 

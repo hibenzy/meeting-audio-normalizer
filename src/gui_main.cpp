@@ -1933,16 +1933,24 @@ void GuiApp::ShowApoDeviceSelector() {
                         const auto componentPreflight =
                             ClassifyApoEndpointComponentSnapshot(
                                 endpointSnapshot);
-                        const bool installProfileSupported =
-                            !CanAppendApoToEndpointEfxChain(preflight.status) ||
-                            componentPreflight.status != ApoComponentPreflightStatus::NotInstalled ||
+                        const bool endpointCanAppend =
+                            CanAppendApoToEndpointEfxChain(preflight.status);
+                        const bool supportedAudioParent =
                             IsApoInstallParentHardwareIdSupported(
                                 endpointSnapshot.audioParentMatchingIds);
-                        if (!installProfileSupported) {
+                        const bool installCandidate = CanInstallApoEndpoint(
+                            preflight.status, componentPreflight.status,
+                            supportedAudioParent);
+                        const bool gainCandidate = CanSelectApoEndpointForGain(
+                            preflight.status, componentPreflight.status,
+                            legacyGlobalPathReady);
+                        if (endpointCanAppend && !supportedAudioParent &&
+                            (componentPreflight.status ==
+                                    ApoComponentPreflightStatus::NotInstalled ||
+                                componentPreflight.status ==
+                                    ApoComponentPreflightStatus::Ready)) {
                             row.status = L"当前测试包不匹配此设备硬件 ID";
-                        } else if (!CanSelectApoEndpointForGain(
-                                preflight.status, componentPreflight.status,
-                                legacyGlobalPathReady)) {
+                        } else if (!installCandidate && !gainCandidate) {
                             switch (componentPreflight.status) {
                             case ApoComponentPreflightStatus::InvalidEndpoint:
                             case ApoComponentPreflightStatus::EndpointNotFound:
@@ -1978,7 +1986,7 @@ void GuiApp::ShowApoDeviceSelector() {
                             }
                         } else {
                             row.selectable = true;
-                            if (CanAppendApoToEndpointEfxChain(preflight.status)) {
+                            if (installCandidate && endpointCanAppend) {
                                 if (endpointSnapshot.endpointPresent &&
                                     endpointSnapshot.supportedAudioParentFound &&
                                     !endpointSnapshot.endpointInstanceId.empty() &&
@@ -1993,10 +2001,18 @@ void GuiApp::ShowApoDeviceSelector() {
                                     target.renderEndpoint = true;
                                     row.provisioningTarget = std::move(target);
                                 }
-                                row.status = preflight.status ==
-                                        ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended
-                                    ? L"现有 EFX 追加路径为实验性；设备包匹配但仍待签名与实机验证"
-                                    : L"设备包配置匹配；仍待签名与实机验证";
+                                if (componentPreflight.status ==
+                                        ApoComponentPreflightStatus::Ready) {
+                                    row.status = preflight.status ==
+                                            ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended
+                                        ? L"组件已就绪；将保留现有 EFX 并追加 APO（实验性），不重装父驱动"
+                                        : L"组件已就绪；将只把 APO 接入此端点 EFX，不重装父驱动";
+                                } else {
+                                    row.status = preflight.status ==
+                                            ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended
+                                        ? L"现有 EFX 追加路径为实验性；设备包匹配但仍待签名与实机验证"
+                                        : L"设备包配置匹配；仍待签名与实机验证";
+                                }
                             } else if (componentPreflight.status ==
                                     ApoComponentPreflightStatus::Ready) {
                                 row.status = L"本产品 APO 已关联；仍需运行时回调验证";

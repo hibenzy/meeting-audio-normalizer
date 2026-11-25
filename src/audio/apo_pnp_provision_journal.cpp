@@ -13,11 +13,15 @@ namespace meeting_audio {
 namespace {
 
 constexpr std::array<std::uint8_t, 8> kFileMagic = {
+    'M', 'A', 'N', 'A', 'P', 'N', 'P', '5'};
+constexpr std::array<std::uint8_t, 8> kV4FileMagic = {
     'M', 'A', 'N', 'A', 'P', 'N', 'P', '4'};
-constexpr std::array<std::uint8_t, 8> kLegacyFileMagic = {
+constexpr std::array<std::uint8_t, 8> kV3FileMagic = {
     'M', 'A', 'N', 'A', 'P', 'N', 'P', '3'};
-constexpr std::uint32_t kFileVersion = 4;
-constexpr std::uint32_t kLegacyFileVersion = 3;
+constexpr std::uint32_t kFileVersion = 5;
+constexpr std::uint32_t kV4FileVersion = 4;
+constexpr std::uint32_t kV3FileVersion = 3;
+constexpr std::uint32_t kOriginalBaselineExtension = 0x3547524f;
 constexpr std::size_t kFileHeaderSize = 20;
 constexpr std::size_t kMaxJournalSize = 16 * 1024 * 1024;
 constexpr std::size_t kMaxStringLength = 32767;
@@ -323,6 +327,7 @@ bool DeserializeFxSnapshot(ByteReader* reader,
 bool SerializePayload(const ApoPnpProvisionJournal& journal,
     std::vector<std::uint8_t>* payload) {
     if (payload == nullptr || journal.targets.size() > kMaxTargets ||
+        journal.originalTargets.size() > kMaxTargets ||
         journal.operations.size() > 3) {
         return false;
     }
@@ -364,6 +369,23 @@ bool SerializePayload(const ApoPnpProvisionJournal& journal,
         writer.Bytes().size() > kMaxJournalSize) {
         return false;
     }
+    writer.PutU32(kOriginalBaselineExtension);
+    writer.PutU32(static_cast<std::uint32_t>(journal.originalTargets.size()));
+    for (const auto& target : journal.originalTargets) {
+        if (!writer.PutString(target.endpointId) ||
+            !writer.PutString(target.endpointGuid) ||
+            !writer.PutString(target.endpointInstanceId) ||
+            !writer.PutString(target.parentInstanceId)) {
+            return false;
+        }
+        writer.PutU8(target.renderEndpoint ? 1 : 0);
+    }
+    writer.PutU32(static_cast<std::uint32_t>(
+        journal.originalEndpointFxBaselines.size()));
+    for (const auto& baseline : journal.originalEndpointFxBaselines) {
+        if (!SerializeFxSnapshot(&writer, baseline)) return false;
+    }
+    if (writer.Bytes().size() > kMaxJournalSize) return false;
     *payload = writer.TakeBytes();
     return true;
 }
@@ -421,11 +443,51 @@ bool DeserializePayload(const std::uint8_t* data, std::size_t size,
         operation.state = static_cast<ApoPnpProvisionOperationState>(state);
         decoded.operations.push_back(operation);
     }
-    if (!reader.GetU32(&phase) || !reader.GetString(&decoded.lastError) ||
-        !reader.AtEnd()) {
+    if (!reader.GetU32(&phase) || !reader.GetString(&decoded.lastError)) {
         return false;
     }
     decoded.phase = static_cast<ApoPnpProvisionPhase>(phase);
+    if (!reader.AtEnd()) {
+        std::uint32_t extensionMarker = 0;
+        std::uint32_t originalTargetCount = 0;
+        std::uint32_t originalBaselineCount = 0;
+        if (!reader.GetU32(&extensionMarker) ||
+            extensionMarker != kOriginalBaselineExtension ||
+            !reader.GetU32(&originalTargetCount) || originalTargetCount == 0 ||
+            originalTargetCount > kMaxTargets) {
+            return false;
+        }
+        decoded.originalTargets.reserve(originalTargetCount);
+        for (std::uint32_t index = 0; index < originalTargetCount; ++index) {
+            ApoPnpProvisionTarget target;
+            std::uint8_t renderEndpoint = 0;
+            if (!reader.GetString(&target.endpointId) ||
+                !reader.GetString(&target.endpointGuid) ||
+                !reader.GetString(&target.endpointInstanceId) ||
+                !reader.GetString(&target.parentInstanceId) ||
+                !reader.GetU8(&renderEndpoint) || renderEndpoint > 1) {
+                return false;
+            }
+            target.renderEndpoint = renderEndpoint != 0;
+            decoded.originalTargets.push_back(std::move(target));
+        }
+        if (!reader.GetU32(&originalBaselineCount) ||
+            originalBaselineCount != originalTargetCount) {
+            return false;
+        }
+        decoded.originalEndpointFxBaselines.reserve(originalBaselineCount);
+        for (std::uint32_t index = 0; index < originalBaselineCount; ++index) {
+            ApoEndpointFxSnapshot baseline;
+            if (!DeserializeFxSnapshot(&reader, &baseline)) return false;
+            decoded.originalEndpointFxBaselines.push_back(std::move(baseline));
+        }
+        if (!reader.AtEnd()) return false;
+    } else {
+        // v3/v4 journals did not carry a distinct immutable baseline. Preserve
+        // the evidence present in those files as the original state on upgrade.
+        decoded.originalTargets = decoded.targets;
+        decoded.originalEndpointFxBaselines = decoded.endpointFxBaselines;
+    }
     *journal = std::move(decoded);
     return true;
 }
@@ -489,7 +551,7 @@ bool ValidateApoPnpProvisionJournal(const ApoPnpProvisionJournal& journal,
         SetError(errorMessage, message);
         return false;
     };
-    if ((journal.schemaVersion != 3 && journal.schemaVersion != 4) ||
+    if ((journal.schemaVersion < 3 || journal.schemaVersion > 5) ||
         journal.revision == 0 ||
         !ValidString(journal.transactionId, false) ||
         !ValidString(journal.profile, false) ||
@@ -503,6 +565,8 @@ bool ValidateApoPnpProvisionJournal(const ApoPnpProvisionJournal& journal,
             L"MeetingAudioNormalizerSystemGainAPO.cat") ||
         journal.targets.empty() || journal.targets.size() > kMaxTargets ||
         journal.endpointFxBaselines.size() != journal.targets.size() ||
+        journal.originalTargets.size() != journal.targets.size() ||
+        journal.originalEndpointFxBaselines.size() != journal.originalTargets.size() ||
         journal.operations.size() != 3) {
         return fail(L"PnP 事务日志身份、操作系统、软件包或边界字段无效");
     }
@@ -536,6 +600,35 @@ bool ValidateApoPnpProvisionJournal(const ApoPnpProvisionJournal& journal,
                 SameName(previous.endpointGuid, target.endpointGuid) ||
                 SameName(previous.endpointInstanceId, target.endpointInstanceId)) {
                 return fail(L"PnP 事务日志包含重复端点");
+            }
+        }
+    }
+
+    for (std::size_t index = 0; index < journal.originalTargets.size(); ++index) {
+        const auto& target = journal.originalTargets[index];
+        const auto& baseline = journal.originalEndpointFxBaselines[index];
+        if (!HasValidEndpointGuidIdentity(target) ||
+            !ValidString(target.endpointInstanceId, false) ||
+            !ValidString(target.parentInstanceId, false) || !target.renderEndpoint ||
+            !SameName(target.parentInstanceId, journal.parentInstanceId) ||
+            !SameName(baseline.endpointId, target.endpointId) ||
+            !SameName(baseline.endpointGuid, target.endpointGuid) ||
+            baseline.values.size() > kMaxFxValues ||
+            std::any_of(baseline.values.begin(), baseline.values.end(),
+                [](const ApoFxRegistryValue& value) {
+                    return !ValidString(value.name, false) ||
+                        value.data.size() > kMaxFxValueBytes;
+                }) ||
+            !CanAppendApoToEndpointEfxChain(
+                ClassifyApoEndpointFxSnapshot(baseline).status)) {
+            return fail(L"PnP 事务日志中的不可变原始端点或 FxProperties 基线无效");
+        }
+        for (std::size_t prior = 0; prior < index; ++prior) {
+            const auto& previous = journal.originalTargets[prior];
+            if (SameName(previous.endpointId, target.endpointId) ||
+                SameName(previous.endpointGuid, target.endpointGuid) ||
+                SameName(previous.endpointInstanceId, target.endpointInstanceId)) {
+                return fail(L"PnP 事务日志包含重复的不可变原始端点");
             }
         }
     }
@@ -691,6 +784,8 @@ bool BuildApoPnpProvisionJournal(std::wstring transactionId,
     candidate.componentPackage = std::move(componentPackage);
     candidate.targets = std::move(targets);
     candidate.endpointFxBaselines = std::move(endpointFxBaselines);
+    candidate.originalTargets = candidate.targets;
+    candidate.originalEndpointFxBaselines = candidate.endpointFxBaselines;
     if (!ValidString(current.parentInstanceId, false) || !current.parentPresent ||
         !SameName(candidate.parentInstanceId, current.parentInstanceId)) {
         return fail(L"创建 PnP 事务前必须重新确认选中父设备存在且身份匹配");
@@ -1069,7 +1164,7 @@ bool BeginApoPnpProvisionOperation(ApoPnpProvisionJournal* journal,
         return false;
     }
     auto updated = *journal;
-    updated.schemaVersion = 4;
+    updated.schemaVersion = 5;
     updated.operations[operationIndex].state =
         ApoPnpProvisionOperationState::IntentDurable;
     updated.phase = ApoPnpProvisionPhase::Applying;
@@ -1103,7 +1198,7 @@ bool MarkApoPnpProvisionOperationAwaitingReboot(
         return false;
     }
     auto updated = *journal;
-    updated.schemaVersion = 4;
+    updated.schemaVersion = 5;
     updated.operations[operationIndex].state =
         ApoPnpProvisionOperationState::AwaitingReboot;
     if (!IncrementRevision(&updated, errorMessage) ||
@@ -1132,7 +1227,7 @@ bool CompleteApoPnpProvisionOperation(ApoPnpProvisionJournal* journal,
         return false;
     }
     auto updated = *journal;
-    updated.schemaVersion = 4;
+    updated.schemaVersion = 5;
     updated.operations[operationIndex].state = ApoPnpProvisionOperationState::Applied;
     if (!IncrementRevision(&updated, errorMessage)) return false;
     if (FirstIncompleteOperation(updated) == updated.operations.size()) {
@@ -1165,7 +1260,7 @@ bool RecordApoPnpProvisionOperationRecovered(ApoPnpProvisionJournal* journal,
         return false;
     }
     auto updated = *journal;
-    updated.schemaVersion = 4;
+    updated.schemaVersion = 5;
     updated.operations[operationIndex].state = ApoPnpProvisionOperationState::Applied;
     if (!IncrementRevision(&updated, errorMessage)) return false;
     if (FirstIncompleteOperation(updated) == updated.operations.size()) {
@@ -1194,7 +1289,7 @@ bool MarkApoPnpProvisionConflict(ApoPnpProvisionJournal* journal,
         return false;
     }
     auto updated = *journal;
-    updated.schemaVersion = 4;
+    updated.schemaVersion = 5;
     updated.operations[operationIndex].state = ApoPnpProvisionOperationState::Conflict;
     updated.phase = ApoPnpProvisionPhase::Conflict;
     updated.lastError = std::move(reason);
@@ -1253,7 +1348,7 @@ bool SaveApoPnpProvisionJournal(const std::wstring& path,
     }
 
     ApoPnpProvisionJournal serializedJournal = journal;
-    serializedJournal.schemaVersion = 4;
+    serializedJournal.schemaVersion = 5;
     if (!ValidateApoPnpProvisionJournal(serializedJournal, errorMessage)) {
         return false;
     }
@@ -1350,9 +1445,11 @@ bool LoadApoPnpProvisionJournal(const std::wstring& path,
     }
     const bool currentMagic = std::equal(kFileMagic.begin(), kFileMagic.end(),
         fileBytes.begin());
-    const bool legacyMagic = std::equal(kLegacyFileMagic.begin(),
-        kLegacyFileMagic.end(), fileBytes.begin());
-    if (!currentMagic && !legacyMagic) {
+    const bool v4Magic = std::equal(kV4FileMagic.begin(), kV4FileMagic.end(),
+        fileBytes.begin());
+    const bool v3Magic = std::equal(kV3FileMagic.begin(), kV3FileMagic.end(),
+        fileBytes.begin());
+    if (!currentMagic && !v4Magic && !v3Magic) {
         SetError(errorMessage, L"PnP 事务日志文件标识无效");
         return false;
     }
@@ -1364,7 +1461,8 @@ bool LoadApoPnpProvisionJournal(const std::wstring& path,
     if (!header.GetU32(&version) || !header.GetU32(&payloadSize) ||
         !header.GetU32(&expectedCrc) ||
         (currentMagic && version != kFileVersion) ||
-        (legacyMagic && version != kLegacyFileVersion) ||
+        (v4Magic && version != kV4FileVersion) ||
+        (v3Magic && version != kV3FileVersion) ||
         payloadSize != header.remaining()) {
         SetError(errorMessage, L"PnP 事务日志版本或长度字段无效");
         return false;
@@ -1382,18 +1480,22 @@ bool LoadApoPnpProvisionJournal(const std::wstring& path,
         }
         return false;
     }
-    if (legacyMagic) {
+    if (v3Magic) {
         if (decoded.schemaVersion != 3) {
             SetError(errorMessage, L"旧版 PnP 事务日志的 schema 版本无效");
             return false;
         }
-        // The v4 payload has the same field layout. Upgrade in memory so any
-        // subsequent write uses the new non-replayable parent-install state.
-        decoded.schemaVersion = 4;
-    } else if (decoded.schemaVersion != 4) {
+    } else if (v4Magic && decoded.schemaVersion != 4) {
+        SetError(errorMessage, L"v4 PnP 事务日志文件与 payload schema 版本不匹配");
+        return false;
+    } else if (currentMagic && decoded.schemaVersion != 5) {
         SetError(errorMessage, L"PnP 事务日志文件与 payload schema 版本不匹配");
         return false;
     }
+    // Any successful v3/v4 read is upgraded in memory. All subsequent writes
+    // use v5 and preserve the original identity/baseline as captured on load.
+    decoded.schemaVersion = 5;
+    if (!ValidateApoPnpProvisionJournal(decoded, errorMessage)) return false;
     *journal = std::move(decoded);
     return true;
 }

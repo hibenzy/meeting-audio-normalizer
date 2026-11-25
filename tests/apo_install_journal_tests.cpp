@@ -405,6 +405,73 @@ int RunTests() {
         ValidateApoInstallJournal(appendComposite, &error),
         "composite EFX is the only write while the known offload mode slot remains byte-for-byte in the journal snapshot");
 
+    auto parallelEfx = installFx;
+    const auto parallelLegacy = MakeStringRegistryValue(
+        meeting_audio::kLegacyEfxEndpointEffectValueName,
+        L"{EC1CC9CE-FAED-4822-828A-82A81A6F018F}");
+    const auto parallelComposite = MakeMultiStringListValue(
+        meeting_audio::kCompositeEfxEndpointEffectValueName,
+        {kFirstExistingEfx, kSecondExistingEfx});
+    parallelEfx.values.push_back(parallelLegacy);
+    parallelEfx.values.push_back(parallelComposite);
+    ApoInstallJournal preserveParallelLegacy;
+    const auto preserveParallelBuilt = BuildApoInstallJournalForEndpoint(
+        MakeDeviceSnapshot(parallelEfx),
+        L"{ABACABAC-1111-2222-3333-444444444444}", std::wstring(64, L'E'),
+        std::wstring(64, L'F'), &preserveParallelLegacy, &error);
+    const auto parallelCompositeWithProduct = MakeMultiStringListValue(
+        meeting_audio::kCompositeEfxEndpointEffectValueName,
+        {kFirstExistingEfx, kSecondExistingEfx, kComponentizedApo});
+    failures += !Expect(preserveParallelBuilt &&
+        preserveParallelLegacy.operations.size() == 1 &&
+        preserveParallelLegacy.operations[0].kind ==
+            meeting_audio::ApoInstallJournalOperationKind::SetFxValue &&
+        preserveParallelLegacy.operations[0].valueName ==
+            meeting_audio::kCompositeEfxEndpointEffectValueName &&
+        SameValue(preserveParallelLegacy.operations[0].expectedCurrent,
+            parallelComposite) &&
+        SameValue(preserveParallelLegacy.operations[0].desiredValue,
+            parallelCompositeWithProduct) &&
+        SameValue(FindValue(preserveParallelLegacy.originalFx,
+            meeting_audio::kLegacyEfxEndpointEffectValueName), parallelLegacy) &&
+        ValidateApoInstallJournal(preserveParallelLegacy, &error),
+        "when both EFX properties exist, install appends only to Composite EFX and preserves legacy EFX byte-for-byte");
+
+    if (preserveParallelBuilt) {
+        auto installedParallelFx = parallelEfx;
+        const auto compositeValue = std::find_if(installedParallelFx.values.begin(),
+            installedParallelFx.values.end(), [](const auto& value) {
+                return value.name ==
+                    meeting_audio::kCompositeEfxEndpointEffectValueName;
+            });
+        if (compositeValue != installedParallelFx.values.end()) {
+            *compositeValue = parallelCompositeWithProduct;
+        }
+        preserveParallelLegacy.phase =
+            meeting_audio::ApoInstallJournalPhase::AppliedPendingValidation;
+        for (auto& operation : preserveParallelLegacy.operations) {
+            operation.state =
+                meeting_audio::ApoInstallJournalOperationState::Applied;
+        }
+        ApoInstallJournal restoreParallel;
+        const auto restoreParallelBuilt = BuildApoInstallRestoreJournal(
+            preserveParallelLegacy, MakeDeviceSnapshot(installedParallelFx),
+            L"{ABADABAD-1111-2222-3333-444444444444}", &restoreParallel,
+            &error);
+        failures += !Expect(restoreParallelBuilt &&
+            restoreParallel.operations.size() == 1 &&
+            restoreParallel.operations[0].kind ==
+                meeting_audio::ApoInstallJournalOperationKind::SetFxValue &&
+            restoreParallel.operations[0].valueName ==
+                meeting_audio::kCompositeEfxEndpointEffectValueName &&
+            SameValue(restoreParallel.operations[0].desiredValue,
+                parallelComposite) &&
+            SameValue(FindValue(restoreParallel.originalFx,
+                meeting_audio::kLegacyEfxEndpointEffectValueName),
+                parallelLegacy),
+            "rollback removes the appended product and leaves the original legacy EFX property intact");
+    }
+
     constexpr wchar_t kLegacyEfxName[] =
         L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7";
     constexpr wchar_t kLegacySfxName[] =

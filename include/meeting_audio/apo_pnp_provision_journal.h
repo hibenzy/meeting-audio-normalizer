@@ -95,7 +95,7 @@ struct ApoPnpProvisionOperation {
 // parent. It records package identities before any package staging or parent
 // install operation is allowed to run.
 struct ApoPnpProvisionJournal {
-    std::uint32_t schemaVersion = 4;
+    std::uint32_t schemaVersion = 5;
     std::uint64_t revision = 1;
     std::wstring transactionId;
     std::wstring profile;
@@ -105,10 +105,14 @@ struct ApoPnpProvisionJournal {
     ApoPnpDriverPackageIdentity extensionPackage;
     ApoPnpDriverPackageIdentity componentPackage;
     std::vector<ApoPnpProvisionTarget> targets;
-    // Captured before package staging or parent-driver installation. If PnP
-    // re-enumerates a selected endpoint, this baseline may be rebound only
-    // after ComponentReady and before any endpoint journal is created.
+    // Current endpoint identity and FxProperties baseline. PnP may replace a
+    // MMDevice endpoint during parent extension installation, so this pair is
+    // rebound only after ComponentReady and before endpoint journals exist.
     std::vector<ApoEndpointFxSnapshot> endpointFxBaselines;
+    // Immutable evidence captured before any PnP/package change. Rebinding the
+    // current endpoint must never overwrite the original recovery baseline.
+    std::vector<ApoPnpProvisionTarget> originalTargets;
+    std::vector<ApoEndpointFxSnapshot> originalEndpointFxBaselines;
     std::vector<ApoPnpProvisionOperation> operations;
     ApoPnpProvisionPhase phase = ApoPnpProvisionPhase::Prepared;
     std::wstring lastError;

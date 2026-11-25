@@ -127,6 +127,12 @@ bool CanSelectApoEndpointForGain(ApoInstallPreflightStatus endpointStatus,
     ApoComponentPreflightStatus componentStatus,
     bool legacyGlobalPathReady) noexcept;
 
+// Allows installation onto an appendable endpoint when the exact component
+// is either absent (provision it) or already ready (attach EFX only).
+bool CanInstallApoEndpoint(ApoInstallPreflightStatus endpointStatus,
+    ApoComponentPreflightStatus componentStatus,
+    bool supportedAudioParent) noexcept;
+
 // Install candidates are limited to reviewed exact profiles and explicit
 // HDAUDIO/INTELAUDIO family candidates. A match is not runtime support.
 bool IsApoInstallParentHardwareIdSupported(

@@ -822,7 +822,8 @@ bool BuildApoInstallJournalForEndpoint(
 
     const auto* legacyEfx = FindValue(current.endpointFx,
         kLegacyEfxEndpointEffectValueName);
-    if (legacyEfx != nullptr) {
+    if (legacyEfx != nullptr && FindValue(current.endpointFx,
+            kCompositeEfxEndpointEffectValueName) == nullptr) {
         ApoInstallJournalOperation removeLegacy;
         removeLegacy.kind = ApoInstallJournalOperationKind::DeleteFxValue;
         removeLegacy.valueName = kLegacyEfxEndpointEffectValueName;
