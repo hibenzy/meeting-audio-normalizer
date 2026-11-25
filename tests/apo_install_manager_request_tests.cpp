@@ -32,6 +32,28 @@ int main() {
             request.endpointGuids.front() == L"{01234567-89AB-CDEF-0123-456789ABCDEF}",
         "install requests accept and canonicalize endpoint GUIDs");
 
+    const std::vector<std::wstring_view> reapplyArguments{
+        L"--reapply", L"{01234567-89ab-cdef-0123-456789abcdef}"};
+    failures += !Expect(ParseApoInstallManagerRequest(
+            reapplyArguments, &request, &error) &&
+            request.action == ApoInstallManagerAction::ReapplySelectedEndpoint &&
+            request.endpointGuids.size() == 1 &&
+            request.endpointGuids.front() == L"{01234567-89AB-CDEF-0123-456789ABCDEF}" &&
+            request.transactionId.empty(),
+        "reapply accepts and canonicalizes exactly one endpoint GUID");
+
+    const std::vector<std::wstring_view> extraReapplyArguments{
+        L"--reapply", L"{01234567-89AB-CDEF-0123-456789ABCDEF}", L"extra"};
+    failures += !Expect(!ParseApoInstallManagerRequest(
+            extraReapplyArguments, &request, &error),
+        "reapply rejects extra arguments");
+
+    const std::vector<std::wstring_view> invalidReapplyArguments{
+        L"--reapply", L"C:\\Windows\\System32"};
+    failures += !Expect(!ParseApoInstallManagerRequest(
+            invalidReapplyArguments, &request, &error),
+        "reapply does not accept caller-controlled paths");
+
     const std::vector<std::wstring_view> installGlobalArguments{
         L"--install-global", L"{01234567-89ab-cdef-0123-456789abcdef}"};
     failures += !Expect(ParseApoInstallManagerRequest(

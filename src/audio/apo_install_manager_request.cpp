@@ -74,6 +74,17 @@ bool ParseApoInstallManagerRequest(
             }
             parsed.endpointGuids.push_back(std::move(canonical));
         }
+    } else if (SameName(arguments.front(), L"--reapply")) {
+        if (arguments.size() != 2) {
+            SetError(errorMessage, L"--reapply 只接受一个播放端点 GUID");
+            return false;
+        }
+        parsed.action = ApoInstallManagerAction::ReapplySelectedEndpoint;
+        if (!ParseCanonicalGuid(arguments[1], &parsed.endpointGuids.emplace_back())) {
+            parsed.endpointGuids.clear();
+            SetError(errorMessage, L"--reapply 参数必须是带大括号的端点 GUID");
+            return false;
+        }
     } else if (SameName(arguments.front(), L"--install-global")) {
         if ((arguments.size() != 2 && arguments.size() != 3) ||
             (arguments.size() == 3 &&
@@ -133,7 +144,7 @@ bool ParseApoInstallManagerRequest(
         }
     } else {
         SetError(errorMessage,
-            L"只支持 --install、--install-global、--resume、--restore 或 --resume-restore 请求");
+            L"只支持 --install、--reapply、--install-global、--resume、--restore 或 --resume-restore 请求");
         return false;
     }
 

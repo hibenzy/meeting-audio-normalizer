@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -146,6 +147,8 @@ bool FindCompletedApoInstallForEndpoint(
     std::size_t inspected = 0;
     bool found = false;
     bool completedRestoreFound = false;
+    std::optional<std::filesystem::file_time_type> latestRestoreWriteTime;
+    ApoInstallJournal latestRestoredInstallation;
     for (; entry != end; entry.increment(iterationError)) {
         if (iterationError) {
             if (errorMessage != nullptr) *errorMessage = L"枚举端点事务日志时发生文件系统错误";
@@ -175,27 +178,6 @@ bool FindCompletedApoInstallForEndpoint(
             }
             return false;
         }
-        ApoInstallJournal previousRestore;
-        bool hasPreviousRestore = false;
-        if (!FindExistingApoInstallRestoreJournal(storageDirectory,
-                candidate.transactionId, candidate.endpointGuid, &previousRestore,
-                &hasPreviousRestore, errorMessage)) {
-            return false;
-        }
-        if (hasPreviousRestore &&
-            previousRestore.phase == ApoInstallJournalPhase::Restored) {
-            completedRestoreFound = true;
-            continue;
-        }
-        if (hasPreviousRestore &&
-            previousRestore.phase != ApoInstallJournalPhase::RestorePending &&
-            previousRestore.phase != ApoInstallJournalPhase::Restoring) {
-            if (errorMessage != nullptr) {
-                *errorMessage = L"端点存在冲突状态的恢复事务，已拒绝继续";
-            }
-            return false;
-        }
-
         ApoInstallWorkflowJournalSet candidateWorkflow;
         if (!LoadApoInstallWorkflowJournalSet(storageDirectory,
                 candidate.relatedTransactionId, &candidateWorkflow, errorMessage) ||
@@ -214,6 +196,50 @@ bool FindCompletedApoInstallForEndpoint(
             if (errorMessage != nullptr) *errorMessage = L"无法将安装日志绑定到受保护的父设备事务";
             return false;
         }
+
+        ApoInstallJournal previousRestore;
+        bool hasPreviousRestore = false;
+        if (!FindExistingApoInstallRestoreJournal(storageDirectory,
+                candidate.transactionId, candidate.endpointGuid, &previousRestore,
+                &hasPreviousRestore, errorMessage)) {
+            return false;
+        }
+        if (hasPreviousRestore &&
+            previousRestore.phase == ApoInstallJournalPhase::Restored) {
+            std::error_code timestampError;
+            const auto restorePath = storageDirectory /
+                (L"restore-" + previousRestore.transactionId + L".apo-journal");
+            const auto writeTime = std::filesystem::last_write_time(
+                restorePath, timestampError);
+            if (timestampError) {
+                if (errorMessage != nullptr) {
+                    *errorMessage = L"无法确定已完成恢复事务的先后顺序";
+                }
+                return false;
+            }
+            if (latestRestoreWriteTime.has_value() &&
+                writeTime == *latestRestoreWriteTime) {
+                if (errorMessage != nullptr) {
+                    *errorMessage = L"多个已恢复安装日志的完成时间相同，无法安全选择重新应用基线";
+                }
+                return false;
+            }
+            if (!latestRestoreWriteTime.has_value() ||
+                writeTime > *latestRestoreWriteTime) {
+                latestRestoreWriteTime = writeTime;
+                latestRestoredInstallation = candidate;
+            }
+            completedRestoreFound = true;
+            continue;
+        }
+        if (hasPreviousRestore &&
+            previousRestore.phase != ApoInstallJournalPhase::RestorePending &&
+            previousRestore.phase != ApoInstallJournalPhase::Restoring) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"端点存在冲突状态的恢复事务，已拒绝继续";
+            }
+            return false;
+        }
         if (found) {
             if (errorMessage != nullptr) {
                 *errorMessage = L"同一端点存在多个已完成 APO 安装日志，恢复目标不唯一";
@@ -228,6 +254,7 @@ bool FindCompletedApoInstallForEndpoint(
         return false;
     }
     if (!found && completedRestoreFound) {
+        *installation = std::move(latestRestoredInstallation);
         *alreadyRestored = true;
         return true;
     }

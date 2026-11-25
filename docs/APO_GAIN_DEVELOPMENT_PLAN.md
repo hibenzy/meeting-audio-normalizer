@@ -1,6 +1,6 @@
 # 会话音量到顶后的 APO 增益与播放设备选择
 
-**当前进度（2026-11-25：全局注册已恢复；组件化 TEST_ONLY 包已签名并送达；设备安装待执行）**　分支为 `codex/apo-device-gain-plan`，计划基线为 `e8bc8f3b6a82c7a200a697c517bd5732cb77b7ca`。`.14` XinYi Stereo A2DP 上的传统全局 TEST_ONLY 注册没有观察到 AudioDG 加载本产品 DLL；该全局安装事务现已完成精确恢复，设备 PnP 为 `OK`，音频服务运行。Win10 1809 起官方 APO 部署采用组件化音频驱动模型：APO 注册属于与音频设备关联的 PnP 子设备，不允许把一个全局 APO 注册共享给不同驱动。当前直接写 COM/AudioEngine 全局注册和端点 EFX 的实验路径不符合该受支持的部署模型；这是未加载现象的架构层强推断，不是已证实的单一 HRESULT 根因。不要重试全局注册。最新修复提交 `e779b2c` 已推送；组件包离线检查、TEST_ONLY 签名及向 `.14` 的传输已完成，设备安装与运行时验收仍待执行。`.100` 暂不开始；旧组件化事务保留且未经处理。Debug/Release 全量 CTest 各 22/22，Release CLI self-test 通过。最新状态和下一步见文末 C2-4。Win11 采用兼容的驱动包设置进行静态检查，因无 Win11 测试机，不得标记实机验收。
+**当前进度（2026-11-25：C2-5 精确设备匹配修复已在 `.14` 通过安装结构验收；端点效果链已精确恢复；APO 实时运行探测因系统提交内存不足而未启动）**　当前分支为 `codex/apo-device-gain-plan`，实施提交为 `99d1d28`。`.14` XinYi Stereo 上已创建并启动产品 SoftwareComponent，后置基线确认 Endpoint EFX 曾引用本产品；随后单独恢复该端点到安装前 FxProperties。恢复后 XinYi 仍活动且为默认播放/通信端点，FxProperties 回到 7 项，产品引用为 false；组件与 Driver Store 包按设计保留。增益探针在 Windows 返回 `0xC000012D`（提交内存不足）时未进入程序主入口，没有播放测试音，也未更改 APO 增益或系统主音量。当前运行时状态是 **INCONCLUSIVE / NOT RUN**，不得宣称 APO 已加载或增益通过。`.100` 尚未操作；按要求仍须先完成 `.14` 运行时与 GUI 控制器闭环。测试签名仍为本地 `TEST_ONLY`，不是生产签名。Win11 只有静态包兼容检查，没有实机验收。完整实测及下一步见文末 C2-6。
 
 **阅读顺序。** 下文原组件化设计和按日期排列的实施记录保留用于追溯；设备现状和当前执行顺序以文末最新记录为准。C2-2 传统注册实验与它提出的 ETW/重试顺序是历史记录，不是当前安装方案。旧记录中的 `--resume` 命令及临时目录不是当前执行指令。
 
@@ -716,3 +716,39 @@ ctest --test-dir build-vs -C Release --output-on-failure
 **下一步门槛。** 先把本批源码、测试与记录提交并推送到 `codex/apo-device-gain-plan`，再从提交构建并重签一份 Win10 x64 TEST_ONLY 包。转移前后核验 ZIP、管理器、APO DLL、INF、CAT 与签名者摘要；`.14` 现场重新读取 XinYi Endpoint ID、父 PnP 实例、硬件 ID、当前基础 INF、服务和重启状态。全部一致且旧事务仍停止时，创建全新事务执行一次安装。若操作失败、得到冲突、设备重枚举、需重启或出现任何未预期 PnP 状态，先保留本次日志并按事务恢复门禁处理，禁止自动重试同一安装动作。`.14` 全链与逐值恢复通过后，才重新读 `.100` 并逐设备验收。
 
 **微软参考：** [Storage Firmware Update Driver 中安装 Extension INF 并核验 SoftwareComponent 子节点的示例](https://learn.microsoft.com/en-ca/windows-hardware/drivers/sfu/storage-firmware-update-driver#install-the-extension-inf-to-create-new-software-hardware-identity)；[PnP 驱动安装 API 选择指引](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/functions-that-simplify-driver-installation)；[UpdateDriverForPlugAndPlayDevicesW](https://learn.microsoft.com/en-us/windows/win32/api/newdev/nf-newdev-updatedriverforplugandplaydevicesw)。
+
+#### C2-6 执行记录：`.14` Extension INF 安装、精确恢复与内存阻塞（2026-11-25）
+
+**代码与离线验证。** 当前提交 `99d1d28e8eb3b6acab2e42eb20ae883e1f2c031c`（`Install APO extension by exact device ID`）修正了 C2-5 的组件安装路径：先把签名 Extension INF 的适用 Hardware ID 与目标父设备 ID 做唯一匹配，再通过 `UpdateDriverForPlugAndPlayDevicesW` 将该 INF 安装到确切父设备；不再对 Microsoft Bluetooth A2DP 基础驱动调用 `DiInstallDevice`。Visual Studio 18 2026 x64 Debug/Release 全量构建成功，CTest 均 `22/22`，Release CLI `self-test` 与 `git diff --check` 通过。该修复只在 `.14` 做了这一条设备结构验收，尚不足以证明其他硬件族、Windows 11 或 APO 实时行为均兼容。
+
+**设备与安装证据。** `.14` 为 Windows 10 Enterprise LTSC x64 build `19044.7846`。目标是活动的 XinYi Stereo Bluetooth A2DP 播放端点，MMDevice ID 为 `{0.0.0.00000000}.{DB97E266-FD21-49E5-9936-6C18512389B7}`，Endpoint GUID `{DB97E266-FD21-49E5-9936-6C18512389B7}`。提交 `99d1d28` 对应的 Win10 x64 TEST_ONLY 包通过前置签名/摘要核验并送至 `.14` `D:\TEMP\MNA-APO-99d1d28-TEST_ONLY`。安装事务 `{B2C9EA47-DB10-4A29-A4E3-C8B03658A1DB}` 的受保护 endpoint journal SHA-256 为 `F8CF4071BC868D22B9C0327E276FD9CCE5962BF4742B823DD7E2B9E8314A39AC`，phase 为 `AppliedPendingValidation`，唯一 FxProperties 写操作已记为 `Applied`。安装后匿名基线 SHA-256 `28E6BA64E2642B477D5045907494DC3BA27CF3D966B849CB4DF73EC32144F726`（本机留存于 `build-vs-verify/remote-apo-99d1d28-postinstall-20261125-r2.json`）显示 P16 XinYi 为活动默认播放/通信端点，效果链共 8 项、`product_effect_referenced=true`，关联 `SWC\VEN_MAN&CID_SYSTEM_GAIN_APO` SoftwareComponent 状态 `READY`、`oem97.inf`、已启动。父设备仍由 `microsoft_bluetooth_a2dp_src.inf` 驱动。结论为 **PASS（Extension INF/SoftwareComponent/端点效果链安装结构）**，不等于 AudioDG 已加载 APO。
+
+**运行探测结果。** 第一次 E2E 探测误用只有 GUID 的设备参数，WASAPI 报 `0x80070057`，探针在测试音与增益写入前安全退出；没有设备写入。随后改用上述完整 MMDevice ID 重试，`.14` 弹出应用无法启动 `0xC000012D`，Windows 同时提示设备内存不足，任务管理器显示内存约 90%。进程没有进入 `main`，没有开始发声、没有调用 APO、没有施加 `+6 dB`，也没有改变 Windows 主音量。修正后的运行日志为 `.14` `D:\Documents\apo-endpoint-gain-e2e-20261125-r2.log`。因此此项判定为 **INCONCLUSIVE / NOT RUN（环境提交额度阻止启动）**，不是 APO 激活失败，也不是增益错误。不要通过重复启动同一探针消耗剩余提交额度；不要因用户睡眠而关闭无关应用或强制终止浏览器来腾内存。
+
+**恢复与当前设备状态。** 为保持实机可用，已用管理器 `--restore {DB97E266-FD21-49E5-9936-6C18512389B7}` 恢复该端点的 FxProperties。恢复事务 `{9F6A66EF-8DB9-4A5D-A099-1F4143C8C6FE}` 关联安装事务 `{B2C9EA47-DB10-4A29-A4E3-C8B03658A1DB}`；恢复 journal SHA-256 `AA3C90D8127DDF02167BCAF3DD77327D72E19DCE6A74567458D34507E8921DA6`，phase `Restored`，唯一恢复写操作 `Applied`，日志无错误。管理器明确报告端点已恢复到安装前记录的 FxProperties；组件与 Driver Store 包仍保留。本机根据仓库 journal 格式解码两份二进制日志并重放恢复操作，恢复后键状态、值名、类型和原始字节与安装 journal 的原始快照完全一致。
+
+恢复后再次运行匿名、只读设备基线采集器，报告 SHA-256 `DACF77999E229233A2CA2C189645EE652E1D988AD2B33F3C1D4441AF4588B899`（`build-vs-verify/remote-apo-99d1d28-postrestore-20261125.json`），报告解析成功、30 个端点、warnings 为空。P16 XinYi 仍活动且为 Console/Communications 默认端点，FxProperties 键存在且恢复为 7 项，`product_effect_referenced=false`、`legacy_r6_referenced=false`；Bluetooth A2DP 父设备 present/started，产品 SoftwareComponent `READY` 且 started。`DisableProtectedAudioDG=1` 为只读观测到的既有策略值，本事务没有改动。`system_effects` 可读状态仍为 `unknown`。恢复门槛为 **PASS（journal 操作完整、重放精确匹配原始快照、独立后置基线未见产品 EFX 引用、端点仍活动）**。当前效果链已恢复；不要把保留的软件组件误报为端点仍在使用 APO。
+
+**当前分层状态。**
+
+| 门槛 | 结果 | 证据/限制 |
+| --- | --- | --- |
+| 安装包/管理器身份 | PASS（本地 TEST_ONLY） | 包与已运行管理器在设备上核验；不是生产签名 |
+| Extension INF 唯一设备匹配 | PASS（XinYi 单端点） | 精确父硬件 ID 安装后创建 SoftwareComponent；不能推及其他配置 |
+| 端点 EFX 安装结构 | PASS | 后置基线曾看到产品引用，计数从 7 增至 8 |
+| APO 被 AudioDG 激活/初始化 | NOT_RUN | 探针未进入程序主入口；无运行时加载证据 |
+| APO 连续回调、0 dB 透传、`+6 dB` 及限幅 | NOT_RUN | 没有测试音或样本测量 |
+| 会话控制器 GUI E2E | NOT_RUN | 依赖 APO 回调/增益门槛先通过 |
+| FxProperties 恢复 | PASS | 独立 baseline 与 journal 重放均匹配安装前状态 |
+| `.100` 设备验收 | DEFERRED | `.14` 实时与 GUI 验收尚未通过；保持未触碰 |
+| Windows 11 实机 | NOT_AVAILABLE | 只做过 Win10/Win11 INF 静态兼容检查 |
+
+**下一步可直接执行的顺序。**
+
+1. 先只读检查 `.14` 当前内存/提交额度、XinYi 活动状态及端点 GUID；保持 `TEST_ONLY` 包、journal 和当前 FxProperties 不变。如果系统仍接近提交上限，先保留输出并让主机处于稳定可用状态；不关用户浏览器、不强杀进程，也不重试探针。若确需重启以恢复提交额度，重启前确认当前没有待处理的 PnP 操作或恢复事务，启动后重新核验 endpoint ID、Bluetooth 父设备、SoftwareComponent、音频服务和 FxProperties 基线。
+2. 仅当有足够提交额度且 XinYi 在线时，用完整 MMDevice ID `{0.0.0.00000000}.{DB97E266-FD21-49E5-9936-6C18512389B7}` 再运行一次 probe。先验证进程成功进入 `main`、AudioDG 模块加载和回调计数持续推进；然后依次核验 0 dB 逐样本透传、`+6 dB` 输出约为输入的 `1.9953×`（电平差约 `+6 dB`）、限幅触发时实际增益/峰值受限、撤销到 unity、通道关闭及 Windows 主音量保持原值。每阶段保存原始日志和单独输出哈希。若仍报 `0xC000012D`，停止设备探测，将其保持 **NOT RUN**，先处理主机提交额度。
+3. 上述音频探针通过后，执行 GUI controller E2E：启动隔离会议音源与会话，确认仅选定端点取得控制权；检查会话音量先到顶、APO 补偿按目标渐进，其他会话发声/路由不唯一时撤销补偿；停止后系统主音量、会话原始音量与效果链均精确恢复。此轮完毕即在 `.14` XinYi 做一次全链恢复读回。
+4. 只有 `.14` 的 AudioDG 加载、持续回调、0 dB、`+6 dB`、故障回退、GUI 控制及逐值恢复全部有证据后，才盘点 `.14` Realtek，再处理 `.100`。对 `.100` 先只读读取现有设备和旧事务；先解决已知 `LEGACY_R6_RECOVERY_REQUIRED` 的准确基线并独立确认恢复，再按设备单个执行同样的安装、运行、增益、回退和恢复闭环。未经 `.14` 完整通过，不得在 `.100` 安装或更改任何设备状态。
+5. 验收不同设备配置时逐个覆盖 Realtek、HDMI、USB、Bluetooth A2DP/HFP 及虚拟输出。将每个已完整验证的硬件/驱动 profile 加入可安装白名单；未知或重复匹配 ID 维持拒绝。Win11 继续只做静态构建/INF 检查，除非取得 Win11 实机。
+
+**证据与交付边界。** 当前源代码已提交到分支 `codex/apo-device-gain-plan`；本节只记录 `.14` 实测结果，不包含原始设备日志或签名材料。`build-vs-verify/` 中的基线 JSON、二进制 journal、日志和探针临时产物是本机审计副本，不加入 Git。后续所有结论继续区分源码构建、包签名/传输、PnP/端点结构、AudioDG/回调、独立增益、GUI E2E 与恢复，不以其中任一较低层成功替代更高层验收。

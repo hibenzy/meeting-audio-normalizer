@@ -7,8 +7,10 @@
 
 namespace meeting_audio {
 
-// Read-only selection helpers used by the elevated manager before a restore.
-// They inspect only the protected transaction directory supplied by the caller.
+// Read-only selection helpers used by the elevated manager before reapply or
+// restore. They inspect only the protected transaction directory supplied by
+// the caller. When alreadyRestored is true, installation contains the most
+// recently completed installation journal for a safely restored endpoint.
 bool FindCompletedApoInstallForEndpoint(
     const std::filesystem::path& storageDirectory,
     const std::wstring& endpointGuid,

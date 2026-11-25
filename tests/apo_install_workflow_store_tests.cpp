@@ -6,6 +6,7 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -582,17 +583,56 @@ bool TestEndpointRestoreJournalSelection() {
             << L", error=" << error << L'\n';
         return false;
     }
+    if (!Expect(selected.transactionId == olderInstallation.transactionId,
+            "already-restored selection returns the installation needed for a safe reapply")) {
+        return false;
+    }
     alreadyRestored = false;
     if (!Expect(!FindCompletedApoInstallForEndpoint(directory.Path(),
                 L"{ZZZZZZZZ-1111-2222-3333-444444444444}", &selected,
                 &alreadyRestored, &error) && !alreadyRestored,
             "restore selection rejects a malformed endpoint GUID")) return false;
 
-    ApoInstallJournal newerInstallation;
-    ApoInstallJournalDeviceSnapshot newerAppliedSnapshot;
+    ApoInstallJournal newerCompletedInstallation;
+    ApoInstallJournalDeviceSnapshot newerCompletedAppliedSnapshot;
     if (!Expect(SaveReadyEndpointInstallation(directory, target,
                 L"{24242424-1111-2222-3333-444444444444}",
                 L"{25252525-1111-2222-3333-444444444444}",
+                &newerCompletedInstallation, &newerCompletedAppliedSnapshot),
+            "persist a later completed-install candidate") ||
+        !Expect(SaveCompletedRestore(directory, newerCompletedInstallation,
+                newerCompletedAppliedSnapshot,
+                L"{26262626-1111-2222-3333-444444444444}"),
+            "persist the later completed restore")) return false;
+    const auto olderRestorePath = directory.Path() /
+        L"restore-{23232323-1111-2222-3333-444444444444}.apo-journal";
+    const auto newerRestorePath = directory.Path() /
+        L"restore-{26262626-1111-2222-3333-444444444444}.apo-journal";
+    std::error_code timestampError;
+    const auto oldCompletion = std::filesystem::file_time_type::clock::now() -
+        std::chrono::seconds(10);
+    std::filesystem::last_write_time(olderRestorePath, oldCompletion,
+        timestampError);
+    if (!Expect(!timestampError, "set an earlier completion time for the older restore")) {
+        return false;
+    }
+    std::filesystem::last_write_time(newerRestorePath,
+        std::filesystem::file_time_type::clock::now(), timestampError);
+    if (!Expect(!timestampError, "set a later completion time for the newer restore")) {
+        return false;
+    }
+    alreadyRestored = false;
+    if (!Expect(FindCompletedApoInstallForEndpoint(directory.Path(),
+                target.endpointGuid, &selected, &alreadyRestored, &error) &&
+            alreadyRestored && selected.transactionId ==
+                newerCompletedInstallation.transactionId,
+            "reapply selection uses the most recently completed restore")) return false;
+
+    ApoInstallJournal newerInstallation;
+    ApoInstallJournalDeviceSnapshot newerAppliedSnapshot;
+    if (!Expect(SaveReadyEndpointInstallation(directory, target,
+                L"{27272727-1111-2222-3333-444444444444}",
+                L"{28282828-1111-2222-3333-444444444444}",
                 &newerInstallation, &newerAppliedSnapshot),
             "persist a later active install for the same endpoint")) return false;
     alreadyRestored = true;
@@ -605,7 +645,7 @@ bool TestEndpointRestoreJournalSelection() {
     ApoInstallJournal pendingRestore;
     if (!Expect(BuildApoInstallRestoreJournal(newerInstallation,
                 newerAppliedSnapshot,
-                L"{26262626-1111-2222-3333-444444444444}",
+                L"{29292929-1111-2222-3333-444444444444}",
                 &pendingRestore, &error),
             "build a pending restore journal for the active install")) return false;
     const auto pendingRestorePath = directory.Path() /

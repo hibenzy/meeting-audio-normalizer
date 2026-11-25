@@ -84,6 +84,35 @@ bool SameName(std::wstring_view left, std::wstring_view right) noexcept {
         right.data(), static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
 }
 
+bool SamePackageIdentity(const ApoPnpDriverPackageIdentity& left,
+    const ApoPnpDriverPackageIdentity& right) {
+    return SameName(left.infName, right.infName) &&
+        SameName(left.catalogName, right.catalogName) &&
+        SameName(left.infSha256, right.infSha256) &&
+        SameName(left.catalogSha256, right.catalogSha256);
+}
+
+bool SameEndpointFxSnapshot(const ApoEndpointFxSnapshot& left,
+    const ApoEndpointFxSnapshot& right) {
+    if (!SameName(left.endpointId, right.endpointId) ||
+        !SameName(left.endpointGuid, right.endpointGuid) ||
+        left.keyExists != right.keyExists ||
+        left.values.size() != right.values.size()) {
+        return false;
+    }
+    for (const auto& value : left.values) {
+        const auto match = std::find_if(right.values.begin(), right.values.end(),
+            [&value](const ApoFxRegistryValue& candidate) {
+                return SameName(value.name, candidate.name);
+            });
+        if (match == right.values.end() || value.type != match->type ||
+            value.data != match->data) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool IsProcessElevated(std::wstring* errorMessage) {
     HANDLE token = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
@@ -1686,6 +1715,209 @@ ManagerResult RunInstallRequest(const ApoInstallManagerRequest& request) {
     return {kExitRuntimeValidation, std::move(summary)};
 }
 
+ManagerResult RunReapplyRequest(const ApoInstallManagerRequest& request) {
+    if (request.endpointGuids.size() != 1) {
+        return {kExitUsage, L"--reapply 只接受一个播放端点 GUID。"};
+    }
+
+    std::wstring error;
+    std::filesystem::path storageDirectory;
+    if (!GetExistingProtectedStorageDirectory(&storageDirectory, &error)) {
+        return {kExitBlocked, L"重新应用需要可读取的受保护事务目录。\n\n" + error};
+    }
+    ApoInstallJournal previousInstallation;
+    bool alreadyRestored = false;
+    if (!FindCompletedApoInstallForEndpoint(storageDirectory,
+            request.endpointGuids.front(), &previousInstallation,
+            &alreadyRestored, &error) || !alreadyRestored) {
+        return {kExitBlocked,
+            L"重新应用只接受存在唯一且已完成恢复记录的端点；未修改设备。\n\n" +
+                (error.empty()
+                    ? L"请先通过 --restore 完整恢复该端点，再重新应用。"
+                    : error)};
+    }
+
+    std::filesystem::path executableDirectory;
+    if (!GetExecutableDirectory(&executableDirectory, &error)) {
+        return {kExitBlocked, L"无法定位 APO 包目录；未修改设备。\n\n" + error};
+    }
+    const auto packageDirectory = executableDirectory / L"apo-packages";
+
+    std::vector<AudioEndpointInfo> endpoints;
+    if (!EnumerateRequestedEndpoints(request.endpointGuids, &endpoints, &error) ||
+        endpoints.size() != 1) {
+        return {kExitBlocked, L"重新应用只读设备预检失败；未修改设备。\n\n" + error};
+    }
+    std::vector<ApoEndpointComponentSnapshot> componentSnapshots;
+    const std::vector<std::wstring> endpointIds{endpoints.front().id};
+    if (!CaptureApoEndpointComponentSnapshots(endpointIds,
+            &componentSnapshots, &error) || componentSnapshots.size() != 1) {
+        return {kExitBlocked, L"无法核验目标端点及其 PnP 组件；未修改设备。\n\n" + error};
+    }
+    const auto& componentSnapshot = componentSnapshots.front();
+    const auto componentResult =
+        ClassifyApoEndpointComponentSnapshot(componentSnapshot);
+    if (componentResult.status != ApoComponentPreflightStatus::Ready ||
+        !componentSnapshot.supportedAudioParentFound ||
+        !componentSnapshot.audioParentStarted ||
+        !IsApoInstallParentHardwareIdSupported(
+            componentSnapshot.audioParentMatchingIds) ||
+        !SameName(previousInstallation.endpointId, endpoints.front().id) ||
+        !SameName(previousInstallation.endpointGuid,
+            request.endpointGuids.front()) ||
+        !SameName(previousInstallation.endpointInstanceId,
+            componentSnapshot.endpointInstanceId) ||
+        !SameName(previousInstallation.parentInstanceId,
+            componentSnapshot.audioParentInstanceId) ||
+        !SameName(previousInstallation.componentInstanceId,
+            componentResult.componentInstanceId) ||
+        !SameName(previousInstallation.componentHardwareId,
+            kSystemGainApoComponentHardwareId) ||
+        !SameName(previousInstallation.publishedInfPath,
+            componentResult.publishedInfPath) ||
+        !SameName(previousInstallation.driverVersion,
+            kSystemGainApoComponentDriverVersion) ||
+        previousInstallation.osBuild != componentSnapshot.osBuild) {
+        return {kExitBlocked,
+            L"重新应用只读设备预检拒绝了请求：端点、父设备或已安装组件与最近一次已恢复事务不一致；未修改设备。\n\n" +
+                componentResult.reason};
+    }
+
+    ApoInstallWorkflowJournalSet previousWorkflow;
+    if (!LoadApoInstallWorkflowJournalSet(storageDirectory,
+            previousInstallation.relatedTransactionId, &previousWorkflow,
+            &error) || previousWorkflow.pnpJournal.phase !=
+                ApoPnpProvisionPhase::ComponentReady ||
+        !SameName(previousWorkflow.pnpJournal.componentPackage.infSha256,
+            previousInstallation.packageSha256) ||
+        !SameName(previousWorkflow.pnpJournal.componentPackage.catalogSha256,
+            previousInstallation.catalogSha256)) {
+        return {kExitBlocked,
+            L"无法将已恢复端点绑定到其原始受保护父设备事务；未修改设备。\n\n" + error};
+    }
+    std::vector<ApoEndpointFxSnapshot> previousBaselines;
+    previousBaselines.reserve(previousWorkflow.pnpJournal.targets.size());
+    for (const auto& target : previousWorkflow.pnpJournal.targets) {
+        const auto linked = std::find_if(previousWorkflow.endpointJournals.begin(),
+            previousWorkflow.endpointJournals.end(), [&target](const auto& stored) {
+                return SameName(stored.journal.endpointGuid, target.endpointGuid);
+            });
+        if (linked == previousWorkflow.endpointJournals.end()) {
+            return {kExitBlocked,
+                L"原始父设备事务缺少目标端点写前基线；未修改设备。"};
+        }
+        previousBaselines.push_back(linked->journal.originalFx);
+    }
+    if (!AreApoPnpProvisionEndpointFxSnapshotsUnchanged(
+            previousWorkflow.pnpJournal, previousBaselines, &error)) {
+        return {kExitBlocked,
+            L"原始端点写前基线与父设备事务不一致；未修改设备。\n\n" + error};
+    }
+
+    Win32ApoInstallJournalDeviceStore endpointStore(endpoints.front().id);
+    ApoInstallJournalDeviceSnapshot current;
+    if (!endpointStore.Capture(&current, &error) ||
+        !SameName(current.endpointInstanceId,
+            previousInstallation.endpointInstanceId) ||
+        !SameName(current.parentInstanceId,
+            previousInstallation.parentInstanceId) ||
+        !SameName(current.componentInstanceId,
+            previousInstallation.componentInstanceId) ||
+        !SameName(current.publishedInfPath,
+            previousInstallation.publishedInfPath) ||
+        !SameName(current.driverVersion,
+            previousInstallation.driverVersion) ||
+        current.osBuild != previousInstallation.osBuild ||
+        !SameEndpointFxSnapshot(current.endpointFx,
+            previousInstallation.originalFx)) {
+        return {kExitBlocked,
+            L"当前设备快照与最近一次安装前基线不完全相同；拒绝覆盖任何效果链值。\n\n" + error};
+    }
+
+    ApoPnpProvisionTarget target;
+    target.endpointId = endpoints.front().id;
+    target.endpointGuid = request.endpointGuids.front();
+    target.endpointInstanceId = current.endpointInstanceId;
+    target.parentInstanceId = current.parentInstanceId;
+    target.renderEndpoint = true;
+    const std::array<ApoPnpProvisionTarget, 1> targets{target};
+    ApoPnpProvisionPreflightResult preflight;
+    if (!CaptureApoPnpProvisionPreflight(current.parentInstanceId,
+            current.osBuild, targets, packageDirectory, &preflight, &error) ||
+        preflight.endpointFxSnapshots.size() != 1 ||
+        !SameEndpointFxSnapshot(preflight.endpointFxSnapshots.front(),
+            current.endpointFx) ||
+        preflight.snapshot.component != ApoPnpComponentObservation::ExactReady ||
+        preflight.snapshot.extensionPackage != ApoPnpPackageObservation::ExactTrusted ||
+        preflight.snapshot.componentPackage != ApoPnpPackageObservation::ExactTrusted ||
+        preflight.snapshot.parentBaseDriverPackage !=
+            ApoPnpPackageObservation::ExactTrusted ||
+        !SamePackageIdentity(preflight.extensionPackage,
+            previousWorkflow.pnpJournal.extensionPackage) ||
+        !SamePackageIdentity(preflight.componentPackage,
+            previousWorkflow.pnpJournal.componentPackage)) {
+        return {kExitBlocked,
+            L"已安装组件、签名包或端点基线未通过重新应用预检；未修改设备。\n\n" + error};
+    }
+
+    std::wstring parentTransactionId;
+    std::wstring endpointTransactionId;
+    if (!CreateGuid(&parentTransactionId) ||
+        !CreateGuid(&endpointTransactionId)) {
+        return {kExitBlocked, L"无法创建重新应用事务 GUID；未修改设备。"};
+    }
+    ApoPnpProvisionJournal pnpJournal;
+    const std::wstring profile = current.osBuild >= 22000
+        ? L"windows-11-x64" : L"windows-10-x64";
+    if (!BuildApoPnpProvisionJournal(std::move(parentTransactionId), profile,
+            current.parentInstanceId, current.osBuild,
+            preflight.extensionPackage, preflight.componentPackage,
+            std::vector<ApoPnpProvisionTarget>(targets.begin(), targets.end()),
+            preflight.endpointFxSnapshots, preflight.snapshot,
+            &pnpJournal, &error) ||
+        pnpJournal.phase != ApoPnpProvisionPhase::ComponentReady) {
+        return {kExitBlocked,
+            L"无法为现有已就绪组件生成新的受保护事务；未修改设备。\n\n" + error};
+    }
+    ApoInstallJournal endpointJournal;
+    if (!BuildApoInstallJournalForEndpoint(current,
+            std::move(endpointTransactionId),
+            pnpJournal.componentPackage.infSha256,
+            pnpJournal.componentPackage.catalogSha256,
+            &endpointJournal, &error)) {
+        return {kExitBlocked,
+            L"无法构造新的端点效果链写前日志；未修改设备。\n\n" + error};
+    }
+    endpointJournal.relatedTransactionId = pnpJournal.transactionId;
+
+    const std::wstring confirmation =
+        L"将仅对以下已恢复播放端点重新追加 Meeting Audio Normalizer APO：\n\n" +
+        endpoints.front().friendlyName + L"\n\n" +
+        L"已核验组件、签名包及安装前 FxProperties 基线。不会重新安装父驱动；" +
+        L"操作前会保存新的受保护写前日志。完成后仍需单独验证 AudioDG 加载、回调和实际增益。继续吗？";
+    if (!Confirm(confirmation, L"Meeting Audio Normalizer APO 重新应用")) {
+        return {kExitCancelled, L"用户取消了 APO 重新应用请求。"};
+    }
+
+    std::filesystem::path savedPnpPath;
+    if (!SaveApoInstallWorkflowPnpJournal(storageDirectory, pnpJournal,
+            &savedPnpPath, &error)) {
+        return {kExitBlocked,
+            L"无法持久化新的父设备事务；尚未执行设备操作。\n\n" + error};
+    }
+    std::filesystem::path savedEndpointPath;
+    if (!SaveApoInstallWorkflowEndpointJournal(storageDirectory, pnpJournal,
+            endpointJournal, &savedEndpointPath, &error)) {
+        return {kExitBlocked,
+            L"父设备事务已保存但端点写前日志保存失败；未执行设备操作。请检查父事务日志。\n\n父事务：" +
+                pnpJournal.transactionId + L"\n\n" + error};
+    }
+    const auto result = RunTransaction(storageDirectory, packageDirectory,
+        pnpJournal.transactionId);
+    return {result.exitCode, L"重新应用事务：" + pnpJournal.transactionId +
+        L"\n\n" + result.message};
+}
+
 ManagerResult RunResumeRequest(const ApoInstallManagerRequest& request) {
     std::wstring error;
     std::filesystem::path storageDirectory;
@@ -1960,6 +2192,9 @@ ManagerResult RunRequest(const ApoInstallManagerRequest& request) {
     if (request.action == ApoInstallManagerAction::InstallSelectedEndpoints) {
         return RunInstallRequest(request);
     }
+    if (request.action == ApoInstallManagerAction::ReapplySelectedEndpoint) {
+        return RunReapplyRequest(request);
+    }
     if (request.action == ApoInstallManagerAction::InstallGlobalEndpoint) {
         return RunGlobalInstallRequest(request);
     }
@@ -1995,7 +2230,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     std::wstring error;
     if (!ParseApoInstallManagerRequest(arguments, &request, &error)) {
         MessageBoxW(nullptr,
-            (error + L"\n\n支持的请求：--install {endpoint-guid} [...]、--install-global {endpoint-guid} [--allow-unprotected-audio]、--resume {transaction-guid}、--restore {endpoint-guid} 或 --resume-restore {restore-guid}")
+            (error + L"\n\n支持的请求：--install {endpoint-guid} [...]、--reapply {endpoint-guid}、--install-global {endpoint-guid} [--allow-unprotected-audio]、--resume {transaction-guid}、--restore {endpoint-guid} 或 --resume-restore {restore-guid}")
                 .c_str(),
             L"APO 安装管理器请求无效",
             MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
