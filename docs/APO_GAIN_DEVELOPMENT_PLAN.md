@@ -835,3 +835,11 @@ ctest --test-dir build-vs -C Release --output-on-failure
 旧父事务文件仍为 v4 原始恢复事务，长度 `22248` 字节，SHA-256 `58FCDC63F50E0F27BCB5F89A5EF4CA8973F0CDDDBDC47AE25E02BE2585ED65EF`，与 C2-9 的等待记录一致；r3 管理器尚未运行 `--resume`。本轮受保护目录清单和 journal 哈希回读留在 `build-vs-verify/local100-apo-transactions-20261126.json` 与 `build-vs-verify/local100-apo-journal-hash-20261126.json`，均不提交。
 
 **当前门槛与后续。** 代码修复、Debug/Release 构建、CTest 和 TEST_ONLY r3 包核验继续保持 PASS；系统安装、当前端点 EAPO 绑定、AudioDG 回调、实际增益、GUI E2E 与精确恢复均未验收。由于当前唯一受支持的 EAPO 设备绑定路径是高完整性 Device Selector，而本机 GUI 控制代理低一完整性级，必须由已登录用户在 `.100` 已打开的选择器中仅勾选默认播放设备 Realtek Audio P17 并点击“确定”。这不是重新确认安装授权；这是当前自动化工具无法越过的 Windows 完整性边界。用户完成后应报告选择器最终结果（设备测试/重启提示或错误文本），再由管理器独立核对 EAPO Child APO、FxProperties、配置哈希、父事务和服务状态；所有检查通过后才允许一次性恢复父事务。`.14` 继续暂停。
+
+#### C2-11 执行记录：`.100` EAPO 绑定核验通过，父事务等待继续确认（2026-11-27）
+
+**EAPO 绑定结果。** 用户报告 Device Selector 操作后无错误提示。本机独立回读将该操作判为 PASS：默认播放端 P17 `{B165BB67-44BF-458A-8F63-EF0E33AEFE7D}` 仍 active/default-console，Realtek 父设备 `oem74.inf` present/started，组件状态 `READY`。当前端点 `FxProperties` legacy EFX `...,7` 与 legacy SFX `...,5` 分别指向 Equalizer APO `{EC1CC9CE-FAED-4822-828A-82A81A6F018F}` 和 `{EACD2258-FCAC-4FF4-B36D-419E924A6D79}`；Composite EFX `...,15` 保持 Realtek OEM `{A29EB043-6CE2-4ee2-B38C-F58719E0D88F}`。EAPO `Child APOs\{B165BB67-44BF-458A-8F63-EF0E33AEFE7D}` 已记录其原有 Realtek PreMix/PostMix APO 值，原旧 endpoint `{A89D1151-AD5E-4B47-B21C-34B1FE5AF14D}` 项仍保留。配置文件 SHA-256 仍为 `B39256892B46161943E8974B4F20B244336FA05E8682820B30EC54C083A38CE0`；`Audiosrv` 与 `AudioEndpointBuilder` 均 Running。匿名基线存于 `build-vs-verify/local100-eapo-post-select-20261127.json`，不提交。
+
+**恢复前置核验。** r3 TEST_ONLY 包的 7 个 payload SHA-256 全部匹配 `SIGNING-REPORT.json`，管理器 SHA-256 为 `168CDC8A1851B0706BBE6B35BE47730CA7B7D80699AE84894245E7101CEFEC09`，Authenticode 状态 `Valid`；证书仅用于本机测试。原父事务 `{976716B6-63C6-43A9-B4D8-5A52D938914B}` 的 journal 仍为 `22248` 字节、SHA-256 `58FCDC63F50E0F27BCB5F89A5EF4CA8973F0CDDDBDC47AE25E02BE2585ED65EF`，两项音频服务运行正常。只按计划对该 GUID 启动一次 r3 `--resume`。管理器显示“从受保护事务日志恢复并继续执行已预检的 APO 操作。继续吗？”确认框；没有接受确认，因 GUI 控制端 Medium/manager High，点击尝试没有改变窗口。当前进程仍在该确认框等待，父事务后续写入、AudioDG 与音频探针尚未进行。
+
+**当前状态与下一步。** EAPO 当前端点绑定与 EAPO/Realtek 原有链保留：PASS。管理器恢复确认：WAITING_FOR_USER（本机 `.100`）。用户需在标题为“Meeting Audio Normalizer APO 恢复”的窗口点击“是(Y)”以继续此前授权的父事务；管理器完成后先核对 journal 操作阶段、组件身份及端点 Composite EFX，再进入 AudioDG 回调、unity、`+6 dB`、限幅、回退和 GUI E2E 门禁。`.14` 继续暂停。
