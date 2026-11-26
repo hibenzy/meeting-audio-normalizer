@@ -859,3 +859,29 @@ ctest --test-dir build-vs -C Release --output-on-failure
 3. AudioDG 加载、初始化映射和端点回调均出现后，依次验 unity、`+6 dB`（输出线性幅度约 `1.9953×`）、限幅、停止后回零及 Windows 主音量不变；以上通过才运行 GUI controller E2E。
 
 **当前分层判定。** 管理器无错误提示：用户观察；PnP SoftwareComponent、签名文件及端点 Composite EFX：PASS；AudioDG 加载/回调：FAIL；实际增益与 GUI E2E：NOT_RUN；根因 ETW：BLOCKED（提升权限采集尚未执行）。`.14` 保持暂停，Win11 仍无实机测试。本节不把结构安装成功描述成音频运行成功。
+
+#### C2-13 执行记录：从安装成功转向音频接口效果关联（2026-11-27）
+
+**用户反馈与当前基线。** 用户报告安装管理器完成且没有错误提示。该反馈只证明安装流程未显示错误，不代表 AudioDG 已加载 APO。`.100` 当前默认 Realtek 端点仍为 `{B165BB67-44BF-458A-8F63-EF0E33AEFE7D}`；MMDevices `FxProperties` 的 Composite EFX PID 15 为 `[Realtek {A29EB043-6CE2-4EE2-B38C-F58719E0D88F}, 产品组件化 CLSID {5942E524-E2ED-4EAB-A5B7-9B2587240838}]`，legacy EFX PID 7 为 Equalizer APO `{EC1CC9CE-FAED-4822-828A-82A81A6F018F}`。EFX 默认模式仍为 `AUDIO_SIGNALPROCESSINGMODE_DEFAULT`。音频服务运行；R9/R13/R14 探针没有产品映射、AudioDG 产品 DLL 或回调，故本机增益运行态仍 FAIL。
+
+**新发现的注册层差异。** 当前 `AudioDeviceExtension.inf` 只把 APO SoftwareComponent 加到父设备；它没有注册任何 `KSCATEGORY_AUDIO`/Topology 接口的 `FX\0` 属性。当前安装事务写的是 MMDevices 端点 `FxProperties`。R14 虽在该端点的 PID 15 临时放入产品 CLSID，并重启两项音频服务，但没有触碰父设备的音频接口属性，结果仍未加载产品。恢复基线后，Realtek 接口 `FX\0` 的既有属性保留了 OEM Stream/Mode/EFX 与关联信息，但没有本产品 Composite EFX 引用。
+
+**对照证据及根因假设。** `.100` 旧版 2026-10-30 Realtek E2E 曾通过：其 TEST_ONLY Realtek extension INF 用 `AddInterface` 对五个输出拓扑注册 `KSCATEGORY_AUDIO` 与 `KSCATEGORY_TOPOLOGY` 接口，在接口 `FX\0` 中把 Realtek EFX 与经典 APO CLSID `{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}` 写入 Composite EFX PID 15；探针观察到 APO 回调，增益升至 `+1.17 dB`，Stop 后回到 `+0.27 dB`，Windows 主音量保持 `1.000000`。这证明当时的经典全局注册与接口关联路径在该设备可工作，但不证明当前组件化 CLSID 已工作。微软 APO 文档说明 Audio Endpoint Builder 通过音频接口的 `FX\0` 属性建立效果图，并允许经 INF 或运行时注册 `KSCATEGORY_AUDIO` 接口；Composite EFX PID 15 用于接口效果链多 APO 共存。基于当前缺失的接口级关联、R14 的端点级失败和旧版成功 INF，**最可能的阻塞点是只改了 MMDevices 端点效果值，没有把组件化 CLSID 关联进所选 Realtek 音频接口的 `FX\0` 效果属性存储**。该判断尚待受控 A/B 验证，不视为最终根因。[APO 注册与接口效果属性](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/implementing-audio-processing-objects) · [Composite EFX PID 15](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/pkey-compositefx-endpointeffectclsid) · [SetupAPI 设备接口属性](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/accessing-the-properties-of-installed-device-interface-classes)
+
+**下一步受控验证。** 不再重复 PnP 安装，不改 Equalizer APO 的 PID 7，也不动 `.14`。在 `.100` 现有组件化安装上，先对 Realtek 父设备的精确 10 个 audio/topology `FX\0` 属性键建立写前快照；只将已登记且签名核验通过的组件化 CLSID `{5942E524-E2ED-4EAB-A5B7-9B2587240838}` 追加到接口 Composite EFX，多 APO 链保留 Realtek OEM CLSID；随后重启音频服务并采集 ETW/运行探针。检查 AudioDG 加载、`ApoInitialize`、端点回调、共享映射及 Unity；无论通过或失败，都按快照逐项恢复接口属性并再次核对端点/EAPO 基线。若受控验证通过，再把接口属性读写、冲突检测、跨端点共享引用计数和崩溃恢复纳入安装管理器事务；若失败，按 ETW 的首个缺失层继续定位，不改用未经验证的全局注册作为正式实现。
+
+**本节状态。** 安装无错误：用户观察；PnP/组件注册及端点 PID 15：PASS；当前组件化 APO AudioDG 加载/回调：FAIL；实际增益/GUI E2E：NOT_RUN；接口 `FX\0` 注册假设：待受控 A/B；文档外源码/设备状态：本节未修改。Win11 暂不做实机验收，`.14` 仍暂停。
+
+#### C2-14 执行记录：R24 PnP 接口关联验证的管理员权限阻塞（2026-11-27）
+
+**用户观察。** 用户反馈安装完成且没有错误提示。该观察只记录为安装器 UI 未显示错误，不能证明本节准备的 R24 诊断包已安装，也不能替代 AudioDG/增益运行态证据。
+
+**修正验证假设。** R23 已把组件化 CLSID 的全局 COM/AudioEngine 元数据与两条接口的 Composite EFX 值直接写入后重启音频服务；AudioDG 仍未加载 APO、回调为零，且全部值精确回滚。因此“接口属性缺少产品 CLSID”不足以解释失败，接下来必须区分“直接属性写入”和“通过匹配硬件的 Extension INF 触发 PnP 处理/重新枚举”。此前把 `{00000000-0000-0000-0000-000000000000}` 视为接口关联缺失的判断已撤回：它就是 `KSNODETYPE_ANY`，与历史 R32 INF 写入值相同。
+
+**R24 诊断包准备结果。** 为 `.100` 当前 Realtek 父设备生成了仅匹配 `HDAUDIO\FUNC_01&VEN_10EC&DEV_0298&SUBSYS_10280774` 的 TEST_ONLY Extension INF；它使用实际 `SingleLineOutTopo` 接口引用，把 Realtek、Equalizer APO EFX 和产品组件 CLSID 按顺序写入 Composite EFX，保留端点现有 EAPO EFX/SFX 值。INF/CAT 构建、InfVerif、PowerShell 语法解析均通过；CAT Authenticode 状态为 Valid，签名者指纹与本机已安装 APO 组件一致。该包仅是 R24 单设备诊断制品，不是通用发布包。
+
+**未执行原因及系统状态。** 运行器要求管理员令牌。当前 `.100` 的 `benzy` 账户是标准用户，本地 Administrators 组只列出内置 `Administrator`；直接运行在任何写入前被 `Run elevated` 拒绝。`Start-Process -Verb RunAs` 未生成 R24 写前快照或事务日志，也没有可见 UAC 确认窗口，父进程退出码为 1。只读复核显示候选包尚未发布到 Driver Store，Realtek 父设备仍选用基线扩展 `oem20.inf` 1.0.0.0，目标端点及两个音频服务仍在预期基线状态。R24 安装、探针、ETW 和回滚均为 `NOT_RUN`；没有把提权失败记作安装失败，也没有声称系统安装成功。
+
+**下一步可执行步骤。** 用户在 `.100` 登录本地管理员，或手动启动管理员 PowerShell 并告知会话已准备好；不需要在聊天中发送密码。之后复用已签名 R24 包和 `build-vs-verify/run_local100_pnp_interface_r24.ps1`，先确认管理员令牌与写前快照生成，再按脚本完成单设备 PnP 安装、活动扩展 INF 核验、AudioDG 探针与 ETW，最后移除候选包、恢复 `oem20.inf` 并逐项核对端点 EFX、两条接口 `FX\0` 值及服务状态。只有同时满足候选包被选中、回调/映射证据有效、Equalizer APO 链保留和精确恢复，才接受该路径；失败则按首个缺失的运行层继续分析，不直接把 R24 改成产品默认安装路径。
+
+**本节状态。** R24 制品静态签名/语法：PASS；基线只读核验：PASS；R24 PnP 安装与 AudioDG：WAITING_FOR_USER（本机需要管理员会话）；代码实现：尚未因该实验结果变更；`.14` 继续暂停，Win11 仍仅做兼容设计、不标记实测通过。
