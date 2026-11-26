@@ -823,3 +823,15 @@ ctest --test-dir build-vs -C Release --output-on-failure
 5. 音频探针通过后才跑 GUI controller E2E，验证会话音量先到上限、满足缺口条件后 APO 渐进增益、切换会话/端点时快速回退；再恢复目标端点并逐值比较 FxProperties。完整本机闭环通过后才重新评估 `.14`；本任务未授权提前恢复 `.14` 测试。
 
 **交付边界。** 源码修复与测试已完成，设备验收仍在 EAPO 高完整性 UI 交互门槛处暂停。源文件和本开发文档提交至当前 `codex/apo-device-gain-plan` 分支；`build-vs-verify/` 下签名包、快照、事务导出、`.reg` 备份、脚本及操作报告是本机审计材料，不加入 Git。后续汇报继续区分软件实现、签名包、驱动/组件结构、端点效果链、AudioDG 回调、实际增益、GUI 和恢复证据。
+
+#### C2-10 执行记录：EAPO 选择器完整性边界与当前验收基线（2026-11-26）
+
+**选择器路径核查。** 本轮继续只操作本机 `.100`，`.14` 未访问。用官方 SourceForge 公开源码检查 Equalizer APO 的设备选择流程：`DeviceSelector/main.cpp` 对 `/u` 执行卸载，其余启动路径建立并运行设备选择对话框；`DeviceSelector.cpp::onDialogAccepted` 按勾选状态调用对应设备的 `install()` / `uninstall()` / `reinstall()`。安装脚本使用 `DeviceSelector.exe /i` 打开这段交互流程。公开实现没有按 endpoint GUID 静默安装的参数，因此不以手工伪造注册表值代替官方选择器。EAPO 开发文档说明它会保存被替换的原始 APO 值并继续调用原 APO，所以测试应通过选择器建立有效链路。参考：[DeviceSelector main.cpp](https://sourceforge.net/p/equalizerapo/code/ci/main/tree/DeviceSelector/main.cpp)、[DeviceSelector.cpp](https://sourceforge.net/p/equalizerapo/code/ci/main/tree/DeviceSelector/DeviceSelector.cpp)、[开发文档](https://sourceforge.net/p/equalizerapo/wiki/Developer%20documentation/)、[安装脚本](https://github.com/mirror/equalizerapo/blob/master/Setup/Setup.nsi)。
+
+**权限隔离实测。** 原管理员 Device Selector PID `78280` 仍打开，默认播放端 Realtek P17 未勾选。受支持的窗口控制点击未改变选择。只读读取 Windows token integrity RID，当前 PowerShell/GUI 控制端为 `0x2000`（Medium），Device Selector 为 `0x3000`（High）；这个完整性级差符合 UIPI 输入隔离，当前控制端无法向该窗口提交有效输入。尝试从 Medium shell 直接启动同一程序，第二个 PID `31792` 也以 High 完整性运行；确认没有勾选或保存后，仅结束本轮新建的 PID，原窗口仍保留。未使用键盘注入、手工注册表关联或改变 Windows 安全设置。
+
+**本轮独立回读。** Release 设备基线保存在本机忽略目录 `build-vs-verify/local100-eapo-selector-attempt-20261126.json`。Realtek P17 `{B165BB67-44BF-458A-8F63-EF0E33AEFE7D}` 仍是活动默认播放端，父设备 present/started，FX 状态 `EXISTING_EFX_CHAIN_CAN_BE_EXTENDED`，产品引用与旧 R6 引用均为 false。Composite EFX 和 legacy EFX 仍为 Realtek OEM `{A29EB043-6CE2-4ee2-B38C-F58719E0D88F}`，legacy SFX 仍为 Realtek OEM `{DA2C9ECE-7418-4906-B4FA-0A00B3EB88AA}`；EAPO `Child APOs` 只含旧 endpoint `{A89D1151-AD5E-4B47-B21C-34B1FE5AF14D}`。EAPO `config.txt` SHA-256 仍为 `B39256892B46161943E8974B4F20B244336FA05E8682820B30EC54C083A38CE0`；`Audiosrv` 与 `AudioEndpointBuilder` 均 Running。
+
+旧父事务文件仍为 v4 原始恢复事务，长度 `22248` 字节，SHA-256 `58FCDC63F50E0F27BCB5F89A5EF4CA8973F0CDDDBDC47AE25E02BE2585ED65EF`，与 C2-9 的等待记录一致；r3 管理器尚未运行 `--resume`。本轮受保护目录清单和 journal 哈希回读留在 `build-vs-verify/local100-apo-transactions-20261126.json` 与 `build-vs-verify/local100-apo-journal-hash-20261126.json`，均不提交。
+
+**当前门槛与后续。** 代码修复、Debug/Release 构建、CTest 和 TEST_ONLY r3 包核验继续保持 PASS；系统安装、当前端点 EAPO 绑定、AudioDG 回调、实际增益、GUI E2E 与精确恢复均未验收。由于当前唯一受支持的 EAPO 设备绑定路径是高完整性 Device Selector，而本机 GUI 控制代理低一完整性级，必须由已登录用户在 `.100` 已打开的选择器中仅勾选默认播放设备 Realtek Audio P17 并点击“确定”。这不是重新确认安装授权；这是当前自动化工具无法越过的 Windows 完整性边界。用户完成后应报告选择器最终结果（设备测试/重启提示或错误文本），再由管理器独立核对 EAPO Child APO、FxProperties、配置哈希、父事务和服务状态；所有检查通过后才允许一次性恢复父事务。`.14` 继续暂停。
