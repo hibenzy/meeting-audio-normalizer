@@ -843,3 +843,19 @@ ctest --test-dir build-vs -C Release --output-on-failure
 **恢复前置核验。** r3 TEST_ONLY 包的 7 个 payload SHA-256 全部匹配 `SIGNING-REPORT.json`，管理器 SHA-256 为 `168CDC8A1851B0706BBE6B35BE47730CA7B7D80699AE84894245E7101CEFEC09`，Authenticode 状态 `Valid`；证书仅用于本机测试。原父事务 `{976716B6-63C6-43A9-B4D8-5A52D938914B}` 的 journal 仍为 `22248` 字节、SHA-256 `58FCDC63F50E0F27BCB5F89A5EF4CA8973F0CDDDBDC47AE25E02BE2585ED65EF`，两项音频服务运行正常。只按计划对该 GUID 启动一次 r3 `--resume`。管理器显示“从受保护事务日志恢复并继续执行已预检的 APO 操作。继续吗？”确认框；没有接受确认，因 GUI 控制端 Medium/manager High，点击尝试没有改变窗口。当前进程仍在该确认框等待，父事务后续写入、AudioDG 与音频探针尚未进行。
 
 **当前状态与下一步。** EAPO 当前端点绑定与 EAPO/Realtek 原有链保留：PASS。管理器恢复确认：WAITING_FOR_USER（本机 `.100`）。用户需在标题为“Meeting Audio Normalizer APO 恢复”的窗口点击“是(Y)”以继续此前授权的父事务；管理器完成后先核对 journal 操作阶段、组件身份及端点 Composite EFX，再进入 AudioDG 回调、unity、`+6 dB`、限幅、回退和 GUI E2E 门禁。`.14` 继续暂停。
+
+#### C2-12 执行记录：`.100` 安装结构通过，AudioDG 未激活（2026-11-27）
+
+**用户反馈与独立安装核验。** 用户报告继续后管理器没有错误提示。随后只读基线 `build-vs-verify/local100-baseline-20261127-current.json` 确认默认 Realtek 播放端 `{B165BB67-44BF-458A-8F63-EF0E33AEFE7D}` 仍 active/default-console，系统效果启用；Realtek 父设备下的 Meeting Audio Normalizer SoftwareComponent 为 `OK/Started`，驱动 `oem26.inf`，设备相对 APO CLSID `{5942E524-E2ED-4EAB-A5B7-9B2587240838}` 已登记。当前 Composite EFX PID 15 包含 Realtek OEM APO 与产品 APO；Equalizer APO 的 legacy EFX/SFX 项及配置文件未被本轮诊断修改。该证据只判定 PnP/注册/端点链结构 PASS。
+
+**运行探针结果：FAIL。** 在默认 Realtek 端点播放测试音时，探针收到 982 个 loopback 包，但未发现 `audiodg.exe` 加载产品 APO，也没有共享控制映射或端点回调；`OpenFileMappingW` 返回 Win32 错误 2，探针退出码为 1。AudioDG 未实际运行增益，因此本机增益、unity 透传、`+6 dB`、限幅和 GUI E2E 均不能判 PASS。探针在普通进程中直接 `CoCreateInstance` 返回 `0x80040154`，但该 CLSID 是设备相对注册，这个直接调用不等价于 AudioDG 按设备激活，不能据此单独归因。
+
+**当前根因假设，不作为结论。** 实际注册值位于 SoftwareComponent 的设备相对类键 `HKLM\SYSTEM\CurrentControlSet\Control\Class\{5c4c3332-344d-483c-8739-259e934c9cc8}\0007`；全局 `HKLM\SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{5942E524-E2ED-4EAB-A5B7-9B2587240838}` 不存在。微软 Windows-driver-samples Issue [#491](https://github.com/microsoft/Windows-driver-samples/issues/491) 记录过相似的 HKR AudioEngine 注册未使 APO 加载、改用 HKCR 后加载的现象；当前微软 [APO 文档](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/implementing-audio-processing-objects) 又说明 Windows 10 1809 起支持 HKR APO 注册。两者存在实现/版本差异的可能，现有证据不足以决定把 Win10 包改成全局注册。
+
+**ETW 状态与下一步。** 上一轮高权限 logman 会话启动后未找到 ETL；普通用户模式 ETW 明确返回 `Access is denied`。本轮以 `RunAs` 启动的采集子进程未留下管理员日志，桌面窗口清单也没有可操作的 UAC 对话框，因此这不算一次有效 ETW 采集。只读采集脚本 `build-vs-verify/run-local100-apo-runtime-etw-r4.ps1` 已准备好，需从提升权限的 PowerShell 运行；它会同时捕获 Audio、COMRuntime、User-Loader、CodeIntegrity 和产品 TraceLogging provider，再运行现有探针，不安装驱动、不写端点注册表、不改服务或系统策略。
+
+1. 先取得有效 ETL/XML，按产品 TraceLogging 的 `DllGetClassObject`、`ApoInitialize` 阶段与 HRESULT 分层：无工厂事件表示 AudioDG 未发现/未尝试该类；有工厂而无初始化事件则查类激活；初始化失败则按事件中的端点集合、映射和 HRESULT 修正对应层。
+2. 只有 ETW 确认缺少 AudioEngine 类发现时，才准备一个隔离的 TEST_ONLY Win10 注册变体，单独改变 AudioEngine 注册位置并重新签名；保持 CLSID、Realtek/EAPO 基线、端点链和其他变量不变。通过事务安装一次后立即重新采集 ETW/探针，失败按父事务原始快照恢复，不创建新 CLSID、不盲目重复 PnP 安装。
+3. AudioDG 加载、初始化映射和端点回调均出现后，依次验 unity、`+6 dB`（输出线性幅度约 `1.9953×`）、限幅、停止后回零及 Windows 主音量不变；以上通过才运行 GUI controller E2E。
+
+**当前分层判定。** 管理器无错误提示：用户观察；PnP SoftwareComponent、签名文件及端点 Composite EFX：PASS；AudioDG 加载/回调：FAIL；实际增益与 GUI E2E：NOT_RUN；根因 ETW：BLOCKED（提升权限采集尚未执行）。`.14` 保持暂停，Win11 仍无实机测试。本节不把结构安装成功描述成音频运行成功。
