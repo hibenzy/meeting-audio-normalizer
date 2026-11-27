@@ -20,6 +20,7 @@ constexpr std::size_t kFileHeaderSize = kFileMagic.size() + 12;
 constexpr std::size_t kMaxJournalSize = 1024 * 1024;
 constexpr std::size_t kMaxRegistryValueSize = 64 * 1024;
 constexpr std::size_t kMaxOperations = 128;
+constexpr std::size_t kMaxFxSnapshotValues = 1024;
 constexpr std::size_t kMaxStringLength = 32768;
 constexpr wchar_t kLegacyClsid[] = L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}";
 constexpr wchar_t kRenderEndpointRegistryPath[] =
@@ -52,7 +53,7 @@ bool SameValue(const std::optional<ApoFxRegistryValue>& left,
     const std::optional<ApoFxRegistryValue>& right) noexcept {
     if (left.has_value() != right.has_value()) return false;
     if (!left.has_value()) return true;
-    return left->type == right->type && left->name == right->name &&
+    return left->type == right->type && SameName(left->name, right->name) &&
         left->data == right->data;
 }
 
@@ -152,7 +153,7 @@ public:
             return false;
         }
         PutU8(snapshot.keyExists ? 1 : 0);
-        if (snapshot.values.size() > kMaxOperations) return false;
+        if (snapshot.values.size() > kMaxFxSnapshotValues) return false;
         PutU32(static_cast<std::uint32_t>(snapshot.values.size()));
         for (const auto& value : snapshot.values) {
             if (!PutValue(value)) return false;
@@ -250,7 +251,7 @@ public:
         std::uint32_t count = 0;
         if (!GetString(&decoded.endpointId) || !GetString(&decoded.endpointGuid) ||
             !GetU8(&exists) || exists > 1 || !GetU32(&count) ||
-            count > kMaxOperations) {
+            count > kMaxFxSnapshotValues) {
             return false;
         }
         decoded.keyExists = exists != 0;
@@ -475,7 +476,7 @@ bool ValidateApoGlobalInstallJournal(const ApoGlobalInstallJournal& journal,
     if (!journal.originalFx.keyExists ||
         !SameName(journal.originalFx.endpointId, journal.endpointId) ||
         !SameName(journal.originalFx.endpointGuid, journal.endpointGuid) ||
-        journal.originalFx.values.size() > kMaxOperations) {
+        journal.originalFx.values.size() > kMaxFxSnapshotValues) {
         SetError(errorMessage, L"传统 APO 事务日志的原始端点 FxProperties 快照无效。");
         return false;
     }
@@ -494,11 +495,13 @@ bool ValidateApoGlobalInstallJournal(const ApoGlobalInstallJournal& journal,
             !ValidString(operation.valueName) ||
             (operation.expectedValue.has_value() &&
                 (!ValidString(operation.expectedValue->name) ||
-                    operation.expectedValue->name != operation.valueName ||
+                    !SameName(operation.expectedValue->name,
+                        operation.valueName) ||
                     operation.expectedValue->data.size() > kMaxRegistryValueSize)) ||
             (operation.desiredValue.has_value() &&
                 (!ValidString(operation.desiredValue->name) ||
-                    operation.desiredValue->name != operation.valueName ||
+                    !SameName(operation.desiredValue->name,
+                        operation.valueName) ||
                     operation.desiredValue->data.size() > kMaxRegistryValueSize))) {
             SetError(errorMessage, L"传统 APO 事务日志包含无效操作字段。");
             return false;

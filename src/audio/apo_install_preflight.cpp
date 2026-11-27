@@ -634,6 +634,32 @@ bool ExtractApoEndpointEfxChain(const ApoEndpointFxSnapshot& snapshot,
     return true;
 }
 
+bool BuildClassicGlobalApoMigrationChain(
+    std::span<const std::wstring> currentChain,
+    std::vector<std::wstring>* migratedChain) {
+    if (migratedChain == nullptr || currentChain.empty()) return false;
+    const std::wstring legacyClsid = ClsidString(CLSID_SystemGainApo);
+    const std::wstring componentizedClsid =
+        ClsidString(CLSID_SystemGainApoComponentized);
+    std::size_t componentizedCount = 0;
+    std::size_t legacyCount = 0;
+    for (const auto& clsid : currentChain) {
+        if (SameRegistryName(clsid, componentizedClsid)) ++componentizedCount;
+        if (SameRegistryName(clsid, legacyClsid)) ++legacyCount;
+    }
+    if (componentizedCount != 1 || legacyCount != 0) return false;
+
+    std::vector<std::wstring> migrated(currentChain.begin(), currentChain.end());
+    const auto componentized = std::find_if(migrated.begin(), migrated.end(),
+        [&componentizedClsid](const std::wstring& clsid) {
+            return SameRegistryName(clsid, componentizedClsid);
+        });
+    if (componentized == migrated.end()) return false;
+    *componentized = legacyClsid;
+    *migratedChain = std::move(migrated);
+    return true;
+}
+
 bool AreApoEndpointFxSnapshotsEqual(const ApoEndpointFxSnapshot& left,
     const ApoEndpointFxSnapshot& right) noexcept {
     if (!SameRegistryName(left.endpointId, right.endpointId) ||
@@ -791,6 +817,20 @@ bool CaptureApoGlobalRegistrationSnapshot(
         return false;
     }
     if (snapshot->audioEngineKeyExists) {
+        DWORD subKeyCount = 0;
+        DWORD valueCount = 0;
+        const LSTATUS queryStatus = RegQueryInfoKeyW(audioEngineKey.get(),
+            nullptr, nullptr, nullptr, &subKeyCount, nullptr, nullptr,
+            &valueCount, nullptr, nullptr, nullptr, nullptr);
+        if (queryStatus != ERROR_SUCCESS) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"无法统计 APO AudioEngine 注册值: " +
+                    FormatWin32Error(queryStatus);
+            }
+            return false;
+        }
+        snapshot->audioEngineValueCount = valueCount;
+        snapshot->audioEngineSubKeyCount = subKeyCount;
         std::wstring friendlyName;
         std::wstring apoInterface;
         bool friendlyNamePresent = false;
@@ -841,6 +881,46 @@ ApoGlobalRegistrationStatus ClassifyApoGlobalRegistrationSnapshot(
         return ApoGlobalRegistrationStatus::Registered;
     }
     return ApoGlobalRegistrationStatus::RegistrationIncomplete;
+}
+
+bool CanAdoptApoGlobalAudioEngineOnlyRegistration(
+    const ApoGlobalRegistrationSnapshot& snapshot,
+    std::uint32_t expectedAudioEngineValueCount) noexcept {
+    return expectedAudioEngineValueCount > 0 &&
+        snapshot.audioEngineKeyExists &&
+        snapshot.audioEngineValueCount == expectedAudioEngineValueCount &&
+        snapshot.audioEngineSubKeyCount == 0 &&
+        snapshot.audioEngineFriendlyNameMatches &&
+        snapshot.audioEngineInterfacePresent &&
+        !snapshot.comClassKeyExists &&
+        !snapshot.inprocServerKeyExists &&
+        !snapshot.inprocServerPathPresent &&
+        !snapshot.inprocServerFileExists;
+}
+
+bool AreApoGlobalAudioEngineRegistrationValuesCompatible(
+    const ApoFxRegistryValue& existing,
+    const ApoFxRegistryValue& desired) noexcept {
+    if (!SameRegistryName(existing.name, desired.name) ||
+        existing.type != desired.type) {
+        return false;
+    }
+    if (existing.data == desired.data) return true;
+
+    // The previous TEST_ONLY build registered 16 instances per endpoint;
+    // the current controller uses 64 endpoint slots. Journal this one known
+    // metadata upgrade, but reject every other difference.
+    if (!SameRegistryName(existing.name, L"MaxInstances") ||
+        existing.type != REG_DWORD ||
+        existing.data.size() != sizeof(DWORD) ||
+        desired.data.size() != sizeof(DWORD)) {
+        return false;
+    }
+    DWORD existingCount = 0;
+    DWORD desiredCount = 0;
+    std::memcpy(&existingCount, existing.data.data(), sizeof(existingCount));
+    std::memcpy(&desiredCount, desired.data.data(), sizeof(desiredCount));
+    return existingCount == 16 && desiredCount == 64;
 }
 
 const wchar_t* ToString(ApoInstallPreflightStatus status) noexcept {

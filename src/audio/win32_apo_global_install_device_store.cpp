@@ -101,7 +101,7 @@ bool OperationMatchesExpected(const ApoGlobalInstallJournalOperation& operation,
             return false;
         }
         return !operation.expectedValue.has_value() ||
-            (operation.expectedValue->name == current.registryValue->name &&
+            (SameName(operation.expectedValue->name, current.registryValue->name) &&
                 operation.expectedValue->type == current.registryValue->type &&
                 operation.expectedValue->data == current.registryValue->data);
     }
@@ -118,7 +118,7 @@ bool OperationMatchesDesired(const ApoGlobalInstallJournalOperation& operation,
             return false;
         }
         return !operation.desiredValue.has_value() ||
-            (operation.desiredValue->name == current.registryValue->name &&
+            (SameName(operation.desiredValue->name, current.registryValue->name) &&
                 operation.desiredValue->type == current.registryValue->type &&
                 operation.desiredValue->data == current.registryValue->data);
     }
@@ -268,7 +268,8 @@ bool SetRegistryValue(const ApoGlobalInstallJournalOperation& operation,
             operation.expectedValue.has_value() == current.registryValue.has_value() &&
             (!operation.expectedValue.has_value() ||
                 (operation.expectedValue->type == current.registryValue->type &&
-                    operation.expectedValue->name == current.registryValue->name &&
+                    SameName(operation.expectedValue->name,
+                        current.registryValue->name) &&
                     operation.expectedValue->data == current.registryValue->data));
         if ((!operation.expectedKeyExists && current.registryValue.has_value()) ||
             (operation.expectedKeyExists && !expectedValueMatches)) {
@@ -331,7 +332,8 @@ bool SetRegistryValue(const ApoGlobalInstallJournalOperation& operation,
         operation.expectedValue.has_value() == current.registryValue.has_value() &&
         (!operation.expectedValue.has_value() ||
             (operation.expectedValue->type == current.registryValue->type &&
-                operation.expectedValue->name == current.registryValue->name &&
+                SameName(operation.expectedValue->name,
+                    current.registryValue->name) &&
                 operation.expectedValue->data == current.registryValue->data));
     if (!operation.expectedKeyExists || !expectedValueMatches) {
         SetError(errorMessage, L"注册表目标在同句柄写前复核时发生变化，拒绝覆盖。");

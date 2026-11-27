@@ -554,7 +554,7 @@ bool GetWindowsBuildNumber(std::uint32_t* buildNumber) {
 bool SameRegistryValue(const std::optional<ApoFxRegistryValue>& left,
     const std::optional<ApoFxRegistryValue>& right) {
     if (left.has_value() != right.has_value()) return false;
-    return !left.has_value() || (left->name == right->name &&
+    return !left.has_value() || (SameName(left->name, right->name) &&
         left->type == right->type && left->data == right->data);
 }
 
@@ -616,8 +616,10 @@ bool BuildGlobalInstallJournal(const std::wstring& endpointGuid,
     ApoGlobalInstallJournal* journal, std::wstring* errorMessage) {
     if (journal == nullptr) return false;
     std::uint32_t osBuild = 0;
-    if (!GetWindowsBuildNumber(&osBuild) || osBuild < 19041) {
-        if (errorMessage != nullptr) *errorMessage = L"仅支持 Windows 10/11 build 19041 及以上。";
+    if (!GetWindowsBuildNumber(&osBuild) || osBuild < 19041 || osBuild >= 22000) {
+        if (errorMessage != nullptr) {
+            *errorMessage = L"传统全局 APO 路径仅支持 Windows 10 build 19041 及以上；Windows 11 使用组件化安装。";
+        }
         return false;
     }
     std::wstring transactionId;
@@ -679,15 +681,48 @@ bool BuildGlobalInstallJournal(const std::wstring& endpointGuid,
         return false;
     }
     const auto fxPreflight = ClassifyApoEndpointFxSnapshot(prepared.originalFx);
-    if (!CanAppendApoToEndpointEfxChain(fxPreflight.status)) {
-        if (errorMessage != nullptr) {
-            *errorMessage = L"端点 EFX 预检拒绝安装：" + fxPreflight.reason;
-        }
-        return false;
-    }
     std::vector<std::wstring> efxChain;
     if (!ExtractApoEndpointEfxChain(prepared.originalFx, &efxChain)) {
         if (errorMessage != nullptr) *errorMessage = L"无法安全解析端点现有 EFX 链。";
+        return false;
+    }
+    const bool replacingComponentizedApo =
+        fxPreflight.status == ApoInstallPreflightStatus::ProductApoReferenceFound;
+    if (replacingComponentizedApo) {
+        std::vector<std::wstring> migratedChain;
+        if (!BuildClassicGlobalApoMigrationChain(efxChain, &migratedChain)) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"端点已引用产品 APO，但不是可安全迁移的单一组件化 CLSID；拒绝追加或覆盖效果链。";
+            }
+            return false;
+        }
+        const std::vector<std::wstring> endpointIds{endpoint.id};
+        std::vector<ApoEndpointComponentSnapshot> componentSnapshots;
+        if (!CaptureApoEndpointComponentSnapshots(endpointIds,
+                &componentSnapshots, errorMessage) || componentSnapshots.size() != 1) {
+            if (errorMessage != nullptr && errorMessage->empty()) {
+                *errorMessage = L"无法核验组件化 APO 与所选端点的父设备关系。";
+            }
+            return false;
+        }
+        const auto& componentSnapshot = componentSnapshots.front();
+        const auto componentPreflight =
+            ClassifyApoEndpointComponentSnapshot(componentSnapshot);
+        if (componentPreflight.status != ApoComponentPreflightStatus::Ready ||
+            !componentSnapshot.endpointPresent ||
+            !componentSnapshot.supportedAudioParentFound ||
+            !componentSnapshot.audioParentStarted ||
+            !SameName(componentSnapshot.endpointGuid, endpointGuid)) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"组件化 APO 的 PnP 身份、父设备或端点不匹配；拒绝迁移到经典全局 APO。";
+            }
+            return false;
+        }
+        efxChain = std::move(migratedChain);
+    } else if (!CanAppendApoToEndpointEfxChain(fxPreflight.status)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = L"端点 EFX 预检拒绝安装：" + fxPreflight.reason;
+        }
         return false;
     }
 
@@ -717,7 +752,29 @@ bool BuildGlobalInstallJournal(const std::wstring& endpointGuid,
     }
     const auto registrationStatus =
         ClassifyApoGlobalRegistrationSnapshot(registrationSnapshot);
-    if (active.empty() && registrationStatus != ApoGlobalRegistrationStatus::NotRegistered) {
+    std::wstring audioEngineRegistrationPath;
+    std::uint32_t expectedAudioEngineValueCount = 0;
+    for (const auto& registration : registrationValues) {
+        if (SameName(registration.value.name, L"FriendlyName")) {
+            audioEngineRegistrationPath = registration.keyPath;
+            break;
+        }
+    }
+    if (audioEngineRegistrationPath.empty()) {
+        if (errorMessage != nullptr) *errorMessage = L"签名 APO DLL 未提供唯一 AudioEngine 注册路径。";
+        return false;
+    }
+    for (const auto& registration : registrationValues) {
+        if (SameName(registration.keyPath, audioEngineRegistrationPath)) {
+            ++expectedAudioEngineValueCount;
+        }
+    }
+    const bool adoptingAudioEngineOnlyRegistration =
+        registrationStatus == ApoGlobalRegistrationStatus::RegistrationIncomplete &&
+        CanAdoptApoGlobalAudioEngineOnlyRegistration(registrationSnapshot,
+            expectedAudioEngineValueCount);
+    if (active.empty() && registrationStatus != ApoGlobalRegistrationStatus::NotRegistered &&
+        !adoptingAudioEngineOnlyRegistration) {
         if (errorMessage != nullptr) {
             *errorMessage = L"发现没有本产品活动事务可归属的全局 APO 注册；只读快照要求先人工核实，不接管或覆盖。";
         }
@@ -763,7 +820,24 @@ bool BuildGlobalInstallJournal(const std::wstring& endpointGuid,
             return false;
         }
         if (active.empty() && current.registryValue.has_value()) {
-            if (errorMessage != nullptr) *errorMessage = L"全局 APO 注册值已存在但无活动事务归属，拒绝覆盖。";
+            const bool exactExistingAudioEngineValue =
+                adoptingAudioEngineOnlyRegistration &&
+                SameName(registration.keyPath, audioEngineRegistrationPath) &&
+                current.registryValue.has_value() &&
+                AreApoGlobalAudioEngineRegistrationValuesCompatible(
+                    *current.registryValue, registration.value);
+            if (!exactExistingAudioEngineValue) {
+                if (errorMessage != nullptr) {
+                    *errorMessage = L"全局 APO 注册值与签名制品不匹配，拒绝覆盖或接管：" +
+                        registration.keyPath + L"\\" + registration.value.name;
+                }
+                return false;
+            }
+        } else if (adoptingAudioEngineOnlyRegistration &&
+            SameName(registration.keyPath, audioEngineRegistrationPath)) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"残留 AudioEngine 注册值集合与签名制品不完整；拒绝补写。";
+            }
             return false;
         }
         if (!active.empty() && !SameRegistryValue(current.registryValue,
@@ -812,7 +886,9 @@ bool BuildGlobalInstallJournal(const std::wstring& endpointGuid,
         AppendEndpointFxInstallOperation(&prepared, prepared.originalFx,
             kLegacyEfxRegistryValueName, std::nullopt);
     }
-    efxChain.push_back(L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}");
+    if (!replacingComponentizedApo) {
+        efxChain.push_back(L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}");
+    }
     AppendEndpointFxInstallOperation(&prepared, prepared.originalFx,
         kCompositeEfxRegistryValueName, MakeCompositeEfxValue(efxChain));
     if (!ValidateApoGlobalInstallJournal(prepared, errorMessage)) return false;
@@ -2247,7 +2323,29 @@ ManagerResult RunRequest(const ApoInstallManagerRequest& request) {
         return {kExitBlocked, elevationError};
     }
     if (request.action == ApoInstallManagerAction::InstallSelectedEndpoints) {
-        return RunInstallRequest(request);
+        std::uint32_t osBuild = 0;
+        if (!GetWindowsBuildNumber(&osBuild)) {
+            return {kExitBlocked, L"无法读取 Windows build；没有执行 APO 安装。"};
+        }
+        if (osBuild >= 22000) return RunInstallRequest(request);
+        if (osBuild < 19041) {
+            return {kExitBlocked,
+                L"APO 安装要求 Windows 10 build 19041 或更高版本；没有修改设备。"};
+        }
+
+        std::wstring summary;
+        for (const auto& endpointGuid : request.endpointGuids) {
+            ApoInstallManagerRequest globalRequest = request;
+            globalRequest.action = ApoInstallManagerAction::InstallGlobalEndpoint;
+            globalRequest.endpointGuids = {endpointGuid};
+            const auto result = RunGlobalInstallRequest(globalRequest);
+            if (!summary.empty()) summary += L"\n\n";
+            summary += result.message;
+            if (result.exitCode != kExitRuntimeValidation) {
+                return {result.exitCode, std::move(summary)};
+            }
+        }
+        return {kExitRuntimeValidation, std::move(summary)};
     }
     if (request.action == ApoInstallManagerAction::ReapplySelectedEndpoint) {
         return RunReapplyRequest(request);

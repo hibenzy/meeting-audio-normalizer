@@ -1,6 +1,6 @@
 # 会话音量到顶后的 APO 增益与播放设备选择
 
-**当前进度（2026-11-26，本机 `.100`）**　分支为 `codex/apo-device-gain-plan`。已修复 APO 管理器参数释放后仍被解析的 use-after-free，并为父设备重枚举增加最多 60 秒只读等待；PnP journal v5 保存不可变原始恢复快照，同时兼容 v3/v4 日志。Debug/Release 构建及 CTest 均通过（各 `22/22`）。TEST_ONLY r3 包已重新签名，管理器及包成员通过 SignTool 核验。本机 `.100` 的 R6 Composite 残留已精确清理并恢复 Realtek OEM 基线，10 个接口 FX\0 旧值已移除，其他 FxProperties、EAPO 配置文件和音频服务保持原样。当前唯一活动默认输出为 Realtek Endpoint `{B165BB67-44BF-458A-8F63-EF0E33AEFE7D}`；待恢复事务 `{976716B6-63C6-43A9-B4D8-5A52D938914B}` 仍停在持久化安装意图阶段，尚未 `--resume`。Equalizer APO Device Selector 显示该 Realtek 端点“可以安装 APO”，其子 APO 关联仍指向旧端点 `{A89D1151-AD5E-4B47-B21C-34B1FE5AF14D}`；管理员窗口受到 Windows 完整性隔离，当前自动化不能点击，因此还未把 EAPO 重新附加至新端点。我方 APO 尚未安装/续办，AudioDG、回调、实际增益、GUI 与本机恢复验收均未完成。`.14` 未操作，Win11 仍无实机测试。
+**当前进度（2026-11-27，本机 `.100`）**　分支为 `codex/apo-device-gain-plan`。Debug/Release 构建、CTest 各 `22/22` 与 Release CLI self-test 均通过。R24 PnP 实验已按精确快照恢复，Realtek OEM 与 Equalizer APO 链仍在。当前 Realtek 端点 `{712BCB7A-9299-40E5-A8BC-CD6048F1AC57}` 的 FxProperties 实际值名以小写 GUID 保存；已修正 Windows 注册表值名大小写敏感比较，现用最新签名 Release 包通过只读预检并显示单设备 TEST_ONLY 确认框。确认框仍待人工点击：本次高完整性窗口的 CUA 输入未生效；因此还没有写端点/注册表、没有安装 APO，AudioDG、回调和实际增益均未验收。包目录 `build-vs-verify/local100-global-migration-r26-20261127/` 是本机临时制品。Win10 ClassicGlobal 路线仍只是本机受控实验，不代表跨设备或发布支持；`.14` 暂停，Win11 无实机验收。
 
 **2026-11-25 历史观察（当前状态见 C2-9）。** 当天 `.100` WASAPI 只读枚举共 18 个 Render 端点，唯一 `ACTIVE` 端点为默认 Realtek；NVIDIA 目标 `{61E5A091-0D73-4344-A6D0-C2B3EDAF485A}` 为 `NOTPRESENT`。15:40 后置设备基线确认 Realtek P17 `{A89D1151-AD5E-4B47-B21C-34B1FE5AF14D}` 仍为活动默认输出，旧 R6 CLSID `{743DBBC0-7F11-4AC0-9D8E-77841AC10A01}` 已从 Composite EFX 链清除；当时预检报 `EFFECT_CHAIN_UNVERIFIED`，因为 Equalizer APO 的 legacy EFX 与 Realtek OEM Composite EFX 同时存在，处理顺序尚未验证。仅恢复了 Composite 值到同一 HDAUDIO 父设备保存的 OEM 基线 `{A29EB043-6CE2-4ee2-B38C-F58719E0D88F}`；Equalizer APO 的 `{EC1CC9CE-…}` EFX、`{EACD2258-…}` PreMix 和其它 FxProperties 均保留。该端点随后因父设备重枚举换为 C2-9 记录的新 GUID；当天独立后置基线 `build-vs-verify/local-100-baseline-20261125-r2-post-cleanup.json` SHA-256 `8D7E1CCF791C75A767D0BE1F345ECFE0E439E442C1704D6088BBFD35D44FD547`，清理材料见 `build-vs-verify/local100-realtek-r6-cleanup-20261125/`。
 
@@ -872,7 +872,9 @@ ctest --test-dir build-vs -C Release --output-on-failure
 
 **本节状态。** 安装无错误：用户观察；PnP/组件注册及端点 PID 15：PASS；当前组件化 APO AudioDG 加载/回调：FAIL；实际增益/GUI E2E：NOT_RUN；接口 `FX\0` 注册假设：待受控 A/B；文档外源码/设备状态：本节未修改。Win11 暂不做实机验收，`.14` 仍暂停。
 
-#### C2-14 执行记录：R24 PnP 接口关联验证的管理员权限阻塞（2026-11-27）
+#### C2-14 执行记录：R24 PnP 接口关联验证（2026-11-27，初始阶段曾被管理员权限阻塞）
+
+**后续证据更正。** 本节最初写入时，R24 尚未执行，且把 `.100` 账户权限判断为阻塞。此后用户在本机授权并完成 UAC，R24 确实运行；实际结果及后续精确恢复记录见 C2-15。原“R24 PnP 安装与 AudioDG：WAITING_FOR_USER”仅代表当时状态，现已被 C2-15 的实测结果取代。
 
 **用户观察。** 用户反馈安装完成且没有错误提示。该观察只记录为安装器 UI 未显示错误，不能证明本节准备的 R24 诊断包已安装，也不能替代 AudioDG/增益运行态证据。
 
@@ -885,3 +887,31 @@ ctest --test-dir build-vs -C Release --output-on-failure
 **下一步可执行步骤。** 用户在 `.100` 登录本地管理员，或手动启动管理员 PowerShell 并告知会话已准备好；不需要在聊天中发送密码。之后复用已签名 R24 包和 `build-vs-verify/run_local100_pnp_interface_r24.ps1`，先确认管理员令牌与写前快照生成，再按脚本完成单设备 PnP 安装、活动扩展 INF 核验、AudioDG 探针与 ETW，最后移除候选包、恢复 `oem20.inf` 并逐项核对端点 EFX、两条接口 `FX\0` 值及服务状态。只有同时满足候选包被选中、回调/映射证据有效、Equalizer APO 链保留和精确恢复，才接受该路径；失败则按首个缺失的运行层继续分析，不直接把 R24 改成产品默认安装路径。
 
 **本节状态。** R24 制品静态签名/语法：PASS；基线只读核验：PASS；R24 PnP 安装与 AudioDG：WAITING_FOR_USER（本机需要管理员会话）；代码实现：尚未因该实验结果变更；`.14` 继续暂停，Win11 仍仅做兼容设计、不标记实测通过。
+
+#### C2-15 执行记录：R24 失败证据、精确恢复与 Win10 迁移验收准备（2026-11-27）
+
+**R24 实际结果。** `.100` 的 TEST_ONLY Extension 候选 `oem67.inf` 被 PnP 成功选中，随后候选包移除、基线 `oem20.inf` 重新生效。运行时探针成功播放测试音并收到 980 个 loopback 包，最响 RMS 为 `-26.76 dBFS`，但未检测到产品 APO 的 AudioDG 模块、控制映射或回调；因此安装结构 PASS、运行激活 FAIL、增益与 GUI E2E 未通过。该结果否定了“只缺接口 Composite EFX 关联”的单一原因解释：R24 已通过匹配父设备的 Extension INF 建立接口关联，但 AudioDG 仍未加载 APO。R23、R24 均不能单独确定首个缺失的 AudioDG 激活层。
+
+**恢复与当前设备状态。** R24 试验的恢复曾由严格 GUID 守卫拒绝一次；之后按独立精确恢复流程核对原快照并完成恢复：候选包不在 Driver Store、`oem20.inf` 重新绑定、接口值与端点值恢复、两项音频服务运行。PnP 重枚举造成 Endpoint GUID 从旧值变化；当前只读回读的默认端点是 `{712BCB7A-9299-40E5-A8BC-CD6048F1AC57}`。其 Composite EFX PID 15 保留 Realtek OEM `{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}` 与产品组件化 CLSID `{5942E524-E2ED-4EAB-A5B7-9B2587240838}`；Equalizer APO legacy EFX/SFX PID 7/5 分别仍为 `{EC1CC9CE-FAED-4822-828A-82A81A6F018F}`、`{EACD2258-FCAC-4FF4-B36D-419E924A6D79}`。经典全局 CLSID `{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}` 当前尚未注册。以上基线来自本轮直接只读回读；用户“没有错误提示”仅作为 UI 观察，不作为运行成功证据。
+
+**本轮源码实现。** 在端点预检层加入 `BuildClassicGlobalApoMigrationChain`：只接受效果链中恰好一个产品组件化 CLSID、且没有经典产品 CLSID 的情况；迁移时仅替换该一项，保留 OEM APO 和其它链项及顺序。Win10 build 19041–21999 的常规 `--install` 请求改走受保护事务化的经典全局 APO 路线；当端点已有产品组件化 CLSID 时，必须再次确认其组件身份、父设备、端点 GUID 和启动状态后才允许迁移。Win11 build 22000+ 保留组件化安装，低于 build 19041 时拒绝。Windows 10/11 的正式组件 INF 类要求不同，且微软文档说明 Win10 1809 起 APO 使用组件化音频驱动模型，所以该全局路线当前仅用于 `.100` 有回滚日志的受控兼容实验，不作为跨设备或发布级支持结论；迁移通过前不得把全局路径宣称为已验证通用方法。[微软 APO 注册模型](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/implementing-audio-processing-objects) · [Windows 10/11 APO INF 类别](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/deploying-audio-processing-objects)
+
+**源码验证与 TEST_ONLY 包。** `apo_install_preflight_tests` 新增迁移保序、拒绝缺项/重复/混合产品 CLSID、只允许 16→64 的遗留 MaxInstances 升级用例；`apo_global_install_journal_tests` 以 180 项端点快照覆盖日志序列化与回读。Windows 10 `.100` Debug 与 Release 构建通过；Debug/Release CTest 均 `22/22`，CLI self-test 通过。最新源码包将在这一轮重建后重新签名和核验；先前签名包对应早期预检代码，不能用于后续安装。制品目录 `build-vs-verify/local100-global-migration-r25-20261127/` 属于本机测试产物，不提交。
+
+**R25 只读预检发现与修复。** 首次预检发现无事务归属的经典 AudioEngine 元数据：12 项期望值存在、COM 类键缺失；预检未执行写入。核对签名 DLL 元数据后发现唯一版本差异为遗留 `MaxInstances=16`、当前制品 `MaxInstances=64`。代码只允许精确 16→64 升级，并把旧值作为事务前态；其它字段值、额外值或子键仍阻断。随后预检发现 `.100` 端点 `FxProperties` 有 180 个值，全量快照因被错误地套用了 128 项“操作数”上限而拒绝。该上限已拆分：事务操作仍最多 128 项，设备快照最多 1024 项，整体日志仍受 1 MiB 上限约束。180 项快照现在通过持久化/回读测试。上述三次预检均未达到安装确认框，端点 EFX、AudioEngine/COM 注册和两项音频服务均未被本轮修改。
+
+**下一步与验收门禁。** 用最新 Release 二进制重建并同证书签名后，重新对 `.100` 默认 Realtek 端点 `{712BCB7A-9299-40E5-A8BC-CD6048F1AC57}` 做只读预检。只有显示该端点、精确的 16→64 元数据变更和事务回滚信息后，才继续一次安装；确认事务只触及该端点、全局 APO 注册和受保护 DLL，并逐项保留 Realtek OEM 与 Equalizer APO EFX/SFX。之后独立核验 AudioDG DLL 加载、`ApoInitialize`/控制映射/端点回调、Unity、`+6 dB`、限幅和停止回零。任一层失败时按新建事务 `--restore {endpoint-guid}` 回滚并逐值对照写前快照；不得盲目续办旧 GUID 日志、重复 PnP 安装或操作 `.14`。即便 `.100` 通过，仍需在其它 Win10 设备验证不同父驱动和端点；Win11 兼容只限静态/CI 证据，缺少 Win11 实机通过结论。
+
+**当前分层判定。** R24 PnP 结构安装/回退：PASS；R24 AudioDG APO 激活：FAIL；R25 预检诊断与源码修复：PASS；当前 ClassicGlobal 迁移：设备安装 NOT_RUN；增益与 GUI E2E：NOT_RUN；组件化 APO 未加载根因仍未最终确定。`.14` 暂停，Win11 未实测。
+
+#### C2-16 执行记录：Realtek 注册表值名大小写预检错误修复（2026-11-27）
+
+**错误原因。** R25 的全局 APO 安装器已通过设备与签名包核验，但新事务计划在最终只读校验处被拒绝，界面错误为“传统 APO 事务日志包含无效操作字段”。受保护的全局事务目录没有待处理 `global-*.apo-journal`，所以不是旧事务损坏。对活动端点 `{712BCB7A-9299-40E5-A8BC-CD6048F1AC57}` 的只读注册表回读发现 180 个 FxProperties 值；PID 15、7、5 的真实名称以小写 `{d04e05a6-...}` 保存，而计划使用大写 `{D04E05A6-...}`。Windows 注册表值名不区分大小写，但事务验证与写前/恢复比较使用了区分大小写的字符串比较，导致正确的现有值被误判为无效。
+
+**源码修复与回归覆盖。** 事务日志验证、预期/目标状态比较、同句柄写前检查及全局注册值比较，现统一按 Windows 注册表名称语义做大小写不敏感比较；注册表类型和原始数据字节仍严格匹配。新增回归用例：现值名称为小写、计划名称为大写时，日志通过校验且写前恢复计划允许执行。Debug/Release 全量构建通过，CTest 各 `22/22`，Release CLI self-test 通过，Graphify 图谱已更新。
+
+**R26 TEST_ONLY 制品。** 从最新 Release 输出重建本机包并用本机 Local Test 证书签名；管理器和 APO DLL 的 Authenticode 均为 `Valid`，SignTool `/pa /all` 均通过。签名者指纹 `19B10D644AB89D1A57DE9AB607CB08E2E740874C`；管理器 SHA-256 `9738151FFB8AD1E103ECC1F45D12FC2405CF98F93D45CD2F2EB9721A36497727`；DLL SHA-256 `077DBFBBA1F8C1D8E51886DA1CFDA30176F5F1C806C05AD5FE3103DA948AFE6A`。该证书与包仅用于当前 Win10 `.100` 本机测试。
+
+**当前设备预检与停止点。** 最新 R26 只读预检成功，显示目标为活动默认 Realtek Audio `{712BCB7A-9299-40E5-A8BC-CD6048F1AC57}`，DLL 摘要和 TEST_ONLY 签名者与包一致；确认文本说明只写全局 APO 注册并修改所选端点 EFX，主音量、默认设备及其他端点保持不变。高完整性确认框已显示，但 CUA 点击和按键没有作用，因此没有选择“是”、没有生成新的全局安装事务、没有设备或注册表写入。不要把这一结果记录为安装成功。当前可继续的门禁是由用户在已显示的确认框点击“是”；安装后仍须独立核对写前日志、全局注册、Realtek/EAPO 效果链、AudioDG DLL/回调，再运行 Unity、`+6 dB`、限幅、停止回零与主音量不变探针。全部运行层通过后才执行精确恢复并判定本机闭环。
+
+**当前分层判定。** 值名根因定位：PASS；代码修复与 Debug/Release/CTest：PASS；TEST_ONLY 签名包：PASS；R26 只读设备预检：PASS；确认后写入/安装：WAITING_FOR_USER；AudioDG/回调、实际增益、GUI E2E 与精确恢复：NOT_RUN。`.14` 仍暂停，Win11 未实机测试。

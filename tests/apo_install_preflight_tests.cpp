@@ -32,6 +32,16 @@ meeting_audio::ApoFxRegistryValue MakeStringValue(
     return value;
 }
 
+meeting_audio::ApoFxRegistryValue MakeDwordValue(
+    std::wstring name, std::uint32_t number) {
+    meeting_audio::ApoFxRegistryValue value;
+    value.name = std::move(name);
+    value.type = REG_DWORD;
+    value.data.resize(sizeof(number));
+    std::memcpy(value.data.data(), &number, sizeof(number));
+    return value;
+}
+
 bool Expect(bool condition, const char* message) {
     if (condition) return true;
     std::cerr << "FAIL: " << message << '\n';
@@ -58,10 +68,13 @@ int main() {
     using meeting_audio::ApoEndpointComponentSnapshot;
     using meeting_audio::ClassifyApoEndpointComponentSnapshot;
     using meeting_audio::ClassifyApoGlobalRegistrationSnapshot;
+    using meeting_audio::CanAdoptApoGlobalAudioEngineOnlyRegistration;
+    using meeting_audio::AreApoGlobalAudioEngineRegistrationValuesCompatible;
     using meeting_audio::ClassifyApoEndpointFxSnapshot;
     using meeting_audio::CanInstallApoEndpoint;
     using meeting_audio::CanSelectApoEndpointForGain;
     using meeting_audio::ExtractApoEndpointEfxChain;
+    using meeting_audio::BuildClassicGlobalApoMigrationChain;
     using meeting_audio::IsApoInstallParentHardwareIdSupported;
     using meeting_audio::IsApoEndpointSelectionChangeAllowed;
     using meeting_audio::ParsePnpDevicePropertyStringList;
@@ -384,19 +397,54 @@ int main() {
         ApoGlobalRegistrationStatus::NotRegistered,
         "an empty machine-wide registration is reported as not registered");
     globalRegistration.audioEngineKeyExists = true;
+    globalRegistration.audioEngineValueCount = 12;
+    globalRegistration.audioEngineFriendlyNameMatches = true;
+    globalRegistration.audioEngineInterfacePresent = true;
     failures += !Expect(ClassifyApoGlobalRegistrationSnapshot(globalRegistration) ==
         ApoGlobalRegistrationStatus::RegistrationIncomplete,
         "a partial machine-wide registration is rejected");
+    failures += !Expect(CanAdoptApoGlobalAudioEngineOnlyRegistration(
+            globalRegistration, 12),
+        "a complete matching AudioEngine-only registration can be adopted into a journaled install");
+    auto mismatchedAudioEngine = globalRegistration;
+    mismatchedAudioEngine.audioEngineValueCount = 11;
+    failures += !Expect(!CanAdoptApoGlobalAudioEngineOnlyRegistration(
+            mismatchedAudioEngine, 12),
+        "an incomplete orphan AudioEngine value set cannot be adopted");
+    mismatchedAudioEngine = globalRegistration;
+    mismatchedAudioEngine.audioEngineSubKeyCount = 1;
+    failures += !Expect(!CanAdoptApoGlobalAudioEngineOnlyRegistration(
+            mismatchedAudioEngine, 12),
+        "an orphan AudioEngine key with child keys cannot be adopted");
     globalRegistration.comClassKeyExists = true;
     globalRegistration.inprocServerKeyExists = true;
     globalRegistration.inprocServerPathPresent = true;
     globalRegistration.inprocServerFileExists = true;
     globalRegistration.threadingModelBoth = true;
-    globalRegistration.audioEngineFriendlyNameMatches = true;
-    globalRegistration.audioEngineInterfacePresent = true;
     failures += !Expect(ClassifyApoGlobalRegistrationSnapshot(globalRegistration) ==
         ApoGlobalRegistrationStatus::Registered,
         "a complete COM and audio-engine registration is accepted");
+    failures += !Expect(!CanAdoptApoGlobalAudioEngineOnlyRegistration(
+            globalRegistration, 12),
+        "AudioEngine-only adoption is rejected when a COM registration is already present");
+    failures += !Expect(AreApoGlobalAudioEngineRegistrationValuesCompatible(
+            MakeDwordValue(L"MaxInstances", 16),
+            MakeDwordValue(L"MaxInstances", 64)) &&
+        AreApoGlobalAudioEngineRegistrationValuesCompatible(
+            MakeStringValue(L"FriendlyName", REG_SZ,
+                {L"Meeting Audio Normalizer system gain"}),
+            MakeStringValue(L"FriendlyName", REG_SZ,
+                {L"Meeting Audio Normalizer system gain"})),
+        "a dormant prior registration can be journal-upgraded only for the known 16-to-64 MaxInstances change");
+    failures += !Expect(!AreApoGlobalAudioEngineRegistrationValuesCompatible(
+            MakeDwordValue(L"MaxInstances", 16),
+            MakeDwordValue(L"MaxInstances", 32)) &&
+        !AreApoGlobalAudioEngineRegistrationValuesCompatible(
+            MakeStringValue(L"Copyright", REG_SZ,
+                {L"Different publisher"}),
+            MakeStringValue(L"Copyright", REG_SZ,
+                {L"Meeting Audio Normalizer"})),
+        "other or unknown orphan registration differences remain blocked");
     failures += !Expect(ClassifyApoGlobalRegistrationSnapshot(globalRegistration) ==
         ApoGlobalRegistrationStatus::Registered,
         "registration completeness is classified separately from load policy");
@@ -508,6 +556,30 @@ int main() {
     failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
         ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended,
         "a composite endpoint EFX list can be extended while standard stream or mode slots remain unchanged");
+
+    const std::vector<std::wstring> componentizedEfxChain{
+        L"{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}",
+        L"{5942E524-E2ED-4EAB-A5B7-9B2587240838}"};
+    std::vector<std::wstring> classicGlobalEfxChain;
+    failures += !Expect(BuildClassicGlobalApoMigrationChain(
+            componentizedEfxChain, &classicGlobalEfxChain) &&
+        classicGlobalEfxChain.size() == 2 &&
+        classicGlobalEfxChain[0] == componentizedEfxChain[0] &&
+        classicGlobalEfxChain[1] == L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}",
+        "Win10 global migration replaces only the componentized product CLSID and preserves OEM EFX order");
+    const std::vector<std::wstring> duplicateComponentizedChain{
+        componentizedEfxChain[1], componentizedEfxChain[0], componentizedEfxChain[1]};
+    failures += !Expect(!BuildClassicGlobalApoMigrationChain(
+            duplicateComponentizedChain, &classicGlobalEfxChain) &&
+        !BuildClassicGlobalApoMigrationChain(
+            std::span<const std::wstring>{componentizedEfxChain.data(), 1},
+            &classicGlobalEfxChain),
+        "Win10 global migration rejects missing or duplicate componentized product references");
+    const std::vector<std::wstring> mixedProductChain{
+        componentizedEfxChain[1], L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}"};
+    failures += !Expect(!BuildClassicGlobalApoMigrationChain(
+            mixedProductChain, &classicGlobalEfxChain),
+        "Win10 global migration rejects chains already containing the classic product APO");
 
     snapshot.values.push_back(MakeStringValue(kLegacySfx, REG_SZ,
         {L"{22222222-3333-4444-5555-666666666666}"}));

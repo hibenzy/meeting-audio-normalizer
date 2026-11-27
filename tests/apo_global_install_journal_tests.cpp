@@ -37,6 +37,14 @@ meeting_audio::ApoGlobalInstallJournal MakeJournal() {
     journal.originalFx.endpointId = journal.endpointId;
     journal.originalFx.endpointGuid = journal.endpointGuid;
     journal.originalFx.keyExists = true;
+    for (std::uint32_t index = 0; index < 180; ++index) {
+        ApoFxRegistryValue value;
+        value.name = L"VendorValue" + std::to_wstring(index);
+        value.type = REG_DWORD;
+        value.data.resize(sizeof(index));
+        std::memcpy(value.data.data(), &index, sizeof(index));
+        journal.originalFx.values.push_back(std::move(value));
+    }
 
     ApoGlobalInstallJournalOperation file;
     file.kind = ApoGlobalInstallOperationKind::ApoDllFile;
@@ -116,6 +124,38 @@ int main(int argc, char** argv) {
     failures += !Expect(ValidateApoGlobalInstallJournal(journal, &error),
         "prepared global journal validates");
 
+    auto caseVariantNameJournal = MakeJournal();
+    caseVariantNameJournal.operations.clear();
+    ApoGlobalInstallJournalOperation caseVariantFxOperation;
+    caseVariantFxOperation.kind = ApoGlobalInstallOperationKind::RegistryValue;
+    caseVariantFxOperation.objectPath =
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render\\" +
+        caseVariantNameJournal.endpointGuid + L"\\FxProperties";
+    caseVariantFxOperation.valueName =
+        L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},15";
+    caseVariantFxOperation.expectedKeyExists = true;
+    caseVariantFxOperation.desiredKeyExists = true;
+    ApoFxRegistryValue lowerCaseFxValue;
+    lowerCaseFxValue.name =
+        L"{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},15";
+    lowerCaseFxValue.type = REG_MULTI_SZ;
+    lowerCaseFxValue.data.resize(2 * sizeof(wchar_t));
+    caseVariantFxOperation.expectedValue = lowerCaseFxValue;
+    ApoFxRegistryValue upperCaseFxValue = lowerCaseFxValue;
+    upperCaseFxValue.name = caseVariantFxOperation.valueName;
+    caseVariantFxOperation.desiredValue = upperCaseFxValue;
+    caseVariantNameJournal.operations.push_back(caseVariantFxOperation);
+    failures += !Expect(ValidateApoGlobalInstallJournal(
+            caseVariantNameJournal, &error),
+        "registry value names validate case-insensitively like Windows Registry names");
+    ApoGlobalInstallOperationSnapshot caseVariantCurrent;
+    caseVariantCurrent.keyExists = true;
+    caseVariantCurrent.registryValue = upperCaseFxValue;
+    failures += !Expect(PlanApoGlobalInstallJournalRecovery(
+            caseVariantNameJournal, 0, caseVariantCurrent).action ==
+                ApoGlobalInstallRecoveryAction::Execute,
+        "global journal pre-state matching accepts registry name case differences with exact type and bytes");
+
     ApoGlobalInstallOperationSnapshot missingFile;
     const auto initialPlan = PlanApoGlobalInstallJournalRecovery(journal, 0, missingFile);
     failures += !Expect(initialPlan.action == ApoGlobalInstallRecoveryAction::Execute,
@@ -157,8 +197,9 @@ int main(int argc, char** argv) {
         failures += !Expect(LoadApoGlobalInstallJournal(journalPath, &loaded, &error) &&
                 loaded.transactionId == journal.transactionId &&
                 loaded.operations.size() == journal.operations.size() &&
+                loaded.originalFx.values.size() == 180 &&
                 loaded.operations[0].state == ApoGlobalInstallOperationState::Applied,
-            "global journal round-trips its transaction and operation state");
+            "global journal round-trips its transaction, full endpoint snapshot, and operation state");
 
         const auto priorRevision = journal;
         failures += !Expect(BeginApoGlobalInstallJournalOperation(&journal, 1, &error) &&

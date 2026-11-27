@@ -108,6 +108,8 @@ struct ApoGlobalRegistrationSnapshot {
     bool inprocServerFileExists = false;
     bool threadingModelBoth = false;
     bool audioEngineKeyExists = false;
+    std::uint32_t audioEngineValueCount = 0;
+    std::uint32_t audioEngineSubKeyCount = 0;
     bool audioEngineFriendlyNameMatches = false;
     bool audioEngineInterfacePresent = false;
     bool unsignedApoLoadEnabled = false;
@@ -127,6 +129,13 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
 // takes precedence when both legacy and composite values are present.
 bool ExtractApoEndpointEfxChain(const ApoEndpointFxSnapshot& snapshot,
     std::vector<std::wstring>* clsids);
+
+// Replaces exactly one componentized product APO reference with the legacy
+// global APO CLSID while preserving every other Composite EFX entry in order.
+// This migration is used only by the Windows 10 compatibility installer.
+bool BuildClassicGlobalApoMigrationChain(
+    std::span<const std::wstring> currentChain,
+    std::vector<std::wstring>* migratedChain);
 
 // Compares exact FxProperties identity, key presence, registry value names,
 // types, and bytes. Registry value enumeration order is ignored.
@@ -149,6 +158,12 @@ bool CaptureApoGlobalRegistrationSnapshot(
 
 ApoGlobalRegistrationStatus ClassifyApoGlobalRegistrationSnapshot(
     const ApoGlobalRegistrationSnapshot& snapshot) noexcept;
+bool CanAdoptApoGlobalAudioEngineOnlyRegistration(
+    const ApoGlobalRegistrationSnapshot& snapshot,
+    std::uint32_t expectedAudioEngineValueCount) noexcept;
+bool AreApoGlobalAudioEngineRegistrationValuesCompatible(
+    const ApoFxRegistryValue& existing,
+    const ApoFxRegistryValue& desired) noexcept;
 
 const wchar_t* ToString(ApoInstallPreflightStatus status) noexcept;
 const wchar_t* ToString(ApoGlobalRegistrationStatus status) noexcept;
