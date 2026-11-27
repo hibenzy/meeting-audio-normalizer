@@ -347,6 +347,59 @@ int main(int argc, char** argv) {
     DeleteFileW(completedConflictPath.c_str());
     DeleteFileW((completedConflictPath + L".lock").c_str());
 
+    auto partiallyAppliedJournal = MakeJournal();
+    partiallyAppliedJournal.operations[0].state =
+        ApoGlobalInstallOperationState::Applied;
+    partiallyAppliedJournal.operations[1].state =
+        ApoGlobalInstallOperationState::Applied;
+    auto interruptedIntent = partiallyAppliedJournal.operations[1];
+    interruptedIntent.state = ApoGlobalInstallOperationState::IntentDurable;
+    partiallyAppliedJournal.operations.push_back(interruptedIntent);
+    auto trailingPlanned = interruptedIntent;
+    trailingPlanned.state = ApoGlobalInstallOperationState::Planned;
+    partiallyAppliedJournal.operations.push_back(trailingPlanned);
+    partiallyAppliedJournal.phase = ApoGlobalInstallJournalPhase::Applying;
+    failures += !Expect(ValidateApoGlobalInstallJournal(
+            partiallyAppliedJournal, &error),
+        "partial transaction state accepts applied operations, one durable intent, and planned suffix");
+    const std::wstring partiallyAppliedPath = MakeTempPath(
+        partiallyAppliedJournal.transactionId + L".partial-conflict");
+    failures += !Expect(MarkApoGlobalInstallJournalConflict(
+            &partiallyAppliedJournal, 0,
+            L"test external change to an earlier applied operation", &error) &&
+            ValidateApoGlobalInstallJournal(partiallyAppliedJournal, &error) &&
+            SaveApoGlobalInstallJournal(partiallyAppliedPath,
+                partiallyAppliedJournal, &error),
+        "earlier conflict persists with applied, intent-durable, and planned suffix states");
+    ApoGlobalInstallJournal loadedPartiallyAppliedConflict;
+    failures += !Expect(LoadApoGlobalInstallJournal(partiallyAppliedPath,
+            &loadedPartiallyAppliedConflict, &error) &&
+            loadedPartiallyAppliedConflict.operations[0].state ==
+                ApoGlobalInstallOperationState::Conflict &&
+            loadedPartiallyAppliedConflict.operations[1].state ==
+                ApoGlobalInstallOperationState::Applied &&
+            loadedPartiallyAppliedConflict.operations[2].state ==
+                ApoGlobalInstallOperationState::IntentDurable &&
+            loadedPartiallyAppliedConflict.operations[3].state ==
+                ApoGlobalInstallOperationState::Planned,
+        "mixed conflict suffix round-trips in the protected journal format");
+    auto expectedFileState = ApoGlobalInstallOperationSnapshot{};
+    const auto partialConflictRevision = loadedPartiallyAppliedConflict.revision;
+    failures += !Expect(!ResolveApoGlobalInstallJournalConflict(
+            &loadedPartiallyAppliedConflict, 0, expectedFileState, &error) &&
+            loadedPartiallyAppliedConflict.phase ==
+                ApoGlobalInstallJournalPhase::Conflict &&
+            loadedPartiallyAppliedConflict.revision == partialConflictRevision,
+        "an earlier conflict at its write-before state remains blocked while later work exists");
+    failures += !Expect(ResolveApoGlobalInstallJournalConflict(
+            &loadedPartiallyAppliedConflict, 0, desiredFileState, &error) &&
+            loadedPartiallyAppliedConflict.phase ==
+                ApoGlobalInstallJournalPhase::Applying &&
+            ValidateApoGlobalInstallJournal(loadedPartiallyAppliedConflict, &error),
+        "a mixed conflict suffix resumes only after the conflicted operation matches its exact target");
+    DeleteFileW(partiallyAppliedPath.c_str());
+    DeleteFileW((partiallyAppliedPath + L".lock").c_str());
+
     const std::wstring accessJournalPath =
         MakeTempPath(accessJournal.transactionId + L".access");
     failures += !Expect(!accessJournalPath.empty() &&

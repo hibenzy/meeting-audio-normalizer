@@ -1014,8 +1014,11 @@ ManagerResult RunGlobalInstallTransaction(
         if (recovery.action == ApoGlobalInstallRecoveryAction::Conflict ||
             recovery.action == ApoGlobalInstallRecoveryAction::InvalidJournal ||
             recovery.action == ApoGlobalInstallRecoveryAction::OutOfOrder) {
-            MarkApoGlobalInstallJournalConflict(journal, operationIndex,
-                recovery.reason, &error);
+            if (!MarkApoGlobalInstallJournalConflict(journal, operationIndex,
+                    recovery.reason, &error)) {
+                return {kExitBlocked,
+                    L"事务冲突，但无法将冲突状态写入内存日志。\n\n" + error};
+            }
             if (!SaveGlobalJournal(journalPath, *journal, &error)) {
                 return {kExitBlocked, L"事务冲突且无法持久化冲突状态。\n\n" + error};
             }
@@ -1066,8 +1069,11 @@ ManagerResult RunGlobalInstallTransaction(
                         continue;
                     }
                     if (afterPlan.action == ApoGlobalInstallRecoveryAction::Conflict) {
-                        MarkApoGlobalInstallJournalConflict(journal, operationIndex,
-                            afterPlan.reason, &error);
+                        if (!MarkApoGlobalInstallJournalConflict(journal,
+                                operationIndex, afterPlan.reason, &error)) {
+                            return {kExitBlocked,
+                                L"全局 APO 写后发现冲突，但无法记录冲突状态。\n\n" + error};
+                        }
                         if (!SaveGlobalJournal(journalPath, *journal, &error)) {
                             return {kExitBlocked,
                                 L"写入冲突状态时无法持久化事务日志。\n\n" + error};

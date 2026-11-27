@@ -558,6 +558,7 @@ bool ValidateApoGlobalInstallJournal(const ApoGlobalInstallJournal& journal,
     bool sawUnapplied = false;
     bool sawConflict = false;
     bool sawPlannedAfterConflict = false;
+    bool sawIntentAfterConflict = false;
     for (const auto& operation : journal.operations) {
         const auto kindValue = static_cast<std::uint32_t>(operation.kind);
         const auto stateValue = static_cast<std::uint32_t>(operation.state);
@@ -646,20 +647,25 @@ bool ValidateApoGlobalInstallJournal(const ApoGlobalInstallJournal& journal,
             sawConflict = true;
             sawUnapplied = true;
         } else if (operation.state == ApoGlobalInstallOperationState::Applied) {
-            if (sawUnapplied && (!sawConflict || sawPlannedAfterConflict)) {
+            if (sawUnapplied && (!sawConflict || sawPlannedAfterConflict ||
+                    sawIntentAfterConflict)) {
                 SetError(errorMessage,
                     L"事务日志操作顺序无效：未完成操作之后存在已完成操作。");
                 return false;
             }
-        } else {
-            if (sawConflict) {
-                if (operation.state != ApoGlobalInstallOperationState::Planned) {
+        } else if (sawConflict) {
+            if (operation.state == ApoGlobalInstallOperationState::IntentDurable) {
+                if (sawIntentAfterConflict || sawPlannedAfterConflict) {
                     SetError(errorMessage,
-                        L"冲突操作之后只能保留已完成项或计划项。");
+                        L"冲突后的持久化意图必须唯一且位于计划操作之前。");
                     return false;
                 }
+                sawIntentAfterConflict = true;
+            } else {
                 sawPlannedAfterConflict = true;
-            } else if (operation.state ==
+            }
+        } else {
+            if (operation.state ==
                     ApoGlobalInstallOperationState::IntentDurable && sawUnapplied) {
                 SetError(errorMessage,
                     L"事务日志只能为首个未完成操作保留持久化意图。");
@@ -877,10 +883,6 @@ bool ResolveApoGlobalInstallJournalConflict(ApoGlobalInstallJournal* journal,
         journal->operations.end(), [](const auto& operation) {
             return operation.state == ApoGlobalInstallOperationState::Planned;
         });
-    const bool suffixIsApplied = std::all_of(suffixBegin,
-        journal->operations.end(), [](const auto& operation) {
-            return operation.state == ApoGlobalInstallOperationState::Applied;
-        });
     if (journal->phase != ApoGlobalInstallJournalPhase::Conflict ||
         journal->operations[operationIndex].state !=
             ApoGlobalInstallOperationState::Conflict ||
@@ -888,9 +890,9 @@ bool ResolveApoGlobalInstallJournalConflict(ApoGlobalInstallJournal* journal,
             journal->operations.begin() + static_cast<std::ptrdiff_t>(operationIndex),
             [](const auto& operation) {
                 return operation.state != ApoGlobalInstallOperationState::Applied;
-            }) || (!suffixIsPlanned && !suffixIsApplied)) {
+            })) {
         SetError(errorMessage,
-            L"冲突恢复只允许处理首个冲突操作，后续操作必须全部已完成或全部计划中。");
+            L"冲突恢复只允许处理首个冲突操作，且其前序操作必须全部已完成。");
         return false;
     }
     const bool currentMatchesDesired = MatchesDesired(
@@ -902,10 +904,10 @@ bool ResolveApoGlobalInstallJournalConflict(ApoGlobalInstallJournal* journal,
             L"冲突对象当前状态仍不匹配已记录的写前快照或事务目标。");
         return false;
     }
-    if (currentMatchesExpected && suffixIsApplied && suffixBegin !=
+    if (currentMatchesExpected && !suffixIsPlanned && suffixBegin !=
             journal->operations.end()) {
         SetError(errorMessage,
-            L"冲突对象已回到写前状态，但后续操作已完成；不能安全自动续装。");
+            L"冲突对象已回到写前状态，但后续操作已开始；不能安全自动续装。");
         return false;
     }
 
