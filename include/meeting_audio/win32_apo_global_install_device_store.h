@@ -32,6 +32,10 @@ bool CaptureApoGlobalInstallOperationSnapshot(
     ApoGlobalInstallOperationSnapshot* snapshot,
     std::wstring* errorMessage);
 
+bool PrepareApoDllFileAccessOperation(
+    ApoGlobalInstallJournalOperation* operation,
+    std::wstring* errorMessage);
+
 bool ApplyApoGlobalInstallOperationIfExpected(
     const ApoGlobalInstallJournalOperation& operation,
     const std::filesystem::path& sourceDllPath,

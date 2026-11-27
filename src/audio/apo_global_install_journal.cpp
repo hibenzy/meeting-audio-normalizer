@@ -347,6 +347,9 @@ bool SerializePayload(const ApoGlobalInstallJournal& journal,
         if (!writer.PutString(operation.expectedFileSha256)) return false;
         writer.PutU8(operation.desiredFileExists ? 1 : 0);
         if (!writer.PutString(operation.desiredFileSha256)) return false;
+        if (journal.schemaVersion >= 3 &&
+            (!writer.PutString(operation.expectedFileDaclSddl) ||
+                !writer.PutString(operation.desiredFileDaclSddl))) return false;
     }
     if (!writer.PutString(journal.lastError) ||
         writer.Bytes().size() > kMaxJournalSize) return false;
@@ -409,6 +412,11 @@ bool DeserializePayload(const std::uint8_t* payload, std::size_t size,
             !reader.GetString(&operation.desiredFileSha256)) {
             return false;
         }
+        if (decoded.schemaVersion >= 3 &&
+            (!reader.GetString(&operation.expectedFileDaclSddl) ||
+                !reader.GetString(&operation.desiredFileDaclSddl))) {
+            return false;
+        }
         operation.kind = static_cast<ApoGlobalInstallOperationKind>(kind);
         operation.state = static_cast<ApoGlobalInstallOperationState>(state);
         operation.expectedKeyExists = expectedKeyExists != 0;
@@ -428,6 +436,13 @@ bool MatchesExpected(const ApoGlobalInstallJournalOperation& operation,
         return operation.expectedKeyExists == current.keyExists &&
             SameValue(operation.expectedValue, current.registryValue);
     }
+    if (operation.kind == ApoGlobalInstallOperationKind::ApoDllFileAccess) {
+        return operation.expectedFileExists == current.fileExists &&
+            (!current.fileExists ||
+                (SameName(operation.expectedFileSha256, current.fileSha256) &&
+                    SameApoGlobalInstallFileDacl(
+                        operation.expectedFileDaclSddl, current.fileDaclSddl)));
+    }
     return operation.expectedFileExists == current.fileExists &&
         (!current.fileExists || SameName(operation.expectedFileSha256,
             current.fileSha256));
@@ -439,6 +454,13 @@ bool MatchesDesired(const ApoGlobalInstallJournalOperation& operation,
         return operation.desiredKeyExists == current.keyExists &&
             SameValue(operation.desiredValue, current.registryValue);
     }
+    if (operation.kind == ApoGlobalInstallOperationKind::ApoDllFileAccess) {
+        return operation.desiredFileExists == current.fileExists &&
+            (!current.fileExists ||
+                (SameName(operation.desiredFileSha256, current.fileSha256) &&
+                    SameApoGlobalInstallFileDacl(
+                        operation.desiredFileDaclSddl, current.fileDaclSddl)));
+    }
     return operation.desiredFileExists == current.fileExists &&
         (!current.fileExists || SameName(operation.desiredFileSha256,
             current.fileSha256));
@@ -446,13 +468,61 @@ bool MatchesDesired(const ApoGlobalInstallJournalOperation& operation,
 
 }  // namespace
 
+bool SameApoGlobalInstallFileDacl(std::wstring_view left,
+    std::wstring_view right) {
+    if (left == right) return true;
+    const auto leftDacl = left.find(L"D:");
+    const auto rightDacl = right.find(L"D:");
+    if (leftDacl == std::wstring_view::npos ||
+        rightDacl == std::wstring_view::npos ||
+        left.substr(0, leftDacl) != right.substr(0, rightDacl)) {
+        return false;
+    }
+    const auto leftAceList = left.find(L'(', leftDacl + 2);
+    const auto rightAceList = right.find(L'(', rightDacl + 2);
+    if (leftAceList == std::wstring_view::npos ||
+        rightAceList == std::wstring_view::npos ||
+        left.substr(leftAceList) != right.substr(rightAceList)) {
+        return false;
+    }
+    auto withoutAutoInherited = [](std::wstring_view flags, bool* valid) {
+        std::wstring result;
+        result.reserve(flags.size());
+        bool removed = false;
+        for (std::size_t index = 0; index < flags.size(); ++index) {
+            const bool autoInherited = index + 1 < flags.size() &&
+                (flags[index] == L'A' || flags[index] == L'a') &&
+                (flags[index + 1] == L'I' || flags[index + 1] == L'i');
+            if (autoInherited && !removed) {
+                ++index;
+                removed = true;
+                continue;
+            }
+            if (autoInherited) {
+                *valid = false;
+                return std::wstring{};
+            }
+            result.push_back(flags[index]);
+        }
+        return result;
+    };
+    bool leftFlagsValid = true;
+    bool rightFlagsValid = true;
+    const auto leftFlags = withoutAutoInherited(
+        left.substr(leftDacl + 2, leftAceList - leftDacl - 2), &leftFlagsValid);
+    const auto rightFlags = withoutAutoInherited(
+        right.substr(rightDacl + 2, rightAceList - rightDacl - 2), &rightFlagsValid);
+    return leftFlagsValid && rightFlagsValid && leftFlags == rightFlags;
+}
+
 bool ValidateApoGlobalInstallJournal(const ApoGlobalInstallJournal& journal,
     std::wstring* errorMessage) {
     if (errorMessage != nullptr) errorMessage->clear();
     const std::filesystem::path source(journal.sourceDllPath);
     const std::filesystem::path target(journal.targetDllPath);
     const std::wstring endpointSuffix = L"." + journal.endpointGuid;
-    if (journal.schemaVersion != 2 || journal.revision == 0 ||
+    if ((journal.schemaVersion != 2 && journal.schemaVersion != 3) ||
+        journal.revision == 0 ||
         !IsCanonicalGuid(journal.transactionId) ||
         (journal.isRestore && !IsCanonicalGuid(journal.relatedTransactionId)) ||
         (!journal.isRestore && !journal.relatedTransactionId.empty()) ||
@@ -486,10 +556,14 @@ bool ValidateApoGlobalInstallJournal(const ApoGlobalInstallJournal& journal,
         return false;
     }
     bool sawUnapplied = false;
+    bool sawConflict = false;
+    bool sawPlannedAfterConflict = false;
     for (const auto& operation : journal.operations) {
         const auto kindValue = static_cast<std::uint32_t>(operation.kind);
         const auto stateValue = static_cast<std::uint32_t>(operation.state);
-        if (kindValue > static_cast<std::uint32_t>(ApoGlobalInstallOperationKind::ApoDllFile) ||
+        if (kindValue > static_cast<std::uint32_t>(ApoGlobalInstallOperationKind::ApoDllFileAccess) ||
+            (journal.schemaVersion == 2 &&
+                operation.kind == ApoGlobalInstallOperationKind::ApoDllFileAccess) ||
             stateValue > static_cast<std::uint32_t>(ApoGlobalInstallOperationState::Conflict) ||
             !ValidString(operation.objectPath, false) ||
             !ValidString(operation.valueName) ||
@@ -516,11 +590,13 @@ bool ValidateApoGlobalInstallJournal(const ApoGlobalInstallJournal& journal,
                 (!operation.desiredKeyExists && operation.desiredValue.has_value()) ||
                 operation.expectedFileExists || operation.desiredFileExists ||
                 !operation.expectedFileSha256.empty() ||
-                !operation.desiredFileSha256.empty()) {
+                !operation.desiredFileSha256.empty() ||
+                !operation.expectedFileDaclSddl.empty() ||
+                !operation.desiredFileDaclSddl.empty()) {
                 SetError(errorMessage, L"事务日志中的注册表路径或状态超出允许范围。");
                 return false;
             }
-        } else {
+        } else if (operation.kind == ApoGlobalInstallOperationKind::ApoDllFile) {
             if (!SameName(operation.objectPath, journal.targetDllPath) ||
                 operation.expectedValue.has_value() || operation.desiredValue.has_value() ||
                 !operation.valueName.empty() ||
@@ -531,22 +607,65 @@ bool ValidateApoGlobalInstallJournal(const ApoGlobalInstallJournal& journal,
                     ? !IsSha256(operation.desiredFileSha256)
                     : !operation.desiredFileSha256.empty()) ||
                 (operation.desiredFileExists && !SameName(
-                    operation.desiredFileSha256, journal.dllSha256))) {
+                    operation.desiredFileSha256, journal.dllSha256)) ||
+                !operation.expectedFileDaclSddl.empty() ||
+                !operation.desiredFileDaclSddl.empty()) {
                 SetError(errorMessage, L"事务日志中的 APO DLL 文件操作身份无效。");
+                return false;
+            }
+        } else {
+            const bool daclPrepared = !operation.expectedFileDaclSddl.empty() &&
+                ValidString(operation.expectedFileDaclSddl, false) &&
+                ValidString(operation.desiredFileDaclSddl, false);
+            const bool daclPending = operation.expectedFileDaclSddl.empty() &&
+                operation.desiredFileDaclSddl.empty() &&
+                operation.state == ApoGlobalInstallOperationState::Planned;
+            if (journal.schemaVersion != 3 ||
+                !SameName(operation.objectPath, journal.targetDllPath) ||
+                operation.expectedValue.has_value() || operation.desiredValue.has_value() ||
+                !operation.valueName.empty() || !operation.expectedFileExists ||
+                !operation.desiredFileExists ||
+                !IsSha256(operation.expectedFileSha256) ||
+                !IsSha256(operation.desiredFileSha256) ||
+                !SameName(operation.expectedFileSha256, journal.dllSha256) ||
+                !SameName(operation.desiredFileSha256, journal.dllSha256) ||
+                (!daclPrepared && !daclPending) ||
+                operation.expectedFileDaclSddl.size() > kMaxStringLength ||
+                operation.desiredFileDaclSddl.size() > kMaxStringLength) {
+                SetError(errorMessage, L"事务日志中的 APO DLL 服务访问权限操作无效。");
                 return false;
             }
         }
         if (operation.state == ApoGlobalInstallOperationState::Conflict) {
-            if (journal.phase != ApoGlobalInstallJournalPhase::Conflict) {
-                SetError(errorMessage, L"事务日志冲突操作与事务阶段不一致。");
+            if (journal.phase != ApoGlobalInstallJournalPhase::Conflict ||
+                sawConflict || sawUnapplied) {
+                SetError(errorMessage,
+                    L"事务日志冲突操作必须是唯一的首个未完成操作。");
+                return false;
+            }
+            sawConflict = true;
+            sawUnapplied = true;
+        } else if (operation.state == ApoGlobalInstallOperationState::Applied) {
+            if (sawUnapplied && (!sawConflict || sawPlannedAfterConflict)) {
+                SetError(errorMessage,
+                    L"事务日志操作顺序无效：未完成操作之后存在已完成操作。");
+                return false;
+            }
+        } else {
+            if (sawConflict) {
+                if (operation.state != ApoGlobalInstallOperationState::Planned) {
+                    SetError(errorMessage,
+                        L"冲突操作之后只能保留已完成项或计划项。");
+                    return false;
+                }
+                sawPlannedAfterConflict = true;
+            } else if (operation.state ==
+                    ApoGlobalInstallOperationState::IntentDurable && sawUnapplied) {
+                SetError(errorMessage,
+                    L"事务日志只能为首个未完成操作保留持久化意图。");
                 return false;
             }
             sawUnapplied = true;
-        } else if (operation.state != ApoGlobalInstallOperationState::Applied) {
-            sawUnapplied = true;
-        } else if (sawUnapplied) {
-            SetError(errorMessage, L"事务日志操作顺序无效：未完成操作之后存在已完成操作。");
-            return false;
         }
     }
     return true;
@@ -729,10 +848,87 @@ bool MarkApoGlobalInstallJournalConflict(ApoGlobalInstallJournal* journal,
         }
         return false;
     }
-    journal->operations[operationIndex].state = ApoGlobalInstallOperationState::Conflict;
-    journal->phase = ApoGlobalInstallJournalPhase::Conflict;
-    journal->lastError = std::move(reason);
-    ++journal->revision;
+    ApoGlobalInstallJournal conflicted = *journal;
+    conflicted.operations[operationIndex].state =
+        ApoGlobalInstallOperationState::Conflict;
+    conflicted.phase = ApoGlobalInstallJournalPhase::Conflict;
+    conflicted.lastError = std::move(reason);
+    ++conflicted.revision;
+    if (!ValidateApoGlobalInstallJournal(conflicted, errorMessage)) return false;
+    *journal = std::move(conflicted);
+    return true;
+}
+
+bool ResolveApoGlobalInstallJournalConflict(ApoGlobalInstallJournal* journal,
+    std::size_t operationIndex,
+    const ApoGlobalInstallOperationSnapshot& current,
+    std::wstring* errorMessage) {
+    if (errorMessage != nullptr) errorMessage->clear();
+    if (journal == nullptr || !ValidateApoGlobalInstallJournal(*journal,
+            errorMessage) || operationIndex >= journal->operations.size()) {
+        if (errorMessage != nullptr && errorMessage->empty()) {
+            *errorMessage = L"传统 APO 冲突操作索引或事务日志无效。";
+        }
+        return false;
+    }
+    const auto suffixBegin = journal->operations.begin() +
+        static_cast<std::ptrdiff_t>(operationIndex + 1);
+    const bool suffixIsPlanned = std::all_of(suffixBegin,
+        journal->operations.end(), [](const auto& operation) {
+            return operation.state == ApoGlobalInstallOperationState::Planned;
+        });
+    const bool suffixIsApplied = std::all_of(suffixBegin,
+        journal->operations.end(), [](const auto& operation) {
+            return operation.state == ApoGlobalInstallOperationState::Applied;
+        });
+    if (journal->phase != ApoGlobalInstallJournalPhase::Conflict ||
+        journal->operations[operationIndex].state !=
+            ApoGlobalInstallOperationState::Conflict ||
+        std::any_of(journal->operations.begin(),
+            journal->operations.begin() + static_cast<std::ptrdiff_t>(operationIndex),
+            [](const auto& operation) {
+                return operation.state != ApoGlobalInstallOperationState::Applied;
+            }) || (!suffixIsPlanned && !suffixIsApplied)) {
+        SetError(errorMessage,
+            L"冲突恢复只允许处理首个冲突操作，后续操作必须全部已完成或全部计划中。");
+        return false;
+    }
+    const bool currentMatchesDesired = MatchesDesired(
+        journal->operations[operationIndex], current);
+    const bool currentMatchesExpected = MatchesExpected(
+        journal->operations[operationIndex], current);
+    if (!currentMatchesDesired && !currentMatchesExpected) {
+        SetError(errorMessage,
+            L"冲突对象当前状态仍不匹配已记录的写前快照或事务目标。");
+        return false;
+    }
+    if (currentMatchesExpected && suffixIsApplied && suffixBegin !=
+            journal->operations.end()) {
+        SetError(errorMessage,
+            L"冲突对象已回到写前状态，但后续操作已完成；不能安全自动续装。");
+        return false;
+    }
+
+    ApoGlobalInstallJournal resolved = *journal;
+    resolved.operations[operationIndex].state = currentMatchesDesired
+        ? ApoGlobalInstallOperationState::Applied
+        : ApoGlobalInstallOperationState::Planned;
+    resolved.phase = resolved.isRestore
+        ? ApoGlobalInstallJournalPhase::RestorePending
+        : ApoGlobalInstallJournalPhase::Applying;
+    resolved.lastError.clear();
+    const bool allApplied = std::all_of(resolved.operations.begin(),
+        resolved.operations.end(), [](const auto& operation) {
+            return operation.state == ApoGlobalInstallOperationState::Applied;
+        });
+    if (allApplied) {
+        resolved.phase = resolved.isRestore
+            ? ApoGlobalInstallJournalPhase::Restored
+            : ApoGlobalInstallJournalPhase::AppliedPendingValidation;
+    }
+    ++resolved.revision;
+    if (!ValidateApoGlobalInstallJournal(resolved, errorMessage)) return false;
+    *journal = std::move(resolved);
     return true;
 }
 

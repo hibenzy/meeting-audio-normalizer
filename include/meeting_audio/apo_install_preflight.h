@@ -130,6 +130,12 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
 bool ExtractApoEndpointEfxChain(const ApoEndpointFxSnapshot& snapshot,
     std::vector<std::wstring>* clsids);
 
+// Builds the unified EFX chain for the Windows 10 global APO path by merging
+// Composite EFX first, then any legacy EFX entry, without duplicates.
+bool BuildClassicGlobalApoEndpointEfxChain(
+    const ApoEndpointFxSnapshot& snapshot,
+    std::vector<std::wstring>* clsids);
+
 // Replaces exactly one componentized product APO reference with the legacy
 // global APO CLSID while preserving every other Composite EFX entry in order.
 // This migration is used only by the Windows 10 compatibility installer.

@@ -1,6 +1,6 @@
 # 会话音量到顶后的 APO 增益与播放设备选择
 
-**当前进度（2026-11-27，本机 `.100`）**　分支为 `codex/apo-device-gain-plan`。Debug/Release 构建、CTest 各 `22/22` 与 Release CLI self-test 均通过。R24 PnP 实验已按精确快照恢复，Realtek OEM 与 Equalizer APO 链仍在。当前 Realtek 端点 `{712BCB7A-9299-40E5-A8BC-CD6048F1AC57}` 的 FxProperties 实际值名以小写 GUID 保存；已修正 Windows 注册表值名大小写敏感比较，现用最新签名 Release 包通过只读预检并显示单设备 TEST_ONLY 确认框。确认框仍待人工点击：本次高完整性窗口的 CUA 输入未生效；因此还没有写端点/注册表、没有安装 APO，AudioDG、回调和实际增益均未验收。包目录 `build-vs-verify/local100-global-migration-r26-20261127/` 是本机临时制品。Win10 ClassicGlobal 路线仍只是本机受控实验，不代表跨设备或发布支持；`.14` 暂停，Win11 无实机验收。
+**当前进度（2026-11-27，本机 `.100`）**　分支为 `codex/apo-device-gain-plan`。Realtek ClassicGlobal 安装事务 `{2397BC5A-D8AD-40CC-B9B4-22C4D37BC411}` 已记录 20/20 项写入；最新只读审计中，端点 EFX、全局注册、受保护 DLL 摘要及 AudioDG 读取权限均与事务目标一致，Realtek OEM 与 Equalizer APO 仍在效果链。R11 受控 APO 运行探针通过 unity、`+6/-6 dB`、限幅、心跳超时回退和停止恢复，Windows 主音量未变。截图中的“已完成操作后存在未完成操作”是事务冲突状态验证器未接受“冲突项后仍有已应用操作”的日志状态；已修复冲突持久化和恢复门禁，Debug/Release 构建与 CTest 各 `22/22` 通过。R16 GUI 端到端验证仍为 INCONCLUSIVE：测试音在操作完成前到期，目标会话随之消失，不能据此判定控制器通过或失败。下一步是使用较长测试音重做 GUI E2E，并仅在该验证有必要时对当前事务做有证据的续办/恢复；不盲目重装。`.14` 暂停；其他 Win10 设备和 Win11 实机均未验收。
 
 **2026-11-25 历史观察（当前状态见 C2-9）。** 当天 `.100` WASAPI 只读枚举共 18 个 Render 端点，唯一 `ACTIVE` 端点为默认 Realtek；NVIDIA 目标 `{61E5A091-0D73-4344-A6D0-C2B3EDAF485A}` 为 `NOTPRESENT`。15:40 后置设备基线确认 Realtek P17 `{A89D1151-AD5E-4B47-B21C-34B1FE5AF14D}` 仍为活动默认输出，旧 R6 CLSID `{743DBBC0-7F11-4AC0-9D8E-77841AC10A01}` 已从 Composite EFX 链清除；当时预检报 `EFFECT_CHAIN_UNVERIFIED`，因为 Equalizer APO 的 legacy EFX 与 Realtek OEM Composite EFX 同时存在，处理顺序尚未验证。仅恢复了 Composite 值到同一 HDAUDIO 父设备保存的 OEM 基线 `{A29EB043-6CE2-4ee2-B38C-F58719E0D88F}`；Equalizer APO 的 `{EC1CC9CE-…}` EFX、`{EACD2258-…}` PreMix 和其它 FxProperties 均保留。该端点随后因父设备重枚举换为 C2-9 记录的新 GUID；当天独立后置基线 `build-vs-verify/local-100-baseline-20261125-r2-post-cleanup.json` SHA-256 `8D7E1CCF791C75A767D0BE1F345ECFE0E439E442C1704D6088BBFD35D44FD547`，清理材料见 `build-vs-verify/local100-realtek-r6-cleanup-20261125/`。
 
@@ -915,3 +915,19 @@ ctest --test-dir build-vs -C Release --output-on-failure
 **当前设备预检与停止点。** 最新 R26 只读预检成功，显示目标为活动默认 Realtek Audio `{712BCB7A-9299-40E5-A8BC-CD6048F1AC57}`，DLL 摘要和 TEST_ONLY 签名者与包一致；确认文本说明只写全局 APO 注册并修改所选端点 EFX，主音量、默认设备及其他端点保持不变。高完整性确认框已显示，但 CUA 点击和按键没有作用，因此没有选择“是”、没有生成新的全局安装事务、没有设备或注册表写入。不要把这一结果记录为安装成功。当前可继续的门禁是由用户在已显示的确认框点击“是”；安装后仍须独立核对写前日志、全局注册、Realtek/EAPO 效果链、AudioDG DLL/回调，再运行 Unity、`+6 dB`、限幅、停止回零与主音量不变探针。全部运行层通过后才执行精确恢复并判定本机闭环。
 
 **当前分层判定。** 值名根因定位：PASS；代码修复与 Debug/Release/CTest：PASS；TEST_ONLY 签名包：PASS；R26 只读设备预检：PASS；确认后写入/安装：WAITING_FOR_USER；AudioDG/回调、实际增益、GUI E2E 与精确恢复：NOT_RUN。`.14` 仍暂停，Win11 未实机测试。
+
+#### C2-17 执行记录：全局 APO 事务冲突日志顺序错误修复与 `.100` 运行状态核对（2026-11-27）
+
+**用户报告。** 本机 Realtek 端点 `{712BCB7A-9299-40E5-A8BC-CD6048F1AC57}` 弹出“全局 APO 事务检测到已完成值发生变化；事务日志操作顺序无效：未完成操作之后存在已完成操作”。这表示安装器发现已提交操作的当前状态与目标不同后，停止了后续写入；旧版冲突标记逻辑无法把实际执行顺序编码为合法日志。不能单凭此提示断定变化来自 Equalizer APO、驱动或其他外部程序。
+
+**根因与源码修复。** 安装事务支持按操作写入并持久化进度；若较早的 `Applied` 操作后来发生变化，管理器会将该项标记为 `Conflict`。旧日志校验器只允许 `Applied` 前缀后接尚未执行的后缀，因此“`Applied` 前缀、一个 `Conflict`、后续已 `Applied` 项”的真实状态在保存时被错误拒绝，产生截图中的顺序错误。现在日志校验允许唯一冲突位于已完成前缀之后，并明确限定后缀必须全为 `Applied` 或全为 `Planned`；混合状态、多个冲突及不安全的中间状态仍拒绝。冲突标记先在副本上更新并验证，再整体提交，避免留下半修改内存状态。续办前重新读取冲突对象：状态必须精确匹配记录的写前值或目标值；若后续操作已经应用而冲突对象仍是写前值，则拒绝自动续办，避免重复或倒序写入；若对象已是目标值，可清除冲突后继续。管理器现在检查冲突标记与日志保存是否成功，并报告事务、操作号和值路径；遇到状态不一致即停止，不覆盖当前系统值。
+
+**回归与构建。** 新增覆盖：较早操作已应用、后续操作也已应用时将较早项写为 Conflict；持久化后读回；在不匹配的写前值下拒绝恢复；目标值已在系统上的情况下安全解除冲突。Visual Studio x64 Debug/Release 构建均成功，CTest Debug/Release 各 `22/22` 通过；此前 R11 受控 APO 运行探针通过 unity、`+6 dB`、`-6 dB`、限幅、心跳超时 fail-safe、停止恢复至 unity，Windows 主音量保持不变。此探针覆盖 APO 核心运行行为，不等于主 GUI 全流程已验收。
+
+**本机 `.100` 只读审计。** 受保护目录中最新安装事务 `{2397BC5A-D8AD-40CC-B9B4-22C4D37BC411}` 为 `AppliedPendingValidation`，20 项全部为 `Applied`，日志校验通过；关联端点仍为上述 GUID。端点 EFX 当前顺序包含 Realtek OEM `{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}`、Equalizer APO `{EC1CC9CE-FAED-4822-828A-82A81A6F018F}`、Meeting Audio Normalizer ClassicGlobal `{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}`。受保护 DLL 当前 SHA-256 `DA7134CCCEBF0987F1B2D623610FDCE4710D0AD88131F4D75352530F2CB75EDE` 与事务目标一致；只读 ACL 归一化比较也与事务目标一致。审计时未发现最新事务其他注册表项偏差。历史安装/恢复日志另有记录，不能混作当前事务。因截图未携带当时的对象路径和值快照，无法从事后回读证明是哪一个对象在弹窗时变化；当前所有 20 项匹配也不能追溯排除瞬态差异。
+
+**GUI 端到端结果。** R16 临时 GUI 使用隔离副本和独立设置。自动交互期间 45 秒测试音到期，GUI 回到等待目标应用，目标会话消失；因此自动 APO 增益与 GUI 的联动为 **INCONCLUSIVE**，既不是通过也不是产品失败。原用户设置 SHA-256 未变化，AudioEndpointBuilder 和 Audiosrv 均运行。`.14` 未操作。
+
+**下一步。** 先以时长大于 100 秒的受控测试音重跑隔离 GUI E2E，减少长时间 UI 操作间隔；记录开始/停止、会话音量、APO 增益、回调和主音量。若当前事务仍需验证或恢复，先运行只读事务与端点审计并保留操作号、对象路径、写前/目标/当前值，再按日志的明确状态机续办或恢复；若冲突再次出现，使用本次增强后的错误详情定位首个偏差，不重复安装、不盲目回滚。GUI 与恢复闭环通过后，仍需在第二种 Win10 设备验证驱动/端点差异；Win11 仅可保持静态兼容判断，直到有实机。
+
+**当前分层判定。** 冲突日志状态机修复与 Debug/Release/CTest：PASS；`.100` 全局事务结构与当前只读回读：PASS；R11 APO 核心运行探针：PASS；R16 GUI E2E：INCONCLUSIVE；本机端点完整恢复闭环：待有证据地执行/核验；其他 Win10 设备与 Win11 实机：NOT_RUN。此记录不扩大支持范围，也不声称发布签名或跨设备兼容已通过。

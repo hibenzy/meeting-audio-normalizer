@@ -4,7 +4,9 @@
 #include "meeting_audio/win32_apo_driver_package.h"
 
 #include <Windows.h>
+#include <aclapi.h>
 #include <audioenginebaseapo.h>
+#include <sddl.h>
 #include <softpub.h>
 #include <wincrypt.h>
 #include <wintrust.h>
@@ -105,6 +107,13 @@ bool OperationMatchesExpected(const ApoGlobalInstallJournalOperation& operation,
                 operation.expectedValue->type == current.registryValue->type &&
                 operation.expectedValue->data == current.registryValue->data);
     }
+    if (operation.kind == ApoGlobalInstallOperationKind::ApoDllFileAccess) {
+        return operation.expectedFileExists == current.fileExists &&
+            (!current.fileExists ||
+                (SameName(operation.expectedFileSha256, current.fileSha256) &&
+                    SameApoGlobalInstallFileDacl(
+                        operation.expectedFileDaclSddl, current.fileDaclSddl)));
+    }
     return operation.expectedFileExists == current.fileExists &&
         (!current.fileExists || SameName(operation.expectedFileSha256,
             current.fileSha256));
@@ -121,6 +130,13 @@ bool OperationMatchesDesired(const ApoGlobalInstallJournalOperation& operation,
             (SameName(operation.desiredValue->name, current.registryValue->name) &&
                 operation.desiredValue->type == current.registryValue->type &&
                 operation.desiredValue->data == current.registryValue->data);
+    }
+    if (operation.kind == ApoGlobalInstallOperationKind::ApoDllFileAccess) {
+        return operation.desiredFileExists == current.fileExists &&
+            (!current.fileExists ||
+                (SameName(operation.desiredFileSha256, current.fileSha256) &&
+                    SameApoGlobalInstallFileDacl(
+                        operation.desiredFileDaclSddl, current.fileDaclSddl)));
     }
     return operation.desiredFileExists == current.fileExists &&
         (!current.fileExists || SameName(operation.desiredFileSha256,
@@ -218,8 +234,191 @@ bool CaptureFile(const ApoGlobalInstallJournalOperation& operation,
             &snapshot->fileSha256, errorMessage)) {
         return false;
     }
+    PSECURITY_DESCRIPTOR securityDescriptor = nullptr;
+    PACL dacl = nullptr;
+    const DWORD securityStatus = GetNamedSecurityInfoW(
+        const_cast<LPWSTR>(operation.objectPath.c_str()), SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr,
+        &securityDescriptor);
+    if (securityStatus != ERROR_SUCCESS || securityDescriptor == nullptr) {
+        if (securityDescriptor != nullptr) LocalFree(securityDescriptor);
+        SetError(errorMessage, L"无法读取 APO DLL 的访问控制列表: " +
+            std::to_wstring(securityStatus));
+        return false;
+    }
+    LPWSTR daclSddl = nullptr;
+    const BOOL converted = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        securityDescriptor, SDDL_REVISION_1, DACL_SECURITY_INFORMATION,
+        &daclSddl, nullptr);
+    LocalFree(securityDescriptor);
+    if (!converted || daclSddl == nullptr) {
+        if (daclSddl != nullptr) LocalFree(daclSddl);
+        SetError(errorMessage, L"无法序列化 APO DLL 的访问控制列表: " +
+            std::to_wstring(GetLastError()));
+        return false;
+    }
+    snapshot->fileDaclSddl = daclSddl;
+    LocalFree(daclSddl);
     snapshot->fileExists = true;
     return true;
+}
+
+bool AddLocalServiceReadExecute(const std::wstring& currentDaclSddl,
+    std::wstring* desiredDaclSddl, std::wstring* errorMessage) {
+    if (desiredDaclSddl == nullptr) {
+        SetError(errorMessage, L"APO DLL 访问权限输出为空。");
+        return false;
+    }
+    PSECURITY_DESCRIPTOR currentDescriptor = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            currentDaclSddl.c_str(), SDDL_REVISION_1,
+            &currentDescriptor, nullptr) || currentDescriptor == nullptr) {
+        SetError(errorMessage, L"APO DLL 当前访问控制列表格式无效: " +
+            std::to_wstring(GetLastError()));
+        return false;
+    }
+    PACL currentDacl = nullptr;
+    BOOL daclPresent = FALSE;
+    BOOL daclDefaulted = FALSE;
+    if (!GetSecurityDescriptorDacl(currentDescriptor, &daclPresent,
+            &currentDacl, &daclDefaulted) || !daclPresent) {
+        LocalFree(currentDescriptor);
+        SetError(errorMessage, L"APO DLL 当前访问控制列表缺失。");
+        return false;
+    }
+
+    SID_IDENTIFIER_AUTHORITY authority = SECURITY_NT_AUTHORITY;
+    PSID localServiceSid = nullptr;
+    if (!AllocateAndInitializeSid(&authority, 1, SECURITY_LOCAL_SERVICE_RID,
+            0, 0, 0, 0, 0, 0, 0, &localServiceSid)) {
+        LocalFree(currentDescriptor);
+        SetError(errorMessage, L"无法构造 LocalService 安全标识: " +
+            std::to_wstring(GetLastError()));
+        return false;
+    }
+
+    EXPLICIT_ACCESSW access{};
+    access.grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+    access.grfAccessMode = GRANT_ACCESS;
+    access.grfInheritance = NO_INHERITANCE;
+    access.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    access.Trustee.TrusteeType = TRUSTEE_IS_USER;
+    access.Trustee.ptstrName = static_cast<LPWSTR>(localServiceSid);
+    PACL desiredDacl = nullptr;
+    const DWORD aclStatus = SetEntriesInAclW(1, &access, currentDacl,
+        &desiredDacl);
+    FreeSid(localServiceSid);
+    if (aclStatus != ERROR_SUCCESS || desiredDacl == nullptr) {
+        LocalFree(currentDescriptor);
+        if (desiredDacl != nullptr) LocalFree(desiredDacl);
+        SetError(errorMessage, L"无法为 AudioDG 配置 APO DLL 只读执行权限: " +
+            std::to_wstring(aclStatus));
+        return false;
+    }
+
+    SECURITY_DESCRIPTOR desiredDescriptor{};
+    if (!InitializeSecurityDescriptor(&desiredDescriptor,
+            SECURITY_DESCRIPTOR_REVISION) ||
+        !SetSecurityDescriptorDacl(&desiredDescriptor, TRUE, desiredDacl,
+            FALSE)) {
+        LocalFree(desiredDacl);
+        LocalFree(currentDescriptor);
+        SetError(errorMessage, L"无法构造 APO DLL 访问控制列表。");
+        return false;
+    }
+    SECURITY_DESCRIPTOR_CONTROL currentControl = 0;
+    DWORD revision = 0;
+    constexpr SECURITY_DESCRIPTOR_CONTROL daclControlMask =
+        SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED |
+        SE_DACL_AUTO_INHERIT_REQ;
+    if (!GetSecurityDescriptorControl(currentDescriptor, &currentControl,
+            &revision) || !SetSecurityDescriptorControl(&desiredDescriptor,
+            daclControlMask, currentControl & daclControlMask)) {
+        LocalFree(desiredDacl);
+        LocalFree(currentDescriptor);
+        SetError(errorMessage, L"无法保留 APO DLL 原访问控制继承状态。");
+        return false;
+    }
+    LPWSTR output = nullptr;
+    const BOOL converted = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        &desiredDescriptor, SDDL_REVISION_1, DACL_SECURITY_INFORMATION,
+        &output, nullptr);
+    LocalFree(desiredDacl);
+    LocalFree(currentDescriptor);
+    if (!converted || output == nullptr) {
+        if (output != nullptr) LocalFree(output);
+        SetError(errorMessage, L"无法序列化 AudioDG APO DLL 访问权限: " +
+            std::to_wstring(GetLastError()));
+        return false;
+    }
+    *desiredDaclSddl = output;
+    LocalFree(output);
+    return true;
+}
+
+bool SetFileDacl(const std::wstring& path, const std::wstring& daclSddl,
+    std::wstring* errorMessage) {
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            daclSddl.c_str(), SDDL_REVISION_1, &descriptor, nullptr) ||
+        descriptor == nullptr) {
+        SetError(errorMessage, L"事务中的 APO DLL 访问权限格式无效: " +
+            std::to_wstring(GetLastError()));
+        return false;
+    }
+    PACL dacl = nullptr;
+    BOOL daclPresent = FALSE;
+    BOOL daclDefaulted = FALSE;
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    const bool descriptorValid =
+        GetSecurityDescriptorDacl(descriptor, &daclPresent, &dacl,
+            &daclDefaulted) && daclPresent &&
+        GetSecurityDescriptorControl(descriptor, &control, &revision);
+    if (!descriptorValid) {
+        LocalFree(descriptor);
+        SetError(errorMessage, L"事务中的 APO DLL 访问权限缺少有效 DACL。");
+        return false;
+    }
+    SECURITY_INFORMATION securityInformation = DACL_SECURITY_INFORMATION;
+    securityInformation |= (control & SE_DACL_PROTECTED) != 0
+        ? PROTECTED_DACL_SECURITY_INFORMATION
+        : UNPROTECTED_DACL_SECURITY_INFORMATION;
+    const DWORD status = SetNamedSecurityInfoW(
+        const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT, securityInformation,
+        nullptr, nullptr, dacl, nullptr);
+    LocalFree(descriptor);
+    if (status != ERROR_SUCCESS) {
+        SetError(errorMessage, L"写入 APO DLL 访问权限失败: " +
+            std::to_wstring(status));
+        return false;
+    }
+    return true;
+}
+
+bool ApplyFileAccessOperation(
+    const ApoGlobalInstallJournalOperation& operation,
+    std::wstring* errorMessage) {
+    ApoGlobalInstallOperationSnapshot current;
+    if (!CaptureFile(operation, &current, errorMessage) ||
+        !current.fileExists ||
+        !SameName(current.fileSha256, operation.desiredFileSha256)) {
+        if (errorMessage != nullptr && errorMessage->empty()) {
+            *errorMessage = L"APO DLL 文件在访问权限写入前发生变化，拒绝修改 ACL。";
+        }
+        return false;
+    }
+    if (SameApoGlobalInstallFileDacl(current.fileDaclSddl,
+            operation.desiredFileDaclSddl)) return true;
+    if (!SetFileDacl(operation.objectPath, operation.desiredFileDaclSddl,
+            errorMessage)) {
+        return false;
+    }
+    ApoGlobalInstallOperationSnapshot after;
+    return CaptureFile(operation, &after, errorMessage) && after.fileExists &&
+        SameName(after.fileSha256, operation.desiredFileSha256) &&
+        SameApoGlobalInstallFileDacl(after.fileDaclSddl,
+            operation.desiredFileDaclSddl);
 }
 
 bool SetRegistryValue(const ApoGlobalInstallJournalOperation& operation,
@@ -643,6 +842,36 @@ bool CaptureApoGlobalInstallOperationSnapshot(
     return CaptureFile(operation, snapshot, errorMessage);
 }
 
+bool PrepareApoDllFileAccessOperation(
+    ApoGlobalInstallJournalOperation* operation,
+    std::wstring* errorMessage) {
+    if (errorMessage != nullptr) errorMessage->clear();
+    if (operation == nullptr ||
+        operation->kind != ApoGlobalInstallOperationKind::ApoDllFileAccess ||
+        !operation->expectedFileExists || !operation->desiredFileExists ||
+        !SameName(operation->expectedFileSha256,
+            operation->desiredFileSha256)) {
+        SetError(errorMessage, L"APO DLL 服务访问权限操作字段无效。");
+        return false;
+    }
+    ApoGlobalInstallOperationSnapshot current;
+    if (!CaptureFile(*operation, &current, errorMessage) ||
+        !current.fileExists ||
+        !SameName(current.fileSha256, operation->desiredFileSha256)) {
+        if (errorMessage != nullptr && errorMessage->empty()) {
+            *errorMessage = L"APO DLL 文件缺失或摘要已变化，不能准备 AudioDG 访问权限。";
+        }
+        return false;
+    }
+    operation->expectedFileDaclSddl = current.fileDaclSddl;
+    if (!AddLocalServiceReadExecute(current.fileDaclSddl,
+            &operation->desiredFileDaclSddl, errorMessage)) {
+        operation->expectedFileDaclSddl.clear();
+        return false;
+    }
+    return true;
+}
+
 bool ApplyApoGlobalInstallOperationIfExpected(
     const ApoGlobalInstallJournalOperation& operation,
     const std::filesystem::path& sourceDllPath,
@@ -661,9 +890,14 @@ bool ApplyApoGlobalInstallOperationIfExpected(
         return false;
     }
     if (OperationMatchesDesired(operation, current)) return true;
-    const bool applied = operation.kind == ApoGlobalInstallOperationKind::RegistryValue
-        ? SetRegistryValue(operation, errorMessage)
-        : ApplyFileOperation(operation, sourceDllPath, errorMessage);
+    bool applied = false;
+    if (operation.kind == ApoGlobalInstallOperationKind::RegistryValue) {
+        applied = SetRegistryValue(operation, errorMessage);
+    } else if (operation.kind == ApoGlobalInstallOperationKind::ApoDllFile) {
+        applied = ApplyFileOperation(operation, sourceDllPath, errorMessage);
+    } else {
+        applied = ApplyFileAccessOperation(operation, errorMessage);
+    }
     if (!applied) return false;
     ApoGlobalInstallOperationSnapshot after;
     if (!CaptureApoGlobalInstallOperationSnapshot(operation, &after, errorMessage) ||

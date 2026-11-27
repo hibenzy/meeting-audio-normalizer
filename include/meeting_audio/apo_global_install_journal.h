@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace meeting_audio {
@@ -22,6 +23,7 @@ enum class ApoGlobalInstallJournalPhase : std::uint32_t {
 enum class ApoGlobalInstallOperationKind : std::uint32_t {
     RegistryValue = 0,
     ApoDllFile = 1,
+    ApoDllFileAccess = 2,
 };
 
 enum class ApoGlobalInstallOperationState : std::uint32_t {
@@ -46,10 +48,12 @@ struct ApoGlobalInstallJournalOperation {
     std::wstring expectedFileSha256;
     bool desiredFileExists = false;
     std::wstring desiredFileSha256;
+    std::wstring expectedFileDaclSddl;
+    std::wstring desiredFileDaclSddl;
 };
 
 struct ApoGlobalInstallJournal {
-    std::uint32_t schemaVersion = 2;
+    std::uint32_t schemaVersion = 3;
     std::uint64_t revision = 1;
     std::wstring transactionId;
     std::wstring relatedTransactionId;
@@ -76,6 +80,7 @@ struct ApoGlobalInstallOperationSnapshot {
     std::optional<ApoFxRegistryValue> registryValue;
     bool fileExists = false;
     std::wstring fileSha256;
+    std::wstring fileDaclSddl;
 };
 
 enum class ApoGlobalInstallRecoveryAction {
@@ -93,6 +98,10 @@ struct ApoGlobalInstallRecoveryPlan {
         ApoGlobalInstallRecoveryAction::InvalidJournal;
     std::wstring reason;
 };
+
+bool SameApoGlobalInstallFileDacl(
+    std::wstring_view left,
+    std::wstring_view right);
 
 bool ValidateApoGlobalInstallJournal(
     const ApoGlobalInstallJournal& journal,
@@ -127,6 +136,12 @@ bool MarkApoGlobalInstallJournalConflict(
     ApoGlobalInstallJournal* journal,
     std::size_t operationIndex,
     std::wstring reason,
+    std::wstring* errorMessage = nullptr);
+
+bool ResolveApoGlobalInstallJournalConflict(
+    ApoGlobalInstallJournal* journal,
+    std::size_t operationIndex,
+    const ApoGlobalInstallOperationSnapshot& current,
     std::wstring* errorMessage = nullptr);
 
 bool SaveApoGlobalInstallJournal(

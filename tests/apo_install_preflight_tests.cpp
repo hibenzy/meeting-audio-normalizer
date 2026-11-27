@@ -74,6 +74,7 @@ int main() {
     using meeting_audio::CanInstallApoEndpoint;
     using meeting_audio::CanSelectApoEndpointForGain;
     using meeting_audio::ExtractApoEndpointEfxChain;
+    using meeting_audio::BuildClassicGlobalApoEndpointEfxChain;
     using meeting_audio::BuildClassicGlobalApoMigrationChain;
     using meeting_audio::IsApoInstallParentHardwareIdSupported;
     using meeting_audio::IsApoEndpointSelectionChangeAllowed;
@@ -557,6 +558,29 @@ int main() {
         ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended,
         "a composite endpoint EFX list can be extended while standard stream or mode slots remain unchanged");
 
+    snapshot = EmptySnapshot();
+    snapshot.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,
+        {L"{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}",
+         L"{11111111-2222-3333-4444-555555555555}"}));
+    snapshot.values.push_back(MakeStringValue(kLegacyEfx, REG_SZ,
+        {L"{EC1CC9CE-FAED-4822-828A-82A81A6F018F}"}));
+    failures += !Expect(BuildClassicGlobalApoEndpointEfxChain(
+            snapshot, &extractedEfxChain) &&
+        extractedEfxChain == std::vector<std::wstring>{
+            L"{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}",
+            L"{11111111-2222-3333-4444-555555555555}",
+            L"{EC1CC9CE-FAED-4822-828A-82A81A6F018F}"},
+        "coexisting legacy EFX is merged after the ordered composite EFX chain");
+
+    snapshot.values.back() = MakeStringValue(kLegacyEfx, REG_SZ,
+        {L"{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}"});
+    failures += !Expect(BuildClassicGlobalApoEndpointEfxChain(
+            snapshot, &extractedEfxChain) &&
+        extractedEfxChain.size() == 2 &&
+        extractedEfxChain[0] == L"{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}" &&
+        extractedEfxChain[1] == L"{11111111-2222-3333-4444-555555555555}",
+        "duplicate CLSIDs across legacy and composite EFX slots are included only once");
+
     const std::vector<std::wstring> componentizedEfxChain{
         L"{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}",
         L"{5942E524-E2ED-4EAB-A5B7-9B2587240838}"};
@@ -575,6 +599,17 @@ int main() {
             std::span<const std::wstring>{componentizedEfxChain.data(), 1},
             &classicGlobalEfxChain),
         "Win10 global migration rejects missing or duplicate componentized product references");
+    const std::vector<std::wstring> mixedLegacyCompositeChain{
+        L"{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}",
+        L"{5942E524-E2ED-4EAB-A5B7-9B2587240838}",
+        L"{EC1CC9CE-FAED-4822-828A-82A81A6F018F}"};
+    failures += !Expect(BuildClassicGlobalApoMigrationChain(
+            mixedLegacyCompositeChain, &classicGlobalEfxChain) &&
+        classicGlobalEfxChain == std::vector<std::wstring>{
+            L"{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}",
+            L"{EC1CC9CE-FAED-4822-828A-82A81A6F018F}",
+            L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}"},
+        "componentized APO migration preserves the legacy EFX entry and places product gain last");
     const std::vector<std::wstring> mixedProductChain{
         componentizedEfxChain[1], L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}"};
     failures += !Expect(!BuildClassicGlobalApoMigrationChain(

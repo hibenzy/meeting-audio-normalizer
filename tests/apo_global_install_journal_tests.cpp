@@ -1,5 +1,6 @@
 #include "meeting_audio/apo_global_install_journal.h"
 #include "meeting_audio/win32_apo_global_install_device_store.h"
+#include "meeting_audio/win32_apo_driver_package.h"
 
 #include <Windows.h>
 
@@ -186,6 +187,304 @@ int main(int argc, char** argv) {
     failures += !Expect(PlanApoGlobalInstallJournalRecovery(
             journal, 0, externalFile).action == ApoGlobalInstallRecoveryAction::Conflict,
         "an unexpected installed file hash is a conflict");
+
+    auto accessJournal = MakeJournal();
+    accessJournal.operations.clear();
+    ApoGlobalInstallJournalOperation fileAccess;
+    fileAccess.kind = ApoGlobalInstallOperationKind::ApoDllFileAccess;
+    fileAccess.objectPath = accessJournal.targetDllPath;
+    fileAccess.expectedFileExists = true;
+    fileAccess.expectedFileSha256 = accessJournal.dllSha256;
+    fileAccess.desiredFileExists = true;
+    fileAccess.desiredFileSha256 = accessJournal.dllSha256;
+    fileAccess.expectedFileDaclSddl = L"D:(A;;FA;;;SY)(A;;FA;;;BA)";
+    fileAccess.desiredFileDaclSddl =
+        L"D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;LS)";
+    accessJournal.operations.push_back(fileAccess);
+    failures += !Expect(ValidateApoGlobalInstallJournal(accessJournal, &error),
+        "AudioDG file-access operation validates with exact before and after DACL snapshots");
+    ApoGlobalInstallOperationSnapshot beforeFileAccess;
+    beforeFileAccess.fileExists = true;
+    beforeFileAccess.fileSha256 = accessJournal.dllSha256;
+    beforeFileAccess.fileDaclSddl = fileAccess.expectedFileDaclSddl;
+    failures += !Expect(PlanApoGlobalInstallJournalRecovery(
+            accessJournal, 0, beforeFileAccess).action ==
+                ApoGlobalInstallRecoveryAction::Execute,
+        "AudioDG access operation executes only from the recorded DLL hash and DACL");
+    failures += !Expect(BeginApoGlobalInstallJournalOperation(
+            &accessJournal, 0, &error),
+        "AudioDG access intent is durable before changing the DLL DACL");
+    ApoGlobalInstallOperationSnapshot afterFileAccess = beforeFileAccess;
+    afterFileAccess.fileDaclSddl = fileAccess.desiredFileDaclSddl;
+    failures += !Expect(PlanApoGlobalInstallJournalRecovery(
+            accessJournal, 0, afterFileAccess).action ==
+                ApoGlobalInstallRecoveryAction::RecordAppliedAfterCrash,
+        "AudioDG access operation can recover after an ACL write and exact readback");
+
+    const std::wstring desiredRuntimeDacl =
+        L"D:(A;;0x1200a9;;;LS)(A;ID;FA;;;SY)(A;ID;FA;;;BA)";
+    const std::wstring normalizedRuntimeDacl =
+        L"D:AI(A;;0x1200a9;;;LS)(A;ID;FA;;;SY)(A;ID;FA;;;BA)";
+    failures += !Expect(SameApoGlobalInstallFileDacl(
+            desiredRuntimeDacl, normalizedRuntimeDacl),
+        "DACL comparison accepts only Windows-added auto-inherited metadata");
+    failures += !Expect(!SameApoGlobalInstallFileDacl(
+            desiredRuntimeDacl,
+            L"D:PAI(A;;0x1200a9;;;LS)(A;ID;FA;;;SY)(A;ID;FA;;;BA)"),
+        "DACL comparison still requires the original protected state");
+    failures += !Expect(!SameApoGlobalInstallFileDacl(
+            desiredRuntimeDacl,
+            L"D:AI(A;;FA;;;WD)(A;;0x1200a9;;;LS)(A;ID;FA;;;SY)(A;ID;FA;;;BA)"),
+        "DACL comparison rejects any unexpected ACE");
+
+    auto interruptedAccessJournal = MakeJournal();
+    interruptedAccessJournal.operations.clear();
+    interruptedAccessJournal.phase = ApoGlobalInstallJournalPhase::Conflict;
+    interruptedAccessJournal.lastError = L"test conflict";
+    auto interruptedAccess = fileAccess;
+    interruptedAccess.expectedFileDaclSddl =
+        L"D:(A;ID;FA;;;SY)(A;ID;FA;;;BA)";
+    interruptedAccess.desiredFileDaclSddl = desiredRuntimeDacl;
+    interruptedAccess.state = ApoGlobalInstallOperationState::Conflict;
+    interruptedAccessJournal.operations.push_back(interruptedAccess);
+    ApoGlobalInstallOperationSnapshot normalizedDesired = beforeFileAccess;
+    normalizedDesired.fileDaclSddl = normalizedRuntimeDacl;
+    failures += !Expect(ResolveApoGlobalInstallJournalConflict(
+            &interruptedAccessJournal, 0, normalizedDesired, &error) &&
+            interruptedAccessJournal.phase ==
+                ApoGlobalInstallJournalPhase::AppliedPendingValidation &&
+            interruptedAccessJournal.operations[0].state ==
+                ApoGlobalInstallOperationState::Applied &&
+            interruptedAccessJournal.lastError.empty(),
+        "conflict recovery records an ACL already at the normalized target");
+
+    auto retryAccessJournal = MakeJournal();
+    retryAccessJournal.operations.clear();
+    retryAccessJournal.phase = ApoGlobalInstallJournalPhase::Conflict;
+    retryAccessJournal.lastError = L"test conflict";
+    interruptedAccess.state = ApoGlobalInstallOperationState::Conflict;
+    retryAccessJournal.operations.push_back(interruptedAccess);
+    auto originalExpected = beforeFileAccess;
+    originalExpected.fileDaclSddl = interruptedAccess.expectedFileDaclSddl;
+    failures += !Expect(ResolveApoGlobalInstallJournalConflict(
+            &retryAccessJournal, 0, originalExpected, &error) &&
+            retryAccessJournal.phase == ApoGlobalInstallJournalPhase::Applying &&
+            retryAccessJournal.operations[0].state ==
+                ApoGlobalInstallOperationState::Planned,
+        "conflict recovery retries only after an exact expected-state match");
+
+    auto unresolvedAccessJournal = MakeJournal();
+    unresolvedAccessJournal.operations.clear();
+    unresolvedAccessJournal.phase = ApoGlobalInstallJournalPhase::Conflict;
+    unresolvedAccessJournal.lastError = L"test conflict";
+    unresolvedAccessJournal.operations.push_back(interruptedAccess);
+    const auto unresolvedRevision = unresolvedAccessJournal.revision;
+    auto unexpectedDacl = normalizedDesired;
+    unexpectedDacl.fileDaclSddl =
+        L"D:AI(A;;FA;;;WD)(A;;0x1200a9;;;LS)(A;ID;FA;;;SY)(A;ID;FA;;;BA)";
+    failures += !Expect(!ResolveApoGlobalInstallJournalConflict(
+            &unresolvedAccessJournal, 0, unexpectedDacl, &error) &&
+            unresolvedAccessJournal.phase == ApoGlobalInstallJournalPhase::Conflict &&
+            unresolvedAccessJournal.operations[0].state ==
+                ApoGlobalInstallOperationState::Conflict &&
+            unresolvedAccessJournal.revision == unresolvedRevision,
+        "unrecognized external ACL changes remain blocked without journal mutation");
+
+    auto completedConflictJournal = MakeJournal();
+    for (auto& operation : completedConflictJournal.operations) {
+        operation.state = ApoGlobalInstallOperationState::Applied;
+    }
+    completedConflictJournal.phase =
+        ApoGlobalInstallJournalPhase::AppliedPendingValidation;
+    const std::wstring completedConflictPath = MakeTempPath(
+        completedConflictJournal.transactionId + L".completed-conflict");
+    failures += !Expect(SaveApoGlobalInstallJournal(
+            completedConflictPath, completedConflictJournal, &error),
+        "fully applied journal is saved before simulating an external change");
+    failures += !Expect(MarkApoGlobalInstallJournalConflict(
+            &completedConflictJournal, 0,
+            L"test external change to a previously completed operation", &error) &&
+            ValidateApoGlobalInstallJournal(completedConflictJournal, &error) &&
+            completedConflictJournal.operations[0].state ==
+                ApoGlobalInstallOperationState::Conflict &&
+            completedConflictJournal.operations[1].state ==
+                ApoGlobalInstallOperationState::Applied &&
+            SaveApoGlobalInstallJournal(
+                completedConflictPath, completedConflictJournal, &error),
+        "external changes to an applied operation persist conflict state with the completed suffix");
+    ApoGlobalInstallJournal loadedCompletedConflict;
+    failures += !Expect(LoadApoGlobalInstallJournal(completedConflictPath,
+            &loadedCompletedConflict, &error) &&
+            loadedCompletedConflict.phase == ApoGlobalInstallJournalPhase::Conflict &&
+            loadedCompletedConflict.operations[0].state ==
+                ApoGlobalInstallOperationState::Conflict &&
+            loadedCompletedConflict.operations[1].state ==
+                ApoGlobalInstallOperationState::Applied,
+        "completed-operation conflict round-trips through the protected journal format");
+
+    const auto completedConflictRevision =
+        completedConflictJournal.revision;
+    ApoGlobalInstallOperationSnapshot originalFileState;
+    failures += !Expect(!ResolveApoGlobalInstallJournalConflict(
+            &completedConflictJournal, 0, originalFileState, &error) &&
+            completedConflictJournal.phase == ApoGlobalInstallJournalPhase::Conflict &&
+            completedConflictJournal.operations[0].state ==
+                ApoGlobalInstallOperationState::Conflict &&
+            completedConflictJournal.revision == completedConflictRevision,
+        "an externally reverted operation is not resumed ahead of an already-applied suffix");
+    ApoGlobalInstallOperationSnapshot desiredFileState;
+    desiredFileState.fileExists = true;
+    desiredFileState.fileSha256 = completedConflictJournal.dllSha256;
+    failures += !Expect(ResolveApoGlobalInstallJournalConflict(
+            &completedConflictJournal, 0, desiredFileState, &error) &&
+            completedConflictJournal.phase ==
+                ApoGlobalInstallJournalPhase::AppliedPendingValidation &&
+            std::all_of(completedConflictJournal.operations.begin(),
+                completedConflictJournal.operations.end(), [](const auto& operation) {
+                    return operation.state == ApoGlobalInstallOperationState::Applied;
+                }),
+        "a completed-operation conflict clears when the exact installed target is already present");
+    DeleteFileW(completedConflictPath.c_str());
+    DeleteFileW((completedConflictPath + L".lock").c_str());
+
+    const std::wstring accessJournalPath =
+        MakeTempPath(accessJournal.transactionId + L".access");
+    failures += !Expect(!accessJournalPath.empty() &&
+            SaveApoGlobalInstallJournal(accessJournalPath, accessJournal, &error),
+        "schema 3 journal serializes the original and desired DLL DACLs");
+    ApoGlobalInstallJournal loadedAccessJournal;
+    failures += !Expect(LoadApoGlobalInstallJournal(
+            accessJournalPath, &loadedAccessJournal, &error) &&
+            loadedAccessJournal.schemaVersion == 3 &&
+            loadedAccessJournal.operations.size() == 1 &&
+            loadedAccessJournal.operations[0].expectedFileDaclSddl ==
+                fileAccess.expectedFileDaclSddl &&
+            loadedAccessJournal.operations[0].desiredFileDaclSddl ==
+                fileAccess.desiredFileDaclSddl,
+        "schema 3 journal round-trips the write-ahead DACL snapshots");
+    DeleteFileW(accessJournalPath.c_str());
+    DeleteFileW((accessJournalPath + L".lock").c_str());
+
+    const std::wstring daclTestDirectory = MakeTempPath(
+        L"audio-dacl-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+        std::to_wstring(GetTickCount64()));
+    const auto daclTestDll = std::filesystem::path(daclTestDirectory) /
+        L"MeetingAudioNormalizerSystemGainAPO.dll";
+    const bool daclTestDirectoryCreated =
+        CreateDirectoryW(daclTestDirectory.c_str(), nullptr) != FALSE;
+    failures += !Expect(daclTestDirectoryCreated,
+        "test creates a private temporary directory for the DLL ACL round-trip");
+    std::wstring daclTestSha256;
+    const auto sourceDllPath = argc == 2
+        ? std::filesystem::path(argv[1]) : std::filesystem::path{};
+    if (daclTestDirectoryCreated && argc == 2 &&
+        CopyFileW(sourceDllPath.c_str(), daclTestDll.c_str(), TRUE) &&
+        ReadApoDriverFileSha256(daclTestDll, &daclTestSha256, &error)) {
+        auto daclJournal = MakeJournal();
+        daclJournal.targetDllPath = daclTestDll.native();
+        daclJournal.dllSha256 = daclTestSha256;
+        daclJournal.operations.clear();
+        ApoGlobalInstallJournalOperation daclOperation;
+        daclOperation.kind = ApoGlobalInstallOperationKind::ApoDllFileAccess;
+        daclOperation.objectPath = daclJournal.targetDllPath;
+        daclOperation.expectedFileExists = true;
+        daclOperation.expectedFileSha256 = daclTestSha256;
+        daclOperation.desiredFileExists = true;
+        daclOperation.desiredFileSha256 = daclTestSha256;
+        failures += !Expect(PrepareApoDllFileAccessOperation(
+                &daclOperation, &error),
+            "AudioDG read-execute DACL is prepared from the exact temp-file ACL");
+        daclJournal.operations.push_back(daclOperation);
+        failures += !Expect(ValidateApoGlobalInstallJournal(daclJournal, &error),
+            "prepared AudioDG DACL operation validates before writing");
+        const std::wstring originalDacl = daclOperation.expectedFileDaclSddl;
+        const bool daclIntentBegun = BeginApoGlobalInstallJournalOperation(
+            &daclJournal, 0, &error);
+        const bool daclApplied = daclIntentBegun &&
+            ApplyApoGlobalInstallOperationIfExpected(
+                daclJournal.operations[0], daclTestDll, &error);
+        if (!daclApplied) std::wcerr << L"DACL apply detail: " << error << L'\n';
+        failures += !Expect(daclApplied,
+            "write-ahead AudioDG DACL operation grants only the planned access");
+        ApoGlobalInstallOperationSnapshot readableDll;
+        const bool daclCaptured = CaptureApoGlobalInstallOperationSnapshot(
+                daclJournal.operations[0], &readableDll, &error) &&
+                readableDll.fileExists &&
+                readableDll.fileSha256 == daclTestSha256 &&
+                SameApoGlobalInstallFileDacl(readableDll.fileDaclSddl,
+                    daclJournal.operations[0].desiredFileDaclSddl);
+        if (!daclCaptured) {
+            std::wcerr << L"DACL readback detail: " << error << L"\nexpected: "
+                << daclJournal.operations[0].desiredFileDaclSddl
+                << L"\nactual: " << readableDll.fileDaclSddl << L'\n';
+        }
+        failures += !Expect(daclCaptured &&
+                CompleteApoGlobalInstallJournalOperation(
+                    &daclJournal, 0, readableDll, &error),
+            "AudioDG DACL and unchanged DLL digest read back exactly");
+
+        ApoGlobalInstallJournal daclRestore = daclJournal;
+        daclRestore.transactionId =
+            L"{BBBBBBBB-2222-3333-4444-555555555555}";
+        daclRestore.relatedTransactionId = daclJournal.transactionId;
+        daclRestore.isRestore = true;
+        daclRestore.phase = ApoGlobalInstallJournalPhase::RestorePending;
+        daclRestore.revision = 1;
+        daclRestore.operations.clear();
+        auto inverse = daclJournal.operations[0];
+        inverse.state = ApoGlobalInstallOperationState::Planned;
+        std::swap(inverse.expectedFileDaclSddl,
+            inverse.desiredFileDaclSddl);
+        daclRestore.operations.push_back(inverse);
+        const bool restoreValid = ValidateApoGlobalInstallJournal(
+            daclRestore, &error);
+        const bool restoreIntentBegun = restoreValid &&
+            BeginApoGlobalInstallJournalOperation(&daclRestore, 0, &error);
+        const bool daclRestored = restoreIntentBegun &&
+            ApplyApoGlobalInstallOperationIfExpected(
+                daclRestore.operations[0], daclTestDll, &error);
+        if (!daclRestored) std::wcerr << L"DACL restore detail: " << error << L'\n';
+        failures += !Expect(daclRestored,
+            "restore journal can reverse the AudioDG DACL without replacing the DLL");
+        ApoGlobalInstallOperationSnapshot restoredDll;
+        const bool restoredCaptured = CaptureApoGlobalInstallOperationSnapshot(
+                daclRestore.operations[0], &restoredDll, &error) &&
+                restoredDll.fileExists &&
+                restoredDll.fileSha256 == daclTestSha256 &&
+                SameApoGlobalInstallFileDacl(restoredDll.fileDaclSddl,
+                    originalDacl);
+        if (!restoredCaptured) {
+            std::wcerr << L"DACL restore readback detail: " << error
+                << L"\nexpected: " << originalDacl
+                << L"\nactual: " << restoredDll.fileDaclSddl << L'\n';
+        }
+        failures += !Expect(restoredCaptured &&
+                CompleteApoGlobalInstallJournalOperation(
+                    &daclRestore, 0, restoredDll, &error) &&
+                daclRestore.phase == ApoGlobalInstallJournalPhase::Restored,
+            "restore returns the temp DLL ACL exactly to its original state");
+    } else {
+        failures += !Expect(false,
+            "test stages and hashes a temporary copy of the APO DLL");
+    }
+    DeleteFileW(daclTestDll.c_str());
+    if (daclTestDirectoryCreated) RemoveDirectoryW(daclTestDirectory.c_str());
+
+    auto legacyJournal = MakeJournal();
+    legacyJournal.schemaVersion = 2;
+    const std::wstring legacyJournalPath =
+        MakeTempPath(legacyJournal.transactionId + L".legacy");
+    failures += !Expect(!legacyJournalPath.empty() &&
+            SaveApoGlobalInstallJournal(legacyJournalPath, legacyJournal, &error),
+        "legacy schema 2 journals remain writable for recovery compatibility");
+    ApoGlobalInstallJournal loadedLegacyJournal;
+    failures += !Expect(LoadApoGlobalInstallJournal(
+            legacyJournalPath, &loadedLegacyJournal, &error) &&
+            loadedLegacyJournal.schemaVersion == 2 &&
+            loadedLegacyJournal.operations.size() == legacyJournal.operations.size(),
+        "schema 3 reader continues to load legacy schema 2 transactions");
+    DeleteFileW(legacyJournalPath.c_str());
+    DeleteFileW((legacyJournalPath + L".lock").c_str());
 
     const std::wstring journalPath = MakeTempPath(journal.transactionId + L".mna-global");
     if (journalPath.empty()) {

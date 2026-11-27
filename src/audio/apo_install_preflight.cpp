@@ -621,14 +621,47 @@ bool ExtractApoEndpointEfxChain(const ApoEndpointFxSnapshot& snapshot,
         !HasUniqueFxValueNames(snapshot)) {
         return false;
     }
-    const auto* legacy = FindFxValue(snapshot,
-        kLegacyEfxEndpointEffectValueName);
     const auto* composite = FindFxValue(snapshot,
         kCompositeEfxEndpointEffectValueName);
+    const auto* legacy = FindFxValue(snapshot,
+        kLegacyEfxEndpointEffectValueName);
     std::vector<std::wstring> extracted;
     const auto* selected = composite != nullptr ? composite : legacy;
     if (selected != nullptr && !ParseRelevantValue(*selected, &extracted)) {
         return false;
+    }
+    *clsids = std::move(extracted);
+    return true;
+}
+
+bool BuildClassicGlobalApoEndpointEfxChain(
+    const ApoEndpointFxSnapshot& snapshot,
+    std::vector<std::wstring>* clsids) {
+    if (clsids == nullptr || !snapshot.keyExists ||
+        !HasUniqueFxValueNames(snapshot)) {
+        return false;
+    }
+    const auto* composite = FindFxValue(snapshot,
+        kCompositeEfxEndpointEffectValueName);
+    const auto* legacy = FindFxValue(snapshot,
+        kLegacyEfxEndpointEffectValueName);
+    std::vector<std::wstring> extracted;
+    const auto appendUnique = [&extracted](
+        const std::vector<std::wstring>& values) {
+        for (const auto& value : values) {
+            if (std::none_of(extracted.begin(), extracted.end(),
+                    [&value](const std::wstring& existing) {
+                        return SameRegistryName(existing, value);
+                    })) {
+                extracted.push_back(value);
+            }
+        }
+    };
+    for (const auto* value : {composite, legacy}) {
+        if (value == nullptr) continue;
+        std::vector<std::wstring> parsed;
+        if (!ParseRelevantValue(*value, &parsed)) return false;
+        appendUnique(parsed);
     }
     *clsids = std::move(extracted);
     return true;
@@ -649,13 +682,14 @@ bool BuildClassicGlobalApoMigrationChain(
     }
     if (componentizedCount != 1 || legacyCount != 0) return false;
 
-    std::vector<std::wstring> migrated(currentChain.begin(), currentChain.end());
-    const auto componentized = std::find_if(migrated.begin(), migrated.end(),
-        [&componentizedClsid](const std::wstring& clsid) {
-            return SameRegistryName(clsid, componentizedClsid);
-        });
-    if (componentized == migrated.end()) return false;
-    *componentized = legacyClsid;
+    std::vector<std::wstring> migrated;
+    migrated.reserve(currentChain.size());
+    for (const auto& clsid : currentChain) {
+        if (!SameRegistryName(clsid, componentizedClsid)) {
+            migrated.push_back(clsid);
+        }
+    }
+    migrated.push_back(legacyClsid);
     *migratedChain = std::move(migrated);
     return true;
 }
