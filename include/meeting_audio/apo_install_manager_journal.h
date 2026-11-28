@@ -11,12 +11,15 @@ namespace meeting_audio {
 // restore. They inspect only the protected transaction directory supplied by
 // the caller. When alreadyRestored is true, installation contains the most
 // recently completed installation journal for a safely restored endpoint.
+// noInstallationFound distinguishes a clean miss from an invalid or ambiguous
+// journal set, which must continue to fail closed.
 bool FindCompletedApoInstallForEndpoint(
     const std::filesystem::path& storageDirectory,
     const std::wstring& endpointGuid,
     ApoInstallJournal* installation,
     bool* alreadyRestored,
-    std::wstring* errorMessage = nullptr);
+    std::wstring* errorMessage = nullptr,
+    bool* noInstallationFound = nullptr);
 
 bool FindExistingApoInstallRestoreJournal(
     const std::filesystem::path& storageDirectory,

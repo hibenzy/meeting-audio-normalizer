@@ -2368,9 +2368,10 @@ bool FindCompletedInstallationForEndpoint(
     const std::wstring& endpointGuid,
     ApoInstallJournal* installation,
     bool* alreadyRestored,
-    std::wstring* errorMessage) {
+    std::wstring* errorMessage,
+    bool* noInstallationFound = nullptr) {
     return FindCompletedApoInstallForEndpoint(storageDirectory, endpointGuid,
-        installation, alreadyRestored, errorMessage);
+        installation, alreadyRestored, errorMessage, noInstallationFound);
 }
 ManagerResult ExecuteRestoreJournal(const std::filesystem::path& path,
     ApoInstallJournal* journal) {
@@ -2420,26 +2421,25 @@ bool GetExistingProtectedStorageDirectory(std::filesystem::path* directory,
     return CreateOrVerifyApoInstallWorkflowStorageDirectory(*directory, errorMessage);
 }
 
-ManagerResult RunRestoreRequestForEndpoint(
-    const std::wstring& endpointGuid) {
-    std::wstring error;
-    std::filesystem::path storageDirectory;
-    if (!GetExistingProtectedStorageDirectory(&storageDirectory, &error)) {
-        return {kExitBlocked, L"没有可安全读取的受保护 APO 安装事务目录。\n\n" + error};
+ManagerResult RunComponentRestoreRequestForEndpoint(
+    const std::filesystem::path& storageDirectory,
+    const std::wstring& endpointGuid,
+    bool* noInstallationFound) {
+    if (noInstallationFound == nullptr) {
+        return {kExitBlocked, L"组件化 APO 恢复选择状态为空。"};
     }
-    bool globalHandled = false;
-    auto globalRestore = RunGlobalRestoreRequestForEndpoint(storageDirectory,
-        endpointGuid, &globalHandled);
-    if (globalHandled || globalRestore.exitCode != 0) return globalRestore;
+    *noInstallationFound = false;
+    std::wstring error;
     ApoInstallJournal installation;
     bool alreadyRestored = false;
     if (!FindCompletedInstallationForEndpoint(storageDirectory,
             endpointGuid, &installation, &alreadyRestored,
-            &error)) {
+            &error, noInstallationFound)) {
         return {kExitBlocked, L"无法安全恢复所选端点。\n\n" + error};
     }
+    if (*noInstallationFound) return {0, L""};
     if (alreadyRestored) {
-        return {0, L"该端点已有已完成的恢复事务；没有执行新的设备写入。"};
+        return {0, L"该端点的组件化 APO FxProperties 已恢复到迁移前状态。"};
     }
 
     ApoInstallJournal existingRestore;
@@ -2451,7 +2451,7 @@ ManagerResult RunRestoreRequestForEndpoint(
     }
     if (hasExistingRestore) {
         if (existingRestore.phase == ApoInstallJournalPhase::Restored) {
-            return {0, L"该端点的 FxProperties 已恢复；APO 软件组件和 Driver Store 包仍保留。"};
+            return {0, L"该端点的组件化 APO FxProperties 已恢复。"};
         }
         if (existingRestore.phase == ApoInstallJournalPhase::RestorePending ||
             existingRestore.phase == ApoInstallJournalPhase::Restoring) {
@@ -2499,9 +2499,9 @@ ManagerResult RunRestoreRequestForEndpoint(
     }
 
     const std::wstring confirmation =
-        L"将把以下播放端点的 FxProperties 恢复到本次 APO 安装前记录的状态：\n\n" +
+        L"将把以下播放端点的 FxProperties 恢复到组件化 APO 安装前记录的状态：\n\n" +
         installation.endpointId +
-        L"\n\n只恢复该端点的效果链。APO 软件组件和 Driver Store 包会保留。\n\n继续吗？";
+        L"\n\n此步骤只恢复该端点的效果链，软件组件和 Driver Store 包会暂时保留。继续吗？";
     if (!Confirm(confirmation, L"Meeting Audio Normalizer APO 恢复")) {
         return {kExitCancelled, L"用户取消了 APO 效果链恢复。"};
     }
@@ -2516,6 +2516,36 @@ ManagerResult RunRestoreRequestForEndpoint(
         return {kExitBlocked, L"无法先行保存恢复写前日志；没有修改设备。\n\n" + error};
     }
     return ExecuteRestoreJournal(restorePath, &restoreJournal);
+}
+
+ManagerResult RunRestoreRequestForEndpoint(
+    const std::wstring& endpointGuid) {
+    std::wstring error;
+    std::filesystem::path storageDirectory;
+    if (!GetExistingProtectedStorageDirectory(&storageDirectory, &error)) {
+        return {kExitBlocked, L"没有可安全读取的受保护 APO 安装事务目录。\n\n" + error};
+    }
+
+    bool noComponentInstallationFound = false;
+    const auto componentRestore = RunComponentRestoreRequestForEndpoint(
+        storageDirectory, endpointGuid, &noComponentInstallationFound);
+    if (componentRestore.exitCode != 0) return componentRestore;
+
+    bool globalHandled = false;
+    const auto globalRestore = RunGlobalRestoreRequestForEndpoint(storageDirectory,
+        endpointGuid, &globalHandled);
+    if (globalHandled || globalRestore.exitCode != 0) {
+        if (!componentRestore.message.empty()) {
+            return {globalRestore.exitCode,
+                componentRestore.message + L"\n\n" + globalRestore.message};
+        }
+        return globalRestore;
+    }
+    if (!componentRestore.message.empty()) return componentRestore;
+    if (noComponentInstallationFound) {
+        return {kExitBlocked, L"该端点没有可恢复的产品 APO 安装记录。"};
+    }
+    return {kExitBlocked, L"端点恢复没有返回可核验的结果。"};
 }
 
 ManagerResult RunRestoreRequest(const ApoInstallManagerRequest& request) {

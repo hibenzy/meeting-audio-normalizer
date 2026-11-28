@@ -124,8 +124,10 @@ bool FindCompletedApoInstallForEndpoint(
     const std::wstring& endpointGuid,
     ApoInstallJournal* installation,
     bool* alreadyRestored,
-    std::wstring* errorMessage) {
+    std::wstring* errorMessage,
+    bool* noInstallationFound) {
     if (errorMessage != nullptr) errorMessage->clear();
+    if (noInstallationFound != nullptr) *noInstallationFound = false;
     if (installation == nullptr || alreadyRestored == nullptr) {
         if (errorMessage != nullptr) *errorMessage = L"恢复目标输出为空";
         return false;
@@ -172,9 +174,18 @@ bool FindCompletedApoInstallForEndpoint(
             return false;
         }
         if (candidate.phase == ApoInstallJournalPhase::Restored) continue;
+        // Prepared endpoint journals are validated as all-Planned, so they
+        // have not written FxProperties. Do not let an abandoned plan shadow
+        // a later completed installation for the same endpoint.
+        if (candidate.phase == ApoInstallJournalPhase::Prepared) continue;
         if (candidate.phase != ApoInstallJournalPhase::AppliedPendingValidation) {
             if (errorMessage != nullptr) {
-                *errorMessage = L"目标端点存在未完成或冲突的安装事务，请先用 --resume 处理其父事务";
+                *errorMessage = L"目标端点存在未完成或冲突的安装事务（端点事务 " +
+                    candidate.transactionId + L"，父事务 " +
+                    candidate.relatedTransactionId + L"，阶段 " +
+                    std::to_wstring(static_cast<std::uint32_t>(candidate.phase)) +
+                    L"）；请先用 --resume " + candidate.relatedTransactionId +
+                    L" 处理其父事务";
             }
             return false;
         }
@@ -258,8 +269,11 @@ bool FindCompletedApoInstallForEndpoint(
         *alreadyRestored = true;
         return true;
     }
-    if (!found && errorMessage != nullptr) {
-        *errorMessage = L"找不到该端点唯一且已完成的 APO 安装日志";
+    if (!found) {
+        if (noInstallationFound != nullptr) *noInstallationFound = true;
+        if (errorMessage != nullptr) {
+            *errorMessage = L"找不到该端点唯一且已完成的 APO 安装日志";
+        }
     }
     return found;
 }

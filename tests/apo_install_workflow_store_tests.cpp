@@ -587,10 +587,20 @@ bool TestEndpointRestoreJournalSelection() {
             "already-restored selection returns the installation needed for a safe reapply")) {
         return false;
     }
+    bool noInstallationFound = false;
+    if (!Expect(!FindCompletedApoInstallForEndpoint(directory.Path(),
+                L"{AAAAAAAA-1111-2222-3333-444444444444}", &selected,
+                &alreadyRestored, &error, &noInstallationFound) &&
+            noInstallationFound && !alreadyRestored,
+            "a valid endpoint without a journal is distinguished from journal errors")) {
+        return false;
+    }
+    noInstallationFound = true;
     alreadyRestored = false;
     if (!Expect(!FindCompletedApoInstallForEndpoint(directory.Path(),
                 L"{ZZZZZZZZ-1111-2222-3333-444444444444}", &selected,
-                &alreadyRestored, &error) && !alreadyRestored,
+                &alreadyRestored, &error, &noInstallationFound) &&
+            !alreadyRestored && !noInstallationFound,
             "restore selection rejects a malformed endpoint GUID")) return false;
 
     ApoInstallJournal newerCompletedInstallation;
@@ -679,7 +689,7 @@ bool TestEndpointRestoreJournalSelection() {
         "duplicate restore journals fail closed");
 }
 
-bool TestRestoreSelectionRejectsPendingEndpointInstall() {
+bool TestRestoreSelectionSkipsPreparedAndRejectsApplyingEndpointInstall() {
     TempDirectory directory;
     if (!Expect(directory.Create(), "create an isolated pending endpoint directory")) {
         return false;
@@ -707,10 +717,31 @@ bool TestRestoreSelectionRejectsPendingEndpointInstall() {
     directory.Track(endpointPath);
     ApoInstallJournal selected;
     bool alreadyRestored = false;
-    return Expect(!FindCompletedApoInstallForEndpoint(directory.Path(),
-            target.endpointGuid, &selected, &alreadyRestored, &error) &&
-        !alreadyRestored,
-        "restore refuses an endpoint whose install transaction is still pending");
+    bool noInstallationFound = false;
+    if (!Expect(!FindCompletedApoInstallForEndpoint(directory.Path(),
+            target.endpointGuid, &selected, &alreadyRestored, &error,
+            &noInstallationFound) &&
+        !alreadyRestored && noInstallationFound,
+        "restore selection skips a Prepared endpoint journal whose operations are all Planned")) {
+        return false;
+    }
+
+    pendingInstallation.phase = ApoInstallJournalPhase::Applying;
+    ++pendingInstallation.revision;
+    if (!Expect(SaveApoInstallJournal(endpointPath.wstring(), pendingInstallation,
+                &error),
+            "persist an Applying endpoint transaction after the abandoned Prepared plan")) {
+        return false;
+    }
+    noInstallationFound = true;
+    alreadyRestored = false;
+    const bool applyingSelectionSucceeded = FindCompletedApoInstallForEndpoint(
+        directory.Path(), target.endpointGuid, &selected, &alreadyRestored,
+        &error, &noInstallationFound);
+    return Expect(!applyingSelectionSucceeded && !alreadyRestored &&
+        !noInstallationFound &&
+        error.find(pnpJournal.transactionId) != std::wstring::npos,
+        "restore still refuses Applying endpoint transactions and identifies their parent");
 }
 
 }  // namespace
@@ -721,5 +752,5 @@ int main() {
         TestPendingParentAndInvalidGuid() &&
         TestLoadedJournalSetAdvancesThroughExecutor() &&
         TestEndpointRestoreJournalSelection() &&
-        TestRestoreSelectionRejectsPendingEndpointInstall() ? 0 : 1;
+        TestRestoreSelectionSkipsPreparedAndRejectsApplyingEndpointInstall() ? 0 : 1;
 }
