@@ -68,16 +68,14 @@ foreach ($profile in $profiles) {
     $infOutput = @(& $InfVerifPath /w /rulever $profile.RuleVersion @infPaths 2>&1 | ForEach-Object { [string]$_ })
     $infExitCode = $LASTEXITCODE
     if ($infExitCode -ne 0) {
-        $knownWin10Rule = '^ERROR\(2661\).*AudioEngine\\AudioProcessingObjects\\'
-        $knownErrors = @($infOutput | Where-Object { $_ -match $knownWin10Rule })
-        $unexpectedErrors = @($infOutput | Where-Object { $_ -match '^ERROR' -and $_ -notmatch $knownWin10Rule })
-        if ($profile.Name -ne 'windows-10-x64' -or $infExitCode -ne 1627 -or
-            $knownErrors.Count -ne 1 -or $unexpectedErrors.Count -ne 0) {
-            throw "InfVerif failed for $($profile.Name) with exit code $infExitCode. Package sources remain under '$outputFull'."
-        }
-        $infOutput | ForEach-Object { Write-Warning $_ }
-        Write-Warning 'This Windows 10 package is TEST_ONLY: the known InfVerif rule 2661 prevents claiming submission readiness.'
+        throw "InfVerif /w failed for $($profile.Name) with exit code ${infExitCode}:`n$($infOutput -join "`n")"
     }
+    $dashboardInfOutput = @(& $InfVerifPath /h /v @infPaths 2>&1 | ForEach-Object { [string]$_ })
+    $dashboardInfExitCode = $LASTEXITCODE
+    if ($dashboardInfExitCode -ne 0) {
+        throw "InfVerif /h failed for $($profile.Name) with exit code ${dashboardInfExitCode}. The INF is not ready for Hardware Dev Center validation:`n$($dashboardInfOutput -join "`n")"
+    }
+    $dashboardInfOutput | ForEach-Object { Write-Output $_ }
     & $Inf2CatPath "/driver:$packageDirectory" "/os:$($profile.Os)" /verbose
     if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed for $($profile.Name). Package sources remain under '$outputFull'." }
 

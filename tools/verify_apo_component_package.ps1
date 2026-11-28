@@ -69,6 +69,18 @@ foreach ($profile in @(
     }
 }
 
+Assert-Contains $win10 '(?m)^%MfgName%\s*=\s*ApoComponents,NTamd64\.10\.0\.\.\.19041,NTamd64\.10\.0\.\.\.22000\s*$' 'The Win10 APO INF must route Win11 to its explicit exclusion section.'
+$win10Sections = [regex]::Matches($win10, '(?ms)^\[(?<name>[^\]]+)\]\s*(?<body>.*?)(?=^\[|\z)')
+$win11Exclusion = @($win10Sections | Where-Object { $_.Groups['name'].Value -eq 'ApoComponents.NTamd64.10.0...22000' }) | Select-Object -First 1
+if ($null -eq $win11Exclusion) {
+    throw 'The Win10 APO INF must contain the empty Win11 exclusion section required by current WHQL validation.'
+}
+$win11ExclusionEntries = @($win11Exclusion.Groups['body'].Value -split "`r?`n" |
+    Where-Object { $_.Trim().Length -gt 0 -and -not $_.Trim().StartsWith(';') })
+if ($win11ExclusionEntries.Count -gt 0) {
+    throw 'The Win10 APO INF Win11 exclusion section must remain empty so this package cannot match on Win11.'
+}
+
 $headerPath = Join-Path $source '..\..\include\meeting_audio\system_gain_apo.h'
 $headerPath = [System.IO.Path]::GetFullPath($headerPath)
 $header = Get-Content -LiteralPath $headerPath -Raw

@@ -8,7 +8,12 @@ CatalogFile = MeetingAudioNormalizerSystemGainAPO.cat
 PnpLockDown = 1
 
 [Manufacturer]
-%MfgName% = ApoComponents,NTamd64.10.0...19041
+%MfgName% = ApoComponents,NTamd64.10.0...19041,NTamd64.10.0...22000
+
+; The Win10 SoftwareComponent model must not match Win11. Win11 uses the
+; separate AudioProcessingObject-class INF.
+[ApoComponents.NTamd64.10.0...22000]
+; Intentionally empty to exclude this package on Windows 11 and later.
 
 [ApoComponents.NTamd64.10.0...19041]
 %Apo.ComponentDesc% = ApoComponent_Install,SWC\VEN_MAN&CID_SYSTEM_GAIN_APO
