@@ -1039,3 +1039,19 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 **处理决定。** 这个 PnP 子组件存在并处于 Started，不代表它当前承载端点效果：当前端点实际链为 ClassicGlobal，组件化 CLSID 不在 Endpoint Effects 列表中。故 `oem67.inf` 的 1.0.1.0 候选更新不是当前增益功能的必要步骤，也不能用来测试“复用现有 ClassicGlobal”。本机保持原状；先核验新版 GUI 对 Global 已安装状态的提示并重复可控运行检查。组件包更新/Global→组件化迁移必须等统一恢复事务具备并通过故障注入，再另行安排。未操作 `.14`。
 
 **判定。** 活动端点与当前 Global/EAPO/OEM 效果链：**PASS（只读现场快照）**；Realtek 旧版 PnP 子组件身份、provider、版本、启动状态及 parent：**PASS（只读 PnP 核对）**；Intel HDMI `oem26.inf` 与 Realtek 目标区分：**PASS**；PnP 更新、端点 FxProperties 写入、音频服务重启：**NONE**；组件化迁移：**NOT_RUN**。
+
+#### C2-27 修复记录：受保护 DLL 路径识别与运行时探测门禁（2026-11-28）
+
+**根因。** 新 Release GUI 初次仍把当前 ClassicGlobal APO 锁定。只读 Win32 复核显示，普通用户对安装器保护目录中的 `MeetingAudioNormalizerSystemGainAPO.dll` 调用 `GetFileAttributesW` 返回 `ERROR_ACCESS_DENIED (5)`；HKLM COM 与 AudioEngine 注册值完整，端点 Composite EFX 仍有唯一 ClassicGlobal CLSID。采集器原先把“无权查询文件属性”折叠成“文件不存在”，导致 `ClassifyApoGlobalRegistrationSnapshot` 返回 `RegistrationIncomplete`。同时，旧 GUI 又要求 `DisableProtectedAudioDG=1`，把测试策略误当作运行可用性的硬条件。微软文档将该值描述为测试开关，并指出具体 APO 实现仍须满足受保护环境要求；本轮没有改动该系统策略。[微软 APO 实现与加载要求](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/implementing-audio-processing-objects)
+
+**实现。** 全局注册快照现在区分“DLL 可见”“DLL 查询被拒”和“DLL 明确缺失”。严格的安装分类仍只接受实际可见文件；新增 `CanAttemptApoGlobalRuntimeProbe` 供 GUI 复用已有 ClassicGlobal 引用：注册元数据完整且文件存在或因保护 ACL 无法查询时允许开始零增益运行探测。安装管理器继续使用严格分类，组件化安装仍拒绝把 ClassicGlobal CLSID 当成可更新组件。运行循环已有的实时 APO 回调与端点测量新鲜度检查仍是正增益前置条件；缺失回调时目标保持 `0 dB`。状态文字现在说明 DLL 路径受保护，并明确正增益等待运行时回调和测量。
+
+**自动化验证。** Release 与 Debug 全量构建通过；两种配置下 CTest 均 **22/22** 通过。新增用例覆盖默认策略下完整注册可进入运行探测、受保护 DLL 与明确缺失 DLL 的区分；`DisableProtectedAudioDG` 不作为运行探测门槛。安装分类和组件化写入门禁没有放宽。CLI `self-test` 结果及 GUI 现场测试记录见 C2-28。
+
+#### C2-28 `.100` 运行验收：实时 APO 回调门禁恢复（2026-11-28）
+
+**测试范围。** 仅在本机 `.100` 当前默认 Realtek Render 端点进行 440 Hz、低幅 `0.005` 的短时测试音；未操作 `.14`。没有重新安装/迁移 APO，没有写入 Endpoint FxProperties、PnP 或注册表，也没有更改 `DisableProtectedAudioDG`。第一次 40 秒音流在准备期间结束，GUI 按预期进入“等待目标进程重新启动”、暂停音量控制并请求 APO 回到 `0 dB`；停止后界面报告原始音量已恢复。该次记作 **INCONCLUSIVE**，没有拿来作通过依据。
+
+**通过的运行观察。** 使用持续音流重新执行：GUI/APO 输入约 `-49.0 dBFS`、目标 `-20.0 dBFS`；会话音量由控制器升至 `100%` 后仍低于目标，GUI 先报告 APO 实际增益约 `+5.7 dB`，随后稳定报告 `+6.0 dB`。这证明当前受保护 DLL 路径在本机仍能产生新 APO 回调和端点测量，测试策略键缺失不应阻止用户选择已经存在的 ClassicGlobal 路径。点击停止后界面报告“已停止，原始音量已恢复”；关闭补偿选项后状态显示 APO 补偿已关闭，测试源进程已结束。没有点击“保存设置”，测试选项未作为用户偏好保存。
+
+**判定与边界。** 受保护 DLL 目录下的 ClassicGlobal 注册识别：**PASS**；正增益前等待实际回调/测量：**PASS**；`.100` Realtek 在会话音量到顶后的内部遥测增益 `+6.0 dB`：**PASS**；停止、音量恢复提示、补偿关闭及测试源清理：**PASS**。本轮未作独立扬声器声压或回环录音测量；组件化 Win10 APO 的实时加载及 ClassicGlobal→组件化迁移仍 **NOT_RUN**，不得据此宣称组件化路径、其它 Windows 设备或 Win11 已支持。先保持当前 ClassicGlobal 链，不在这台正在工作的 Realtek 端点上重试组件安装。

@@ -881,9 +881,15 @@ bool CaptureApoGlobalRegistrationSnapshot(
         CompareStringOrdinal(threadModel.data(), static_cast<int>(threadModel.size()),
             L"Both", -1, TRUE) == CSTR_EQUAL;
     if (snapshot->inprocServerPathPresent) {
+        SetLastError(ERROR_SUCCESS);
         const DWORD attributes = GetFileAttributesW(inprocPath.c_str());
-        snapshot->inprocServerFileExists = attributes != INVALID_FILE_ATTRIBUTES &&
-            (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+            snapshot->inprocServerFileAccessDenied =
+                GetLastError() == ERROR_ACCESS_DENIED;
+        } else {
+            snapshot->inprocServerFileExists =
+                (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+        }
     }
 
     RegistryKey audioEngineKey;
@@ -957,6 +963,17 @@ ApoGlobalRegistrationStatus ClassifyApoGlobalRegistrationSnapshot(
         return ApoGlobalRegistrationStatus::Registered;
     }
     return ApoGlobalRegistrationStatus::RegistrationIncomplete;
+}
+
+bool CanAttemptApoGlobalRuntimeProbe(
+    const ApoGlobalRegistrationSnapshot& snapshot) noexcept {
+    const bool fileVisibleOrProtected = snapshot.inprocServerFileExists ||
+        snapshot.inprocServerFileAccessDenied;
+    return snapshot.comClassKeyExists && snapshot.inprocServerKeyExists &&
+        snapshot.inprocServerPathPresent && fileVisibleOrProtected &&
+        snapshot.threadingModelBoth && snapshot.audioEngineKeyExists &&
+        snapshot.audioEngineFriendlyNameMatches &&
+        snapshot.audioEngineInterfacePresent;
 }
 
 bool CanAdoptApoGlobalAudioEngineOnlyRegistration(

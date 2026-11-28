@@ -723,13 +723,13 @@ ApoComponentPreflightResult ClassifyApoEndpointComponentSnapshot(
 bool CanSelectApoEndpointForGain(ApoInstallPreflightStatus endpointStatus,
     ApoProductReferenceKind productReferenceKind,
     ApoComponentPreflightStatus componentStatus,
-    bool legacyGlobalPathReady) noexcept {
+    bool legacyGlobalRuntimeProbeReady) noexcept {
     if (CanAppendApoToEndpointEfxChain(endpointStatus)) {
         return componentStatus == ApoComponentPreflightStatus::NotInstalled;
     }
     if (endpointStatus == ApoInstallPreflightStatus::ProductApoReferenceFound) {
         if (productReferenceKind == ApoProductReferenceKind::ClassicGlobal) {
-            return legacyGlobalPathReady;
+            return legacyGlobalRuntimeProbeReady;
         }
         return productReferenceKind == ApoProductReferenceKind::Componentized &&
             componentStatus == ApoComponentPreflightStatus::Ready;

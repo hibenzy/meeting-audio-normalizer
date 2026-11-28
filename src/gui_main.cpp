@@ -129,6 +129,7 @@ using meeting_audio::CaptureApoEndpointComponentSnapshots;
 using meeting_audio::ClassifyApoEndpointComponentSnapshot;
 using meeting_audio::ClassifyApoEndpointFxSnapshot;
 using meeting_audio::CanSelectApoEndpointForGain;
+using meeting_audio::CanAttemptApoGlobalRuntimeProbe;
 using meeting_audio::ApoProductReferenceKind;
 using meeting_audio::IsApoInstallParentHardwareIdSupported;
 using meeting_audio::GroupApoPnpProvisionTargets;
@@ -1647,13 +1648,11 @@ bool GuiApp::ApoPreflightAllowsCompensation() const {
         apoComponentPreflightReadError_.empty() &&
         ClassifyApoEndpointComponentSnapshot(apoComponentPreflight_).status ==
             ApoComponentPreflightStatus::Ready;
-    const bool legacyGlobalPathReady = globalApoRegistrationCaptured_ &&
+    const bool legacyGlobalRuntimeProbeReady = globalApoRegistrationCaptured_ &&
         globalApoRegistrationReadError_.empty() &&
-        globalApoRegistration_.unsignedApoLoadEnabled &&
-        ClassifyApoGlobalRegistrationSnapshot(globalApoRegistration_) ==
-            ApoGlobalRegistrationStatus::Registered;
+        CanAttemptApoGlobalRuntimeProbe(globalApoRegistration_);
     if (!apoPreflightCaptured_ || !apoPreflightReadError_.empty() ||
-        (!componentPathReady && !legacyGlobalPathReady)) {
+        (!componentPathReady && !legacyGlobalRuntimeProbeReady)) {
         return false;
     }
     if (std::find(apoSelectedRenderEndpointIds_.begin(),
@@ -1809,19 +1808,23 @@ void GuiApp::RefreshApoPreflightStatus(bool force) {
                 break;
         }
     }
-    const bool legacyGlobalPathReady = globalApoRegistrationCaptured_ &&
+    const bool legacyGlobalRuntimeProbeReady = globalApoRegistrationCaptured_ &&
         globalApoRegistrationReadError_.empty() &&
-        globalApoRegistration_.unsignedApoLoadEnabled &&
-        ClassifyApoGlobalRegistrationSnapshot(globalApoRegistration_) ==
-            ApoGlobalRegistrationStatus::Registered;
-    if (!legacyGlobalPathReady &&
+        CanAttemptApoGlobalRuntimeProbe(globalApoRegistration_);
+    if (!legacyGlobalRuntimeProbeReady &&
         ClassifyApoEndpointComponentSnapshot(apoComponentPreflight_).status !=
             ApoComponentPreflightStatus::Ready) {
         componentStatus += L" 补偿锁定。";
-    } else if (legacyGlobalPathReady &&
+    } else if (legacyGlobalRuntimeProbeReady &&
+        apoPreflight_.status == ApoInstallPreflightStatus::ProductApoReferenceFound &&
+        apoPreflight_.productReferenceKind == ApoProductReferenceKind::ClassicGlobal) {
+        componentStatus = globalApoRegistration_.inprocServerFileAccessDenied
+            ? L"ClassicGlobal 注册完整；DLL 位于受保护目录，正增益等待实时 APO 回调和测量确认。"
+            : L"当前端点复用已注册的 ClassicGlobal APO；实时回调和测量有效前保持 0 dB。";
+    } else if (legacyGlobalRuntimeProbeReady &&
         ClassifyApoEndpointComponentSnapshot(apoComponentPreflight_).status !=
             ApoComponentPreflightStatus::Ready) {
-        componentStatus += L" 旧版全局注册路径可用。";
+        componentStatus += L"全局 APO 注册完整；仍需端点引用与运行时回调验证。";
     }
     if (std::find(apoSelectedRenderEndpointIds_.begin(),
             apoSelectedRenderEndpointIds_.end(), apoPreflightEndpointId_) ==
@@ -1872,11 +1875,9 @@ void GuiApp::ShowApoDeviceSelector() {
             componentSnapshotIndex.emplace(activePlaybackEndpointIds[index], index);
         }
     }
-    const bool legacyGlobalPathReady = globalApoRegistrationCaptured_ &&
+    const bool legacyGlobalRuntimeProbeReady = globalApoRegistrationCaptured_ &&
         globalApoRegistrationReadError_.empty() &&
-        globalApoRegistration_.unsignedApoLoadEnabled &&
-        ClassifyApoGlobalRegistrationSnapshot(globalApoRegistration_) ==
-            ApoGlobalRegistrationStatus::Registered;
+        CanAttemptApoGlobalRuntimeProbe(globalApoRegistration_);
 
     for (auto& endpoint : endpoints) {
         enumeratedEndpointIds.insert(endpoint.id);
@@ -1955,7 +1956,7 @@ void GuiApp::ShowApoDeviceSelector() {
                         const bool gainCandidate = CanSelectApoEndpointForGain(
                             preflight.status, preflight.productReferenceKind,
                             componentPreflight.status,
-                            legacyGlobalPathReady);
+                            legacyGlobalRuntimeProbeReady);
                         if (endpointCanAppend && !supportedAudioParent &&
                             (componentPreflight.status ==
                                     ApoComponentPreflightStatus::NotInstalled ||
@@ -2024,8 +2025,8 @@ void GuiApp::ShowApoDeviceSelector() {
                                 ApoProductReferenceKind::ClassicGlobal) {
                                 row.status = componentPreflight.status ==
                                         ApoComponentPreflightStatus::Ready
-                                    ? L"ClassicGlobal APO 已关联；复用当前安装，组件化包未切换"
-                                    : L"ClassicGlobal APO 已安装；复用当前路径，无需再次安装";
+                                    ? L"ClassicGlobal APO 已关联；复用当前链并等待运行时回调验证"
+                                    : L"ClassicGlobal 注册已找到；复用当前链，不重复安装";
                             } else if (installCandidate && endpointCanAppend) {
                                 if (endpointSnapshot.endpointPresent &&
                                     endpointSnapshot.supportedAudioParentFound &&

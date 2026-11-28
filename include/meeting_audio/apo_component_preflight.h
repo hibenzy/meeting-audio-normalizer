@@ -138,7 +138,7 @@ ApoComponentPreflightResult ClassifyApoEndpointComponentSnapshot(
 bool CanSelectApoEndpointForGain(ApoInstallPreflightStatus endpointStatus,
     ApoProductReferenceKind productReferenceKind,
     ApoComponentPreflightStatus componentStatus,
-    bool legacyGlobalPathReady) noexcept;
+    bool legacyGlobalRuntimeProbeReady) noexcept;
 
 // Allows installation onto an appendable endpoint when the exact component
 // is either absent (provision it) or already ready (attach EFX only). An

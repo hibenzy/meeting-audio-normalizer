@@ -114,6 +114,7 @@ struct ApoGlobalRegistrationSnapshot {
     bool inprocServerKeyExists = false;
     bool inprocServerPathPresent = false;
     bool inprocServerFileExists = false;
+    bool inprocServerFileAccessDenied = false;
     bool threadingModelBoth = false;
     bool audioEngineKeyExists = false;
     std::uint32_t audioEngineValueCount = 0;
@@ -177,6 +178,12 @@ bool CaptureApoGlobalRegistrationSnapshot(
     ApoGlobalRegistrationSnapshot* snapshot, std::wstring* errorMessage);
 
 ApoGlobalRegistrationStatus ClassifyApoGlobalRegistrationSnapshot(
+    const ApoGlobalRegistrationSnapshot& snapshot) noexcept;
+
+// Allows the GUI to try the ClassicGlobal path when the registration is
+// complete and the DLL is either visible or protected from this user's token.
+// Fresh APO callback and measurement telemetry still gate positive gain.
+bool CanAttemptApoGlobalRuntimeProbe(
     const ApoGlobalRegistrationSnapshot& snapshot) noexcept;
 bool CanAdoptApoGlobalAudioEngineOnlyRegistration(
     const ApoGlobalRegistrationSnapshot& snapshot,

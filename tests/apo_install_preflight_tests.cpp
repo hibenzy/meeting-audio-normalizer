@@ -69,6 +69,7 @@ int main() {
     using meeting_audio::ApoEndpointComponentSnapshot;
     using meeting_audio::ClassifyApoEndpointComponentSnapshot;
     using meeting_audio::ClassifyApoGlobalRegistrationSnapshot;
+    using meeting_audio::CanAttemptApoGlobalRuntimeProbe;
     using meeting_audio::CanAdoptApoGlobalAudioEngineOnlyRegistration;
     using meeting_audio::AreApoGlobalAudioEngineRegistrationValuesCompatible;
     using meeting_audio::ClassifyApoEndpointFxSnapshot;
@@ -510,6 +511,24 @@ int main() {
     failures += !Expect(ClassifyApoGlobalRegistrationSnapshot(globalRegistration) ==
         ApoGlobalRegistrationStatus::Registered,
         "a complete COM and audio-engine registration is accepted");
+    failures += !Expect(CanAttemptApoGlobalRuntimeProbe(globalRegistration),
+        "a complete global registration permits a runtime probe with default AudioDG policy");
+    globalRegistration.unsignedApoLoadEnabled = true;
+    failures += !Expect(CanAttemptApoGlobalRuntimeProbe(globalRegistration),
+        "the existing AudioDG compatibility setting does not alter runtime probe eligibility");
+    globalRegistration.unsignedApoLoadEnabled = false;
+    auto protectedGlobalRegistration = globalRegistration;
+    protectedGlobalRegistration.inprocServerFileExists = false;
+    protectedGlobalRegistration.inprocServerFileAccessDenied = true;
+    failures += !Expect(ClassifyApoGlobalRegistrationSnapshot(
+            protectedGlobalRegistration) ==
+            ApoGlobalRegistrationStatus::RegistrationIncomplete &&
+        CanAttemptApoGlobalRuntimeProbe(protectedGlobalRegistration),
+        "a protected DLL path stays unknown to install classification but can be checked by live callback telemetry");
+    auto missingGlobalDll = protectedGlobalRegistration;
+    missingGlobalDll.inprocServerFileAccessDenied = false;
+    failures += !Expect(!CanAttemptApoGlobalRuntimeProbe(missingGlobalDll),
+        "a visible missing ClassicGlobal DLL does not permit a runtime probe");
     failures += !Expect(!CanAdoptApoGlobalAudioEngineOnlyRegistration(
             globalRegistration, 12),
         "AudioEngine-only adoption is rejected when a COM registration is already present");
