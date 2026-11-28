@@ -834,8 +834,15 @@ bool BuildApoPnpProvisionJournal(std::wstring transactionId,
     if (current.component != ApoPnpComponentObservation::Missing &&
         current.component != ApoPnpComponentObservation::ExactNotStarted &&
         current.component != ApoPnpComponentObservation::ExactReady &&
-        current.component != ApoPnpComponentObservation::TrustedOlderReady) {
+        current.component != ApoPnpComponentObservation::TrustedOlderReady &&
+        current.component != ApoPnpComponentObservation::MicrosoftInboxFallbackReady) {
         return fail(L"父设备上的组件状态未知、冲突或有歧义");
+    }
+    if (current.component == ApoPnpComponentObservation::MicrosoftInboxFallbackReady &&
+        (candidate.osBuild >= 22000 || current.componentInstanceId.empty() ||
+            !SameName(current.componentPublishedInfPath,
+                L"c_swcomponent.inf"))) {
+        return fail(L"Microsoft inbox 回退组件身份无效或不属于 Windows 10");
     }
     if (current.component != ApoPnpComponentObservation::Missing &&
         current.componentPackage != ApoPnpPackageObservation::ExactTrusted &&
@@ -1124,7 +1131,9 @@ ApoPnpProvisionRecoveryPlan PlanApoPnpProvisionRecovery(
                 L"组件已安装但尚未完成启动，等待设备重新枚举");
         }
         before = current.component == ApoPnpComponentObservation::Missing ||
-            current.component == ApoPnpComponentObservation::TrustedOlderReady;
+            current.component == ApoPnpComponentObservation::TrustedOlderReady ||
+            current.component ==
+                ApoPnpComponentObservation::MicrosoftInboxFallbackReady;
         after = current.component == ApoPnpComponentObservation::ExactReady;
         if (!before && !after) {
             return result(ApoPnpProvisionRecoveryAction::Conflict,

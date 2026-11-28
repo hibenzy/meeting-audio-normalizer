@@ -1771,6 +1771,9 @@ void GuiApp::RefreshApoPreflightStatus(bool force) {
             case ApoComponentPreflightStatus::Ready:
                 componentStatus = L"设备组件：已匹配并启动；仍需效果链和回调验证。";
                 break;
+            case ApoComponentPreflightStatus::MicrosoftInboxFallbackReady:
+                componentStatus = L"设备组件：Windows 10 Microsoft 通用占位驱动；安装时只更新此设备的 APO 子组件。";
+                break;
             case ApoComponentPreflightStatus::InvalidEndpoint:
                 componentStatus = L"设备组件：播放端点 ID 无效。";
                 break;
@@ -1800,6 +1803,9 @@ void GuiApp::RefreshApoPreflightStatus(bool force) {
                 break;
             case ApoComponentPreflightStatus::PackageMismatch:
                 componentStatus = L"设备组件：包版本或硬件 ID 不匹配。";
+                break;
+            case ApoComponentPreflightStatus::PriorPackageUpdateCandidate:
+                componentStatus = L"设备组件：检测到上一版产品包；安装器仍须核验签名和 INF 兼容性后才能更新。";
                 break;
         }
     }
@@ -1954,7 +1960,11 @@ void GuiApp::ShowApoDeviceSelector() {
                             (componentPreflight.status ==
                                     ApoComponentPreflightStatus::NotInstalled ||
                                 componentPreflight.status ==
-                                    ApoComponentPreflightStatus::Ready)) {
+                                    ApoComponentPreflightStatus::Ready ||
+                                componentPreflight.status ==
+                                    ApoComponentPreflightStatus::PriorPackageUpdateCandidate ||
+                                componentPreflight.status ==
+                                    ApoComponentPreflightStatus::MicrosoftInboxFallbackReady)) {
                             row.status = L"当前测试包不匹配此设备硬件 ID";
                         } else if (!installCandidate && !gainCandidate) {
                             switch (componentPreflight.status) {
@@ -1994,6 +2004,12 @@ void GuiApp::ShowApoDeviceSelector() {
                             case ApoComponentPreflightStatus::PackageMismatch:
                                 row.status = L"已安装 APO 组件包版本不匹配";
                                 break;
+                            case ApoComponentPreflightStatus::PriorPackageUpdateCandidate:
+                                row.status = L"检测到上一版本产品 APO；安装器将核验签名后仅更新此设备子组件";
+                                break;
+                            case ApoComponentPreflightStatus::MicrosoftInboxFallbackReady:
+                                row.status = L"检测到 Windows 通用占位组件，但设备系列不在安装支持范围";
+                                break;
                             case ApoComponentPreflightStatus::Ready:
                                 row.status =
                                     preflight.productReferenceKind ==
@@ -2031,6 +2047,12 @@ void GuiApp::ShowApoDeviceSelector() {
                                             ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended
                                         ? L"组件已就绪；将保留现有 EFX 并追加 APO（实验性），不重装父驱动"
                                         : L"组件已就绪；将只把 APO 接入此端点 EFX，不重装父驱动";
+                                } else if (componentPreflight.status ==
+                                    ApoComponentPreflightStatus::MicrosoftInboxFallbackReady) {
+                                    row.status = L"检测到 Microsoft 通用占位组件；将只更新此设备的 APO 子组件";
+                                } else if (componentPreflight.status ==
+                                    ApoComponentPreflightStatus::PriorPackageUpdateCandidate) {
+                                    row.status = L"将先核验旧版签名包身份，再只更新此设备的 APO 子组件";
                                 } else {
                                     row.status = preflight.status ==
                                             ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended

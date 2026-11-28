@@ -15,7 +15,17 @@ inline constexpr wchar_t kSystemGainApoComponentHardwareId[] =
     L"SWC\\VEN_MAN&CID_SYSTEM_GAIN_APO";
 inline constexpr wchar_t kSystemGainApoComponentInfName[] =
     L"MeetingAudioNormalizerSystemGainAPO.inf";
-inline constexpr wchar_t kSystemGainApoComponentDriverVersion[] = L"1.0.0.0";
+inline constexpr wchar_t kSystemGainApoComponentDriverVersion[] = L"1.0.1.0";
+inline constexpr wchar_t kSystemGainApoPreviousComponentDriverVersion[] =
+    L"1.0.0.0";
+inline constexpr wchar_t kSystemGainApoComponentProvider[] =
+    L"Meeting Audio Normalizer";
+inline constexpr wchar_t kApoWin10MicrosoftInboxComponentInf[] =
+    L"c_swcomponent.inf";
+inline constexpr wchar_t kApoWin10MicrosoftInboxComponentProvider[] =
+    L"Microsoft";
+inline constexpr wchar_t kApoWin10MicrosoftInboxComponentVersion[] =
+    L"10.0.19041.1";
 inline constexpr wchar_t kApoRealtek0298ParentHardwareId[] =
     L"HDAUDIO\\FUNC_01&VEN_10EC&DEV_0298&SUBSYS_10280774";
 inline constexpr wchar_t kApoIntelDisplayAudioParentHardwareId[] =
@@ -91,6 +101,8 @@ enum class ApoComponentPreflightStatus {
     ComponentNotStarted,
     ComponentClassMismatch,
     PackageMismatch,
+    PriorPackageUpdateCandidate,
+    MicrosoftInboxFallbackReady,
 };
 
 struct ApoComponentPreflightResult {

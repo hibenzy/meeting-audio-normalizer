@@ -492,6 +492,73 @@ bool TestCompatibleOlderComponentUpgradeRecovery() {
         "compatible package upgrade should reach ComponentReady after exact readback");
 }
 
+bool TestMicrosoftInboxFallbackComponentUpgradeRecovery() {
+    using namespace meeting_audio;
+    auto current = MakeMissingSnapshot();
+    MarkExtensionTrusted(&current);
+    MarkComponentPackageTrusted(&current);
+    current.component =
+        ApoPnpComponentObservation::MicrosoftInboxFallbackReady;
+    current.componentInstanceId =
+        L"SWD\\DRIVERENUM\\{58CA9A72-4A5A-4A5A-AF0E-47F580A7E729}#SYSTEMGAINAPO&6&2B5D940&0";
+    current.componentPublishedInfPath = L"c_swcomponent.inf";
+
+    ApoPnpProvisionJournal journal;
+    if (!Expect(MakeJournal(current, &journal),
+            "the exact Windows 10 inbox fallback should enter a durable component update transaction")) {
+        return false;
+    }
+    if (!Expect(journal.operations[0].state == ApoPnpProvisionOperationState::Applied &&
+            journal.operations[1].state == ApoPnpProvisionOperationState::Applied &&
+            journal.operations[2].state == ApoPnpProvisionOperationState::Planned &&
+            PlanApoPnpProvisionRecovery(journal, 2, current).action ==
+                ApoPnpProvisionRecoveryAction::Execute,
+            "the already trusted packages allow only the targeted component update step")) {
+        return false;
+    }
+
+    JournalFiles files;
+    ApoPnpProvisionJournal loaded;
+    std::wstring error;
+    if (!Expect(SaveApoPnpProvisionJournal(files.Path(), journal, &error) &&
+            LoadApoPnpProvisionJournal(files.Path(), &loaded, &error) &&
+            PlanApoPnpProvisionRecovery(loaded, 2, current).action ==
+                ApoPnpProvisionRecoveryAction::Execute,
+            "a restarted manager can resume from the protected package transaction and fresh fallback observation")) {
+        return false;
+    }
+    if (!Expect(BeginApoPnpProvisionOperation(&loaded, 2, current, &error) &&
+            PlanApoPnpProvisionRecovery(loaded, 2, current).action ==
+                ApoPnpProvisionRecoveryAction::RetryAfterCrash,
+            "the exact-device inbox-to-product update is safely retryable after a durable intent")) {
+        return false;
+    }
+
+    current.component = ApoPnpComponentObservation::ExactReady;
+    current.componentPublishedInfPath = L"oem67.inf";
+    if (!Expect(PlanApoPnpProvisionRecovery(loaded, 2, current).action ==
+            ApoPnpProvisionRecoveryAction::RecordAppliedAfterCrash &&
+            RecordApoPnpProvisionOperationRecovered(&loaded, 2, current, &error),
+            "an exact product-package readback records the update without reinstalling")) {
+        return false;
+    }
+    if (!Expect(loaded.phase == ApoPnpProvisionPhase::ComponentReady,
+            "the verified inbox fallback migration reaches ComponentReady")) {
+        return false;
+    }
+
+    auto wrongFallback = MakeMissingSnapshot();
+    MarkExtensionTrusted(&wrongFallback);
+    MarkComponentPackageTrusted(&wrongFallback);
+    wrongFallback.component =
+        ApoPnpComponentObservation::MicrosoftInboxFallbackReady;
+    wrongFallback.componentInstanceId = current.componentInstanceId;
+    wrongFallback.componentPublishedInfPath = L"oem999.inf";
+    ApoPnpProvisionJournal rejected;
+    return Expect(!MakeJournal(wrongFallback, &rejected),
+        "a fallback label with a different installed INF is rejected before the journal can authorize migration");
+}
+
 bool TestExistingComponentizedEfxReferenceAllowsPackageRefresh() {
     using namespace meeting_audio;
     const auto target = MakeTarget();
@@ -841,6 +908,7 @@ int RunTests() {
     int failures = 0;
     failures += TestOrderedProvisioningAndCrashRecovery() ? 0 : 1;
     failures += TestCompatibleOlderComponentUpgradeRecovery() ? 0 : 1;
+    failures += TestMicrosoftInboxFallbackComponentUpgradeRecovery() ? 0 : 1;
     failures += TestExistingComponentizedEfxReferenceAllowsPackageRefresh() ? 0 : 1;
     failures += TestSnapshotIdentityAndWaitStates() ? 0 : 1;
     failures += TestParentBaseDriverIdentity() ? 0 : 1;

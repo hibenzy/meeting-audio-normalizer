@@ -683,9 +683,34 @@ ApoComponentPreflightResult ClassifyApoEndpointComponentSnapshot(
             : L"Windows 10 requires a SoftwareComponent class component.";
         return result;
     }
+    if (!SameText(component.hardwareId, kSystemGainApoComponentHardwareId)) {
+        result.status = ApoComponentPreflightStatus::PackageMismatch;
+        result.reason = L"The installed APO component package does not match this build's ID or version.";
+        return result;
+    }
+    if (snapshot.osBuild < 22000 &&
+        SameText(component.publishedInfPath,
+            kApoWin10MicrosoftInboxComponentInf) &&
+        SameText(component.driverProvider,
+            kApoWin10MicrosoftInboxComponentProvider) &&
+        SameText(component.driverVersion,
+            kApoWin10MicrosoftInboxComponentVersion)) {
+        result.status = ApoComponentPreflightStatus::MicrosoftInboxFallbackReady;
+        result.reason = L"The exact APO child is using the Microsoft Windows 10 inbox fallback; a signed product package can be applied to this device instance.";
+        return result;
+    }
+    if (!component.publishedInfPath.empty() && component.started &&
+        SameText(component.driverProvider, kSystemGainApoComponentProvider) &&
+        SameText(component.driverVersion,
+            kSystemGainApoPreviousComponentDriverVersion)) {
+        result.status = ApoComponentPreflightStatus::PriorPackageUpdateCandidate;
+        result.reason = L"The exact APO child has the previous product package version; installation must verify its signed Driver Store identity before updating this device instance.";
+        return result;
+    }
     if (component.publishedInfPath.empty() ||
-        component.driverVersion != kSystemGainApoComponentDriverVersion ||
-        !SameText(component.hardwareId, kSystemGainApoComponentHardwareId)) {
+        !SameText(component.driverProvider,
+            kSystemGainApoComponentProvider) ||
+        component.driverVersion != kSystemGainApoComponentDriverVersion) {
         result.status = ApoComponentPreflightStatus::PackageMismatch;
         result.reason = L"The installed APO component package does not match this build's ID or version.";
         return result;
@@ -721,11 +746,16 @@ bool CanInstallApoEndpoint(ApoInstallPreflightStatus endpointStatus,
     }
     if (endpointStatus == ApoInstallPreflightStatus::ProductApoReferenceFound) {
         return productReferenceKind == ApoProductReferenceKind::Componentized &&
-            componentStatus == ApoComponentPreflightStatus::Ready;
+            (componentStatus == ApoComponentPreflightStatus::Ready ||
+                componentStatus ==
+                    ApoComponentPreflightStatus::PriorPackageUpdateCandidate);
     }
     if (!CanAppendApoToEndpointEfxChain(endpointStatus)) return false;
     return componentStatus == ApoComponentPreflightStatus::NotInstalled ||
-        componentStatus == ApoComponentPreflightStatus::Ready;
+        componentStatus == ApoComponentPreflightStatus::Ready ||
+        componentStatus ==
+            ApoComponentPreflightStatus::PriorPackageUpdateCandidate ||
+        componentStatus == ApoComponentPreflightStatus::MicrosoftInboxFallbackReady;
 }
 
 bool IsApoInstallParentHardwareIdSupported(
@@ -759,6 +789,10 @@ const wchar_t* ToString(ApoComponentPreflightStatus status) noexcept {
         case ApoComponentPreflightStatus::ComponentNotStarted: return L"COMPONENT_NOT_STARTED";
         case ApoComponentPreflightStatus::ComponentClassMismatch: return L"COMPONENT_CLASS_MISMATCH";
         case ApoComponentPreflightStatus::PackageMismatch: return L"PACKAGE_MISMATCH";
+        case ApoComponentPreflightStatus::PriorPackageUpdateCandidate:
+            return L"PRIOR_PACKAGE_UPDATE_CANDIDATE";
+        case ApoComponentPreflightStatus::MicrosoftInboxFallbackReady:
+            return L"MICROSOFT_INBOX_FALLBACK_READY";
     }
     return L"UNKNOWN";
 }

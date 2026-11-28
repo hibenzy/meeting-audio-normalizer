@@ -215,6 +215,8 @@ int main() {
         component.hardwareId = meeting_audio::kSystemGainApoComponentHardwareId;
         component.deviceClass = L"SoftwareComponent";
         component.publishedInfPath = L"oem42.inf";
+        component.driverProvider =
+            meeting_audio::kSystemGainApoComponentProvider;
         component.driverVersion = meeting_audio::kSystemGainApoComponentDriverVersion;
         component.parentMatchesEndpointPath = true;
         component.present = true;
@@ -227,6 +229,59 @@ int main() {
     failures += !Expect(ClassifyApoEndpointComponentSnapshot(componentSnapshot).status ==
         ApoComponentPreflightStatus::Ready,
         "a started Win10 SoftwareComponent with matching package metadata is accepted");
+
+    componentSnapshot = MakeComponentSnapshot();
+    componentSnapshot.components[0].driverProvider =
+        meeting_audio::kSystemGainApoComponentProvider;
+    componentSnapshot.components[0].driverVersion =
+        meeting_audio::kSystemGainApoPreviousComponentDriverVersion;
+    failures += !Expect(ClassifyApoEndpointComponentSnapshot(componentSnapshot).status ==
+            ApoComponentPreflightStatus::PriorPackageUpdateCandidate &&
+        CanInstallApoEndpoint(ApoInstallPreflightStatus::ReadyForPackage,
+            ApoProductReferenceKind::None,
+            ApoComponentPreflightStatus::PriorPackageUpdateCandidate, true) &&
+        !CanSelectApoEndpointForGain(ApoInstallPreflightStatus::ReadyForPackage,
+            ApoProductReferenceKind::None,
+            ApoComponentPreflightStatus::PriorPackageUpdateCandidate, false),
+        "the exact prior product package is an update candidate but cannot enable gain before signed package verification");
+    componentSnapshot.components[0].driverVersion = L"0.9.0.0";
+    failures += !Expect(ClassifyApoEndpointComponentSnapshot(componentSnapshot).status ==
+            ApoComponentPreflightStatus::PackageMismatch,
+        "an unknown older package version is not accepted as an update candidate");
+    componentSnapshot.components[0].driverVersion =
+        meeting_audio::kSystemGainApoPreviousComponentDriverVersion;
+    componentSnapshot.components[0].driverProvider = L"Untrusted Publisher";
+    failures += !Expect(ClassifyApoEndpointComponentSnapshot(componentSnapshot).status ==
+            ApoComponentPreflightStatus::PackageMismatch,
+        "the previous version is not an update candidate under another provider");
+
+    componentSnapshot = MakeComponentSnapshot();
+    componentSnapshot.components[0].publishedInfPath =
+        meeting_audio::kApoWin10MicrosoftInboxComponentInf;
+    componentSnapshot.components[0].driverProvider =
+        meeting_audio::kApoWin10MicrosoftInboxComponentProvider;
+    componentSnapshot.components[0].driverVersion =
+        meeting_audio::kApoWin10MicrosoftInboxComponentVersion;
+    failures += !Expect(ClassifyApoEndpointComponentSnapshot(componentSnapshot).status ==
+            ApoComponentPreflightStatus::MicrosoftInboxFallbackReady &&
+        CanInstallApoEndpoint(ApoInstallPreflightStatus::ReadyForPackage,
+            ApoProductReferenceKind::None,
+            ApoComponentPreflightStatus::MicrosoftInboxFallbackReady, true) &&
+        !CanSelectApoEndpointForGain(ApoInstallPreflightStatus::ReadyForPackage,
+            ApoProductReferenceKind::None,
+            ApoComponentPreflightStatus::MicrosoftInboxFallbackReady, false),
+        "the exact Win10 Microsoft inbox fallback is installable but cannot enable gain before migration");
+
+    componentSnapshot.components[0].driverProvider = L"Other Publisher";
+    failures += !Expect(ClassifyApoEndpointComponentSnapshot(componentSnapshot).status ==
+            ApoComponentPreflightStatus::PackageMismatch,
+        "an arbitrary provider using the inbox INF name is not treated as the Microsoft fallback");
+    componentSnapshot.components[0].driverProvider =
+        meeting_audio::kApoWin10MicrosoftInboxComponentProvider;
+    componentSnapshot.components[0].publishedInfPath = L"oem42.inf";
+    failures += !Expect(ClassifyApoEndpointComponentSnapshot(componentSnapshot).status ==
+            ApoComponentPreflightStatus::PackageMismatch,
+        "a product package with a different version is not treated as the Microsoft fallback");
 
     failures += !Expect(CanSelectApoEndpointForGain(
             ApoInstallPreflightStatus::ReadyForPackage,
@@ -266,6 +321,10 @@ int main() {
             ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended,
             ApoProductReferenceKind::None,
             ApoComponentPreflightStatus::Ready, true) &&
+        CanInstallApoEndpoint(
+            ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended,
+            ApoProductReferenceKind::None,
+            ApoComponentPreflightStatus::PriorPackageUpdateCandidate, true) &&
         !CanInstallApoEndpoint(
             ApoInstallPreflightStatus::ReadyForPackage,
             ApoProductReferenceKind::None,
@@ -288,6 +347,7 @@ int main() {
             ApoComponentPreflightStatus::ComponentNotStarted, true),
         "installation accepts only the matching already-linked component, never a ClassicGlobal chain");
 
+    componentSnapshot = MakeComponentSnapshot();
     componentSnapshot.osBuild = 22621;
     componentSnapshot.components[0].deviceClass = L"AudioProcessingObject";
     failures += !Expect(ClassifyApoEndpointComponentSnapshot(componentSnapshot).status ==

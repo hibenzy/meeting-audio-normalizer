@@ -52,6 +52,7 @@ enum class ApoPnpComponentObservation : std::uint32_t {
     TrustedOlderReady,
     Different,
     Ambiguous,
+    MicrosoftInboxFallbackReady,
 };
 
 enum class ApoPnpProvisionRecoveryAction {

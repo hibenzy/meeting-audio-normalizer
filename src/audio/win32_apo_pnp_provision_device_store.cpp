@@ -766,6 +766,7 @@ bool SameComponent(const ApoComponentDeviceSnapshot& left,
         SameName(left.hardwareId, right.hardwareId) &&
         SameName(left.deviceClass, right.deviceClass) &&
         SameName(left.publishedInfPath, right.publishedInfPath) &&
+        SameName(left.driverProvider, right.driverProvider) &&
         SameName(left.driverVersion, right.driverVersion) &&
         left.parentMatchesEndpointPath == right.parentMatchesEndpointPath &&
         left.present == right.present && left.started == right.started;
@@ -812,6 +813,7 @@ bool ObserveComponents(std::wstring_view parentInstanceId, std::uint32_t osBuild
     bool anyEndpointMissingComponent = false;
     bool allEndpointsMissingComponent = true;
     std::size_t endpointsWithComponent = 0;
+    std::size_t inboxFallbackEndpoints = 0;
     for (const auto* endpointPointer : parentEndpoints) {
         const auto& endpoint = *endpointPointer;
         if (!endpoint.endpointPresent || !endpoint.audioParentPresent ||
@@ -835,12 +837,20 @@ bool ObserveComponents(std::wstring_view parentInstanceId, std::uint32_t osBuild
             continue;
         }
         if (classified.status != ApoComponentPreflightStatus::Ready &&
+            classified.status !=
+                ApoComponentPreflightStatus::PriorPackageUpdateCandidate &&
+            classified.status !=
+                ApoComponentPreflightStatus::MicrosoftInboxFallbackReady &&
             classified.status != ApoComponentPreflightStatus::ComponentNotStarted) {
             provisionSnapshot->component = classified.status ==
                     ApoComponentPreflightStatus::Ambiguous
                 ? ApoPnpComponentObservation::Ambiguous
                 : ApoPnpComponentObservation::Different;
             return true;
+        }
+        if (classified.status ==
+                ApoComponentPreflightStatus::MicrosoftInboxFallbackReady) {
+            ++inboxFallbackEndpoints;
         }
         allEndpointsMissingComponent = false;
         if (endpoint.components.size() != 1) {
@@ -874,15 +884,52 @@ bool ObserveComponents(std::wstring_view parentInstanceId, std::uint32_t osBuild
     provisionSnapshot->componentPublishedInfPath =
         commonComponent->publishedInfPath;
 
+    if (inboxFallbackEndpoints != 0) {
+        if (inboxFallbackEndpoints != parentEndpoints.size()) {
+            provisionSnapshot->component =
+                ApoPnpComponentObservation::Ambiguous;
+            return true;
+        }
+        std::filesystem::path componentInf;
+        std::wstring signerName;
+        std::wstring packageError;
+        if (!SameName(commonComponent->deviceClass, L"SoftwareComponent") ||
+            !SameName(commonComponent->hardwareId,
+                kSystemGainApoComponentHardwareId) ||
+            !SameName(commonComponent->publishedInfPath,
+                kApoWin10MicrosoftInboxComponentInf) ||
+            !SameName(commonComponent->driverProvider,
+                kApoWin10MicrosoftInboxComponentProvider) ||
+            !SameName(commonComponent->driverVersion,
+                kApoWin10MicrosoftInboxComponentVersion) ||
+            !GetApoDriverStoreInfPath(commonComponent->publishedInfPath,
+                &componentInf, &packageError) ||
+            !ReadTrustedInfSignerName(componentInf, &signerName) ||
+            !SameName(signerName, L"Microsoft Windows")) {
+            provisionSnapshot->component = ApoPnpComponentObservation::Different;
+            return true;
+        }
+        provisionSnapshot->component =
+            ApoPnpComponentObservation::MicrosoftInboxFallbackReady;
+        return true;
+    }
+
     const std::wstring_view expectedClass = osBuild >= 22000
         ? L"AudioProcessingObject" : L"SoftwareComponent";
+    const bool expectedProductVersion = SameName(
+        commonComponent->driverVersion,
+        kSystemGainApoComponentDriverVersion);
+    const bool expectedPreviousProductVersion = SameName(
+        commonComponent->driverVersion,
+        kSystemGainApoPreviousComponentDriverVersion) &&
+        SameName(commonComponent->driverProvider,
+            kSystemGainApoComponentProvider);
     if (!commonComponent->present || !commonComponent->parentMatchesEndpointPath ||
         !SameName(commonComponent->parentInstanceId, parentInstanceId) ||
         !SameName(commonComponent->hardwareId,
             kSystemGainApoComponentHardwareId) ||
         !SameName(commonComponent->deviceClass, expectedClass) ||
-        !SameName(commonComponent->driverVersion,
-            kSystemGainApoComponentDriverVersion) ||
+        (!expectedProductVersion && !expectedPreviousProductVersion) ||
         commonComponent->publishedInfPath.empty()) {
         provisionSnapshot->component = ApoPnpComponentObservation::Different;
         return true;
@@ -1046,6 +1093,7 @@ bool InstallExtensionPackageForCurrentParent(
 bool InstallComponentPackageForCurrentParent(
     const ApoPnpProvisionJournal& journal,
     std::wstring_view componentInstanceId,
+    ApoPnpComponentObservation expectedComponent,
     const std::filesystem::path& componentInfPath,
     bool* rebootRequired,
     std::wstring* errorMessage) {
@@ -1101,22 +1149,66 @@ bool InstallComponentPackageForCurrentParent(
             errorMessage)) {
         return false;
     }
-    std::filesystem::path currentDriverStoreInf;
-    ApoPnpDriverPackageIdentity currentIdentity;
-    if (!GetApoDriverStoreInfPath(currentPublishedInfPath,
-            &currentDriverStoreInf, errorMessage) ||
-        !ReadSignedApoDriverPackageIdentity(currentDriverStoreInf,
-            &currentIdentity, nullptr, errorMessage)) {
-        return false;
-    }
-    if (SamePackageIdentity(currentIdentity, journal.componentPackage)) {
-        return true;
-    }
-    if (!IsTrustedCompatiblePackage(currentDriverStoreInf, componentInfPath,
-            journal.componentPackage, currentIdentity)) {
-        SetError(errorMessage,
-            L"所选软件组件当前绑定的驱动包既不是目标包，也不是同签名者的兼容旧版包。");
-        return false;
+    if (expectedComponent ==
+            ApoPnpComponentObservation::MicrosoftInboxFallbackReady) {
+        std::wstring currentProvider;
+        std::wstring currentVersion;
+        std::wstring currentClass;
+        std::vector<std::wstring> hardwareIds;
+        bool hasHardwareIds = false;
+        std::filesystem::path inboxInf;
+        std::wstring signerName;
+        const bool win10Target = journal.osBuild >= 19041 &&
+            journal.osBuild < 22000 &&
+            SameName(journal.profile, L"windows-10-x64");
+        if (!win10Target ||
+            !SameName(currentPublishedInfPath,
+                kApoWin10MicrosoftInboxComponentInf) ||
+            !ReadDevicePropertyString(set.get(), &componentDevice,
+                DEVPKEY_Device_DriverProvider, &currentProvider, errorMessage) ||
+            !ReadDevicePropertyString(set.get(), &componentDevice,
+                DEVPKEY_Device_DriverVersion, &currentVersion, errorMessage) ||
+            !ReadDevicePropertyString(set.get(), &componentDevice,
+                DEVPKEY_Device_Class, &currentClass, errorMessage) ||
+            !ReadDeviceHardwareIds(componentDevice.DevInst, &hardwareIds,
+                &hasHardwareIds, errorMessage) ||
+            !hasHardwareIds ||
+            std::none_of(hardwareIds.begin(), hardwareIds.end(),
+                [](const std::wstring& id) {
+                    return SameName(id, kSystemGainApoComponentHardwareId);
+                }) ||
+            !SameName(currentProvider,
+                kApoWin10MicrosoftInboxComponentProvider) ||
+            !SameName(currentVersion,
+                kApoWin10MicrosoftInboxComponentVersion) ||
+            !SameName(currentClass, L"SoftwareComponent") ||
+            !GetApoDriverStoreInfPath(currentPublishedInfPath, &inboxInf,
+                errorMessage) ||
+            !ReadTrustedInfSignerName(inboxInf, &signerName) ||
+            !SameName(signerName, L"Microsoft Windows")) {
+            if (errorMessage != nullptr && errorMessage->empty()) {
+                *errorMessage = L"组件已不再匹配经过 Microsoft 签名核验的 Windows 10 通用占位驱动；拒绝迁移。";
+            }
+            return false;
+        }
+    } else {
+        std::filesystem::path currentDriverStoreInf;
+        ApoPnpDriverPackageIdentity currentIdentity;
+        if (!GetApoDriverStoreInfPath(currentPublishedInfPath,
+                &currentDriverStoreInf, errorMessage) ||
+            !ReadSignedApoDriverPackageIdentity(currentDriverStoreInf,
+                &currentIdentity, nullptr, errorMessage)) {
+            return false;
+        }
+        if (SamePackageIdentity(currentIdentity, journal.componentPackage)) {
+            return true;
+        }
+        if (!IsTrustedCompatiblePackage(currentDriverStoreInf, componentInfPath,
+                journal.componentPackage, currentIdentity)) {
+            SetError(errorMessage,
+                L"所选软件组件当前绑定的驱动包既不是目标包，也不是同签名者的兼容旧版包。");
+            return false;
+        }
     }
 
     if (!SetupDiBuildDriverInfoList(set.get(), &componentDevice,
@@ -1570,9 +1662,12 @@ bool Win32ApoPnpProvisionDeviceStore::ApplyIfExpected(
             &publishedInfName, errorMessage);
     }
     case ApoPnpProvisionOperationKind::InstallParentExtension:
-        if (live.component == ApoPnpComponentObservation::TrustedOlderReady) {
+        if (live.component == ApoPnpComponentObservation::TrustedOlderReady ||
+            live.component ==
+                ApoPnpComponentObservation::MicrosoftInboxFallbackReady) {
             return InstallComponentPackageForCurrentParent(journal,
                 live.componentInstanceId,
+                live.component,
                 componentPackageDirectory_ / journal.componentPackage.infName,
                 rebootRequired, errorMessage);
         }

@@ -1,6 +1,6 @@
 # 会话音量到顶后的 APO 增益与播放设备选择
 
-**当前进度（2026-11-28，本机 .100）**　分支为 codex/apo-device-gain-plan。在本机默认 Realtek Render 端点 {0.0.0.00000000}.{712bcb7a-9299-40e5-a8bc-cd6048f1ac57} 完成 TEST_ONLY ClassicGlobal APO 安装事务 {A2E90ADA-5BCF-427E-9996-1499D475E9E1}；事务后读回的 EFX 链保留 Realtek OEM 与 Equalizer APO，并加入产品 APO，Equalizer APO PreMix 未改。播放期间确认 AudioDG 同时加载 Realtek、Equalizer APO 和产品 DLL。GUI 低幅测试音在会话音量 100% 时报告最高 +6.0 dB；将目标降至接近输入 RMS 后报告 0 dB，后续运行恢复目标后再次报告 +6.0 dB；停止后 GUI 显示已恢复原始音量。Release 构建、CTest 22/22 与 CLI self-test 通过。软件安装、加载及受控增益路径在本机 Realtek 上有运行证据；物理声学输出、静音/路由变化和本机其它设备仍未验收。组件化安装路径在本机未能实例化，本轮采用 ClassicGlobal 路径；设备选择器和安装管理器现能将它识别为已安装的另一种产品路径，不会误作组件化升级或重复安装。.14 仍按用户要求暂缓，Win11 与其它 Windows 设备未作验收。当前细节以文末 C2-24 为准。
+**当前进度（2026-11-28，本机 .100）**　分支为 codex/apo-device-gain-plan。在本机默认 Realtek Render 端点 {0.0.0.00000000}.{712bcb7a-9299-40e5-a8bc-cd6048f1ac57} 完成 TEST_ONLY ClassicGlobal APO 安装事务 {A2E90ADA-5BCF-427E-9996-1499D475E9E1}；事务后读回的 EFX 链保留 Realtek OEM 与 Equalizer APO，并加入产品 APO，Equalizer APO PreMix 未改。播放期间确认 AudioDG 同时加载 Realtek、Equalizer APO 和产品 DLL。GUI 低幅测试音在会话音量 100% 时报告最高 +6.0 dB；将目标降至接近输入 RMS 后报告 0 dB，后续运行恢复目标后再次报告 +6.0 dB；停止后 GUI 显示已恢复原始音量。Release 构建、CTest 22/22 与 CLI self-test 通过。最新只读基线再次确认该 EFX 组合链，Realtek 产品组件子设备为 Started、`oem67.inf`、版本 `1.0.0.0`；另一 `oem26.inf` 绑定 Intel HDMI 父设备。当前增益功能仍沿用已验收的 ClassicGlobal 路径，组件化升级不能越过安装类型门禁。新版设备选择器的当前可视提示和物理声学输出、静音/路由变化、本机其它端点仍未验收。`.14` 仍按用户要求暂缓，Win11 与其它 Windows 设备未作验收。当前细节以文末 C2-26 为准。
 
 **2026-11-25 历史观察（当前状态见 C2-9）。** 当天 `.100` WASAPI 只读枚举共 18 个 Render 端点，唯一 `ACTIVE` 端点为默认 Realtek；NVIDIA 目标 `{61E5A091-0D73-4344-A6D0-C2B3EDAF485A}` 为 `NOTPRESENT`。15:40 后置设备基线确认 Realtek P17 `{A89D1151-AD5E-4B47-B21C-34B1FE5AF14D}` 仍为活动默认输出，旧 R6 CLSID `{743DBBC0-7F11-4AC0-9D8E-77841AC10A01}` 已从 Composite EFX 链清除；当时预检报 `EFFECT_CHAIN_UNVERIFIED`，因为 Equalizer APO 的 legacy EFX 与 Realtek OEM Composite EFX 同时存在，处理顺序尚未验证。仅恢复了 Composite 值到同一 HDAUDIO 父设备保存的 OEM 基线 `{A29EB043-6CE2-4ee2-B38C-F58719E0D88F}`；Equalizer APO 的 `{EC1CC9CE-…}` EFX、`{EACD2258-…}` PreMix 和其它 FxProperties 均保留。该端点随后因父设备重枚举换为 C2-9 记录的新 GUID；当天独立后置基线 `build-vs-verify/local-100-baseline-20261125-r2-post-cleanup.json` SHA-256 `8D7E1CCF791C75A767D0BE1F345ECFE0E439E442C1704D6088BBFD35D44FD547`，清理材料见 `build-vs-verify/local100-realtek-r6-cleanup-20261125/`。
 
@@ -1017,3 +1017,25 @@ ctest --test-dir build-vs -C Release --output-on-failure
 **验证。** 新增单元用例覆盖截图中的 Realtek OEM + Equalizer APO + ClassicGlobal CLSID 组合、两种产品 CLSID 的识别、ClassicGlobal 对组件化安装的拒绝，以及组件化刷新仅接受唯一匹配组件引用的条件。包含本轮代码变更的 Release 构建、CTest 22/22 和 CLI `self-test` 均通过。本次桌面窗口枚举没有返回可检查的 Meeting Audio Normalizer 窗口，因此新的设备选择器提示文案未做可视化实测；这不影响分类器测试结果。
 
 **判定与剩余工作。** ClassicGlobal 与组件化安装的状态区分和安全门禁：**PASS（代码与单元测试）**；对已安装 ClassicGlobal 端点再次发起组件安装时的设备/注册表写入：**NONE**；本机 Realtek ClassicGlobal 增益运行结果：**沿用 C2-22 PASS**；新版设备选择器可视提示：**NOT_RUN**；ClassicGlobal 到组件化迁移：**NOT_RUN，须先具备已验证的组件化 Win10 运行路径与独立回滚事务**。本轮及下一步继续仅限本机 `.100`，`.14` 未操作。物理声学输出、静音/路由变化及其它真实端点仍未验收，不能据此宣称跨设备产品验收完成。
+
+#### C2-25 实现与签名预检：旧组件包精确升级候选和 Win10 本机验证准备（2026-11-28）
+
+**范围与现场边界。** 本轮仅更新安装状态识别、签名包版本和验证记录；没有对本机端点执行 PnP 更新、安装/恢复事务、FxProperties 写入或重启音频服务，也没有操作 `.14`。本机正在使用的 Realtek ClassicGlobal 效果链与 C2-22/C2-23 现场读数保持分开记录；本轮准备的 1.0.1.0 包不是“迁移成功”或“已安装”的证据。
+
+**实现。** APO 组件包版本由 `1.0.0.0` 提升至 `1.0.1.0`，同步 Win10/Win11 INF 模板、包构建和清单校验。状态机只把 provider 精确为 `Meeting Audio Normalizer`、版本精确为 `1.0.0.0` 且 PnP 子设备处于 started 状态的既有产品包标记为 `PriorPackageUpdateCandidate`；未知版本、provider 或设备实例不匹配仍拒绝。该候选仅允许进入签名包及目标 INF/CAT 校验，再以精确设备子实例执行驱动更新；它不会提前启用增益，也不会把端点上的 ClassicGlobal CLSID 当成组件化包的刷新目标。ClassicGlobal 继续复用 C2-24 已识别的现有路径；跨安装日志的 Global→组件化迁移仍不在当前实现能力内，必须先设计并验证独立、可恢复的迁移事务。
+
+**验证。** Release 构建成功，CTest **22/22** 通过，CLI `self-test` 通过；组件包 InfVerif/Inf2Cat 无错误或警告。Win10 TEST_ONLY 候选包的管理器、APO DLL、扩展 CAT 和组件 CAT 均通过 SignTool 验证，INF/CAT 成员关系及扩展 INF 与已信任 Driver Store CAT 的精确匹配已验证。SetupAPI 使用完整 SDK `SP_INF_SIGNER_INFO_V2_W` 结构读回 `0xE0000241`（可信发布者 Authenticode 结果），由产品签名分类器作为可继续执行精确 INF/CAT 身份校验的状态接受；曾出现的 `0xE000023E` 来自本地一次性 PowerShell 验证器结构少了 `SignerScore`，不是本轮 INF 或签名包错误。签名报告里的 `result` 文本曾因该临时报告脚本的有符号十六进制比较而误写为 `Rejected`；在用于后续操作前已修正为与 `0xE0000241` 和产品分类器一致的结果。以上签名验证均不等于 SetupAPI 对设备完成更新，也不等于 AudioDG 加载或实际增益。
+
+**下一步可执行顺序。** (1) 使用当前 Release GUI（二进制须来自 `build-vs-verify`）打开 APO 设备选择器，只读确认 Realtek 设备显示“复用当前 ClassicGlobal 安装/已安装”，而不是启动 `--install` 或管理员事务；如果当前选择器状态不匹配，先修 UI/预检并增加设备现场夹具测试；(2) 确认主窗口仍能绑定当前 Realtek 端点、显示现有 APO 状态，并在不改写 EFX 链的条件下完成受控音频检查；与 C2-22 已完成的增益 E2E 对照，重新验证进程/GUI状态、停止恢复和主音量不变；(3) 把现存 Realtek `oem67.inf` 1.0.0.0 组件包暂按历史组件化安装残留处理，不在 ClassicGlobal 正在工作的端点上直接更新，不移除 `oem67.inf`，也不触发全局安装；若以后决定迁移，先实现跨 Global/PnP 日志的统一父事务：保存完整 EFX 与包状态、对 Global 解绑和组件包绑定做有序提交、每步持久化、故障时按快照回滚，并为每个崩溃点增加可重放测试；(4) 迁移实现通过模拟器/故障注入、构建与 CTest 后，再在可恢复窗口设计一次 TEST_ONLY 迁移；(5) 本机迁移前后分别核对端点链、Realtek/EAPO 顺序、PnP 子设备、AudioDG模块及实际增益；只有正向和回滚路径均有证据后，才评估其它设备族或 `.14`。任何现场变化或前置状态不符都停止，保存 attempt ID、日志和快照，不重复盲试。
+
+**判定。** 本轮代码状态分类及自动化回归：**PASS**；Win10 TEST_ONLY 签名候选包准备及签名/清单/INF 静态验证：**PASS**；本机 1.0.1.0 目标设备更新：**NOT_RUN**；本机新版 GUI 可视预检、PnP 更新结果、AudioDG 加载及更新后增益运行：**NOT_RUN**；ClassicGlobal 迁移：**NOT_RUN / 当前未实现安全迁移事务**；`.14`、Win11 和其它端点未操作/未验收。当前可主张的是本机先前验证过的 ClassicGlobal 功能及这轮针对旧组件包候选状态的代码验证，不能主张本机组件化安装或“产品完成”。
+
+#### C2-26 只读现场复核：Realtek Global 与残留组件包的关系（2026-11-28）
+
+**现场证据。** 本轮只读复核本机 DESKTOP-P4KE07O / Windows 10 build 19044。活动播放端点仍为 `SWD\MMDEVAPI\{0.0.0.00000000}.{712BCB7A-9299-40E5-A8BC-CD6048F1AC57}`，扬声器/听筒 Realtek Audio，状态 OK。其 FxProperties 的 Endpoint Effects 多字符串 `{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},15` 包含 Realtek OEM `{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}`、Equalizer APO `{EC1CC9CE-FAED-4822-828A-82A81A6F018F}` 与产品 ClassicGlobal `{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}`；未找到组件化 CLSID `{5942E524-E2ED-4EAB-A5B7-9B2587240838}`。此结果确认设备当前通过此前验收的 Global 链运行。
+
+PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-47F580A7E729}#SYSTEMGAINAPO&5&D0A51B8&0` 的 parent 精确映射到 Realtek HDAUDIO 父设备 `HDAUDIO\FUNC_01&VEN_10EC&DEV_0298&SUBSYS_10280774&REV_1001\4&2e17cfb4&0&0001`；`pnputil /enum-devices ... /drivers` 显示状态 Started、当前最佳/已装 `oem67.inf`、provider `Meeting Audio Normalizer`、版本 `1.0.0.0`，hardware ID 为 `SWC\VEN_MAN&CID_SYSTEM_GAIN_APO`。同一设备列表中的 `oem26.inf` 为 outranked；PnP 属性只读映射证明它的组件实例 parent 是 Intel HDMI `HDAUDIO\FUNC_01&VEN_8086&DEV_280B...`，不是 Realtek 目标。只读复核没有改变设备、注册表或音频服务。
+
+**处理决定。** 这个 PnP 子组件存在并处于 Started，不代表它当前承载端点效果：当前端点实际链为 ClassicGlobal，组件化 CLSID 不在 Endpoint Effects 列表中。故 `oem67.inf` 的 1.0.1.0 候选更新不是当前增益功能的必要步骤，也不能用来测试“复用现有 ClassicGlobal”。本机保持原状；先核验新版 GUI 对 Global 已安装状态的提示并重复可控运行检查。组件包更新/Global→组件化迁移必须等统一恢复事务具备并通过故障注入，再另行安排。未操作 `.14`。
+
+**判定。** 活动端点与当前 Global/EAPO/OEM 效果链：**PASS（只读现场快照）**；Realtek 旧版 PnP 子组件身份、provider、版本、启动状态及 parent：**PASS（只读 PnP 核对）**；Intel HDMI `oem26.inf` 与 Realtek 目标区分：**PASS**；PnP 更新、端点 FxProperties 写入、音频服务重启：**NONE**；组件化迁移：**NOT_RUN**。

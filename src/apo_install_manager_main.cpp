@@ -292,9 +292,13 @@ bool BuildInstallTransactions(
         }
         const auto component = ClassifyApoEndpointComponentSnapshot(*snapshot);
         if (component.status != ApoComponentPreflightStatus::NotInstalled &&
-            component.status != ApoComponentPreflightStatus::Ready) {
+            component.status != ApoComponentPreflightStatus::Ready &&
+            component.status !=
+                ApoComponentPreflightStatus::PriorPackageUpdateCandidate &&
+            component.status !=
+                ApoComponentPreflightStatus::MicrosoftInboxFallbackReady) {
             if (errorMessage != nullptr) {
-                *errorMessage = L"安装请求只接受组件尚未安装或本版本组件已精确就绪的播放端点；其他状态需先独立修复或恢复。";
+                *errorMessage = L"安装请求只接受组件尚未安装、本版本组件已精确就绪，或已核验的 Windows 10 Microsoft 通用回退组件；其他状态需先独立修复或恢复。";
             }
             return false;
         }
