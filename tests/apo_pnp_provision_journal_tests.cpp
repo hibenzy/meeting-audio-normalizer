@@ -620,8 +620,19 @@ bool TestExistingComponentizedEfxReferenceAllowsPackageRefresh() {
         kCompositeEfxEndpointEffectValueName,
         {L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}",
          L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"}));
-    return Expect(!MakeJournal(current, std::move(classicFx), &rejected),
-        "classic global APO references never enter the component package refresh path");
+    ApoPnpProvisionJournal migrationParent;
+    const bool globalBaselineAccepted = MakeJournal(
+        current, classicFx, &migrationParent);
+    const std::vector<ApoEndpointFxSnapshot> globalBaselineSnapshots{classicFx};
+    return Expect(globalBaselineAccepted &&
+            migrationParent.phase == ApoPnpProvisionPhase::ComponentReady &&
+            std::all_of(migrationParent.operations.begin(),
+                migrationParent.operations.end(), [](const auto& operation) {
+                    return operation.state == ApoPnpProvisionOperationState::Applied;
+                }) &&
+            AreApoPnpProvisionEndpointFxSnapshotsUnchanged(
+                migrationParent, globalBaselineSnapshots),
+        "a ready component parent can durably carry an unchanged ClassicGlobal baseline into the explicit migration workflow");
 }
 
 bool TestSnapshotIdentityAndWaitStates() {

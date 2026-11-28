@@ -331,6 +331,7 @@ int RunTests() {
     using meeting_audio::ApoInstallJournalRecoveryAction;
     using meeting_audio::BeginApoInstallJournalOperation;
     using meeting_audio::BuildApoInstallJournalForEndpoint;
+    using meeting_audio::BuildApoComponentizedMigrationJournalForEndpoint;
     using meeting_audio::BuildApoInstallRestoreJournal;
     using meeting_audio::CompleteApoInstallJournalOperation;
     using meeting_audio::LoadApoInstallJournal;
@@ -470,6 +471,71 @@ int RunTests() {
             L"{ABACABAE-1111-2222-3333-444444444444}", std::wstring(64, L'A'),
             std::wstring(64, L'B'), &rejectedLegacyRefresh, &error),
         "an existing classic global APO reference must not be mistaken for a component refresh");
+
+    constexpr wchar_t kClassicGlobalApo[] =
+        L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}";
+    auto classicGlobalFx = installFx;
+    const auto classicGlobalComposite = MakeMultiStringListValue(
+        meeting_audio::kCompositeEfxEndpointEffectValueName,
+        {kFirstExistingEfx, kClassicGlobalApo, kSecondExistingEfx});
+    classicGlobalFx.values.push_back(classicGlobalComposite);
+    const auto migrationSnapshot = MakeDeviceSnapshot(classicGlobalFx);
+    ApoInstallJournal migrationJournal;
+    const auto migrationBuilt =
+        BuildApoComponentizedMigrationJournalForEndpoint(
+            migrationSnapshot,
+            L"{ABACABAF-1111-2222-3333-444444444444}", std::wstring(64, L'C'),
+            std::wstring(64, L'D'), &migrationJournal, &error);
+    const auto migratedComposite = MakeMultiStringListValue(
+        meeting_audio::kCompositeEfxEndpointEffectValueName,
+        {kFirstExistingEfx, kComponentizedApo, kSecondExistingEfx});
+    failures += !Expect(migrationBuilt &&
+        migrationJournal.phase == ApoInstallJournalPhase::Prepared &&
+        migrationJournal.operations.size() == 1 &&
+        migrationJournal.originalFx.values.size() == classicGlobalFx.values.size() &&
+        SameValue(migrationJournal.originalFx.values.back(),
+            classicGlobalComposite) &&
+        migrationJournal.operations[0].kind ==
+            meeting_audio::ApoInstallJournalOperationKind::SetFxValue &&
+        SameValue(migrationJournal.operations[0].expectedCurrent,
+            classicGlobalComposite) &&
+        SameValue(migrationJournal.operations[0].desiredValue,
+            migratedComposite) &&
+        ValidateApoInstallJournal(migrationJournal, &error),
+        "ClassicGlobal migration journals one in-place Composite EFX replacement and preserves the exact original snapshot");
+
+    bool migrationRestoreBuilt = false;
+    ApoInstallJournal migrationRestore;
+    if (migrationBuilt && migrationJournal.operations.size() == 1) {
+        auto migratedFx = classicGlobalFx;
+        migratedFx.values.back() = migratedComposite;
+        auto appliedMigration = migrationJournal;
+        appliedMigration.phase = ApoInstallJournalPhase::AppliedPendingValidation;
+        appliedMigration.operations[0].state =
+            meeting_audio::ApoInstallJournalOperationState::Applied;
+        migrationRestoreBuilt = BuildApoInstallRestoreJournal(
+            appliedMigration, MakeDeviceSnapshot(migratedFx),
+            L"{ABACABB0-1111-2222-3333-444444444444}",
+            &migrationRestore, &error);
+    }
+    failures += !Expect(migrationRestoreBuilt &&
+        migrationRestore.phase == ApoInstallJournalPhase::RestorePending &&
+        !migrationRestore.operations.empty() &&
+        SameValue(migrationRestore.operations.front().desiredValue,
+            classicGlobalComposite) &&
+        ValidateApoInstallJournal(migrationRestore, &error),
+        "the migration journal can restore the exact pre-migration ClassicGlobal EFX value");
+
+    auto duplicateClassicGlobalFx = classicGlobalFx;
+    duplicateClassicGlobalFx.values.push_back(MakeStringRegistryValue(
+        L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7",
+        kClassicGlobalApo));
+    ApoInstallJournal rejectedDuplicateMigration;
+    failures += !Expect(!BuildApoComponentizedMigrationJournalForEndpoint(
+            MakeDeviceSnapshot(duplicateClassicGlobalFx),
+            L"{ABACABB1-1111-2222-3333-444444444444}", std::wstring(64, L'G'),
+            std::wstring(64, L'H'), &rejectedDuplicateMigration, &error),
+        "migration rejects duplicate ClassicGlobal references across EFX values");
 
     if (preserveParallelBuilt) {
         auto installedParallelFx = parallelEfx;

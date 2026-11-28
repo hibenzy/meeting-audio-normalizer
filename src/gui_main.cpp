@@ -156,6 +156,7 @@ struct ApoDeviceSelectorRow {
         ApoProductReferenceKind::None;
     std::wstring status;
     bool selectable = false;
+    bool migrationCandidate = false;
     bool productEffectLinked = false;
     bool missingEndpoint = false;
 };
@@ -675,6 +676,7 @@ INT_PTR CALLBACK ApoDeviceSelectorDialogProc(
         switch (LOWORD(wParam)) {
         case IDOK:
         case IDC_APO_RESTORE_SELECTED:
+        case IDC_APO_MIGRATE_SELECTED:
         case IDC_APO_INSTALL_SELECTED: {
             HWND list = GetDlgItem(dialog, IDC_APO_DEVICE_LIST);
             const auto initialSelections = context->initialSelections;
@@ -1953,6 +1955,10 @@ void GuiApp::ShowApoDeviceSelector() {
                             preflight.status, preflight.productReferenceKind,
                             componentPreflight.status,
                             supportedAudioParent);
+                        row.migrationCandidate =
+                            meeting_audio::CanMigrateClassicGlobalApoEndpoint(
+                                preflight.status, preflight.productReferenceKind,
+                                componentPreflight.status, supportedAudioParent);
                         const bool gainCandidate = CanSelectApoEndpointForGain(
                             preflight.status, preflight.productReferenceKind,
                             componentPreflight.status,
@@ -1967,7 +1973,8 @@ void GuiApp::ShowApoDeviceSelector() {
                                 componentPreflight.status ==
                                     ApoComponentPreflightStatus::MicrosoftInboxFallbackReady)) {
                             row.status = L"当前测试包不匹配此设备硬件 ID";
-                        } else if (!installCandidate && !gainCandidate) {
+                        } else if (!installCandidate && !gainCandidate &&
+                            !row.migrationCandidate) {
                             switch (componentPreflight.status) {
                             case ApoComponentPreflightStatus::InvalidEndpoint:
                             case ApoComponentPreflightStatus::EndpointNotFound:
@@ -2023,10 +2030,12 @@ void GuiApp::ShowApoDeviceSelector() {
                             row.selectable = true;
                             if (preflight.productReferenceKind ==
                                 ApoProductReferenceKind::ClassicGlobal) {
-                                row.status = componentPreflight.status ==
-                                        ApoComponentPreflightStatus::Ready
-                                    ? L"ClassicGlobal APO 已关联；复用当前链并等待运行时回调验证"
-                                    : L"ClassicGlobal 注册已找到；复用当前链，不重复安装";
+                                row.status = row.migrationCandidate
+                                    ? L"ClassicGlobal APO 已关联；可用“迁移”切换到已核验的组件化包"
+                                    : componentPreflight.status ==
+                                            ApoComponentPreflightStatus::Ready
+                                        ? L"ClassicGlobal APO 已关联；复用当前链并等待运行时回调验证"
+                                        : L"ClassicGlobal 注册已找到；复用当前链，不重复安装";
                             } else if (installCandidate && endpointCanAppend) {
                                 if (endpointSnapshot.endpointPresent &&
                                     endpointSnapshot.supportedAudioParentFound &&
@@ -2104,10 +2113,12 @@ void GuiApp::ShowApoDeviceSelector() {
         return;
     }
     if (result != IDOK && result != IDC_APO_INSTALL_SELECTED &&
+        result != IDC_APO_MIGRATE_SELECTED &&
         result != IDC_APO_RESTORE_SELECTED) {
         return;
     }
     const bool installRequested = result == IDC_APO_INSTALL_SELECTED;
+    const bool migrationRequested = result == IDC_APO_MIGRATE_SELECTED;
     bool restoreRequested = result == IDC_APO_RESTORE_SELECTED;
     std::vector<std::wstring> installedEndpointIds;
     for (const auto& row : context.rows) {
@@ -2141,7 +2152,8 @@ void GuiApp::ShowApoDeviceSelector() {
         restoreRequested = true;
         restoreEndpointIds = selectionChanges.restoreEndpointIds;
     }
-    if (installRequested && !selectionChanges.restoreEndpointIds.empty()) {
+    if ((installRequested || migrationRequested) &&
+        !selectionChanges.restoreEndpointIds.empty()) {
         SetStatus(L"请先保存选择以恢复已取消勾选设备，再单独安装新设备；本次没有保存选择或请求管理员权限。");
         return;
     }
@@ -2290,9 +2302,86 @@ void GuiApp::ShowApoDeviceSelector() {
         return;
     }
 
-    apoSelectedRenderEndpointIds_ = std::move(context.selections);
+    apoSelectedRenderEndpointIds_ = context.selections;
     RefreshApoPreflightStatus(true);
     ApplyRuntimeSliderChanges();
+    if (migrationRequested) {
+        if (context.selections.empty() || context.selections.size() > 128) {
+            SetStatus(L"迁移请求必须包含 1 到 128 个播放端点。未申请管理员权限。");
+            return;
+        }
+        std::vector<std::wstring> endpointGuids;
+        endpointGuids.reserve(context.selections.size());
+        for (const auto& selectedId : context.selections) {
+            const auto selected = std::find_if(context.rows.begin(), context.rows.end(),
+                [&selectedId](const ApoDeviceSelectorRow& row) {
+                    return row.endpoint.direction == AudioEndpointDirection::Playback &&
+                        !row.missingEndpoint && row.endpoint.id == selectedId;
+                });
+            if (selected == context.rows.end() || !selected->migrationCandidate ||
+                selected->productReferenceKind != ApoProductReferenceKind::ClassicGlobal) {
+                SetStatus(L"迁移只接受 ClassicGlobal 引用、受支持设备父链及可安装组件状态；请只保留符合条件的设备选择。未申请管理员权限。");
+                return;
+            }
+            const std::size_t guidMarker = selected->endpoint.id.rfind(L".{");
+            if (guidMarker == std::wstring::npos || selected->endpoint.id.back() != L'}') {
+                SetStatus(L"无法从所选迁移端点取得 GUID；未申请管理员权限。");
+                return;
+            }
+            endpointGuids.push_back(selected->endpoint.id.substr(guidMarker + 1));
+        }
+        const auto executableDirectory = ApplicationDirectory();
+        if (!executableDirectory.has_value()) {
+            SetStatus(L"无法定位程序目录；未申请管理员权限。");
+            return;
+        }
+        const auto managerPath = *executableDirectory /
+            L"meeting_normalizer_apo_manager.exe";
+        std::error_code fileError;
+        if (!std::filesystem::is_regular_file(managerPath, fileError) || fileError) {
+            SetStatus(L"找不到 APO 安装管理器；未申请管理员权限。");
+            return;
+        }
+        if (!IsTrustedAuthenticodeFile(managerPath)) {
+            SetStatus(L"APO 安装管理器没有 Windows 信任的 Authenticode 签名；未申请管理员权限。");
+            return;
+        }
+        std::vector<std::wstring_view> requestArguments{L"--migrate-global"};
+        requestArguments.reserve(endpointGuids.size() + 1);
+        for (const auto& endpointGuid : endpointGuids) {
+            requestArguments.push_back(endpointGuid);
+        }
+        meeting_audio::ApoInstallManagerRequest request;
+        std::wstring requestError;
+        if (!meeting_audio::ParseApoInstallManagerRequest(
+                requestArguments, &request, &requestError)) {
+            SetStatus(L"无法构造受限迁移请求；未申请管理员权限。\r\n" + requestError);
+            return;
+        }
+        std::wstring parameters = L"--migrate-global";
+        for (const auto& endpointGuid : request.endpointGuids) {
+            parameters += L" " + endpointGuid;
+        }
+        SHELLEXECUTEINFOW launch{};
+        launch.cbSize = sizeof(launch);
+        launch.hwnd = window_;
+        launch.lpVerb = L"runas";
+        launch.lpFile = managerPath.c_str();
+        launch.lpParameters = parameters.c_str();
+        launch.lpDirectory = executableDirectory->c_str();
+        launch.nShow = SW_SHOWNORMAL;
+        if (!ShellExecuteExW(&launch)) {
+            const DWORD errorCode = GetLastError();
+            SetStatus(errorCode == ERROR_CANCELLED
+                ? L"已取消管理员授权；没有提交 ClassicGlobal 迁移请求。"
+                : std::format(L"无法启动 APO 安装管理器（Windows 错误 {}）。", errorCode));
+            return;
+        }
+        SetStatus(std::format(
+            L"已启动管理员迁移管理器，准备处理 {} 个端点；请核对 ClassicGlobal→组件化切换说明后确认。旧注册与组件包保留，结果由事务管理器报告。",
+            request.endpointGuids.size()));
+        return;
+    }
     if (!installRequested) {
         SetStatus(std::format(
             L"已保存 {} 个播放设备选择；{} 个可预检安装目标分为 {} 个父设备事务。",

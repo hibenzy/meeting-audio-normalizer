@@ -74,11 +74,14 @@ int main() {
     using meeting_audio::AreApoGlobalAudioEngineRegistrationValuesCompatible;
     using meeting_audio::ClassifyApoEndpointFxSnapshot;
     using meeting_audio::CanPreserveExistingApoComponentizedEfxReference;
+    using meeting_audio::CanPreserveExistingApoClassicGlobalEfxReference;
     using meeting_audio::CanInstallApoEndpoint;
+    using meeting_audio::CanMigrateClassicGlobalApoEndpoint;
     using meeting_audio::CanSelectApoEndpointForGain;
     using meeting_audio::ExtractApoEndpointEfxChain;
     using meeting_audio::BuildClassicGlobalApoEndpointEfxChain;
     using meeting_audio::BuildClassicGlobalApoMigrationChain;
+    using meeting_audio::BuildComponentizedApoMigrationChain;
     using meeting_audio::IsApoInstallParentHardwareIdSupported;
     using meeting_audio::IsApoEndpointSelectionChangeAllowed;
     using meeting_audio::ParsePnpDevicePropertyStringList;
@@ -347,6 +350,32 @@ int main() {
             ApoProductReferenceKind::None,
             ApoComponentPreflightStatus::ComponentNotStarted, true),
         "installation accepts only the matching already-linked component, never a ClassicGlobal chain");
+
+    failures += !Expect(CanMigrateClassicGlobalApoEndpoint(
+            ApoInstallPreflightStatus::ProductApoReferenceFound,
+            ApoProductReferenceKind::ClassicGlobal,
+            ApoComponentPreflightStatus::Ready, true) &&
+        CanMigrateClassicGlobalApoEndpoint(
+            ApoInstallPreflightStatus::ProductApoReferenceFound,
+            ApoProductReferenceKind::ClassicGlobal,
+            ApoComponentPreflightStatus::NotInstalled, true) &&
+        CanMigrateClassicGlobalApoEndpoint(
+            ApoInstallPreflightStatus::ProductApoReferenceFound,
+            ApoProductReferenceKind::ClassicGlobal,
+            ApoComponentPreflightStatus::PriorPackageUpdateCandidate, true) &&
+        !CanMigrateClassicGlobalApoEndpoint(
+            ApoInstallPreflightStatus::ProductApoReferenceFound,
+            ApoProductReferenceKind::Componentized,
+            ApoComponentPreflightStatus::Ready, true) &&
+        !CanMigrateClassicGlobalApoEndpoint(
+            ApoInstallPreflightStatus::ProductApoReferenceFound,
+            ApoProductReferenceKind::ClassicGlobal,
+            ApoComponentPreflightStatus::Ambiguous, true) &&
+        !CanMigrateClassicGlobalApoEndpoint(
+            ApoInstallPreflightStatus::ProductApoReferenceFound,
+            ApoProductReferenceKind::ClassicGlobal,
+            ApoComponentPreflightStatus::Ready, false),
+        "explicit migration accepts only a unique ClassicGlobal reference and a provisionable component state");
 
     componentSnapshot = MakeComponentSnapshot();
     componentSnapshot.osBuild = 22621;
@@ -635,6 +664,13 @@ int main() {
     failures += !Expect(!CanPreserveExistingApoComponentizedEfxReference(snapshot),
         "a classic global APO reference cannot enter the component package refresh path");
 
+    failures += !Expect(CanPreserveExistingApoClassicGlobalEfxReference(snapshot),
+        "a unique ClassicGlobal reference in Composite EFX is a migration baseline");
+    snapshot.values.push_back(MakeStringValue(kLegacyEfx, REG_SZ,
+        {L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}"}));
+    failures += !Expect(!CanPreserveExistingApoClassicGlobalEfxReference(snapshot),
+        "a duplicate ClassicGlobal reference across EFX slots is not a valid migration baseline");
+
     snapshot = EmptySnapshot();
     snapshot.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,
         {L"{5942E524-E2ED-4EAB-A5B7-9B2587240838}"}));
@@ -762,6 +798,29 @@ int main() {
     failures += !Expect(!BuildClassicGlobalApoMigrationChain(
             mixedProductChain, &classicGlobalEfxChain),
         "Win10 global migration rejects chains already containing the classic product APO");
+
+    const std::vector<std::wstring> classicGlobalChain{
+        L"{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}",
+        L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}",
+        L"{EC1CC9CE-FAED-4822-828A-82A81A6F018F}"};
+    std::vector<std::wstring> componentizedMigrationChain;
+    failures += !Expect(BuildComponentizedApoMigrationChain(
+            classicGlobalChain, &componentizedMigrationChain) &&
+        componentizedMigrationChain == std::vector<std::wstring>{
+            L"{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}",
+            L"{5942E524-E2ED-4EAB-A5B7-9B2587240838}",
+            L"{EC1CC9CE-FAED-4822-828A-82A81A6F018F}"},
+        "ClassicGlobal migration replaces its CLSID in place and preserves other EFX order");
+    const std::vector<std::wstring> invalidClassicMigrationChain{
+        classicGlobalChain[0], classicGlobalChain[1], classicGlobalChain[1]};
+    failures += !Expect(!BuildComponentizedApoMigrationChain(
+            invalidClassicMigrationChain, &componentizedMigrationChain) &&
+        !BuildComponentizedApoMigrationChain(
+            componentizedEfxChain, &componentizedMigrationChain) &&
+        !BuildComponentizedApoMigrationChain(
+            std::span<const std::wstring>{classicGlobalChain.data(), 1},
+            &componentizedMigrationChain),
+        "ClassicGlobal migration rejects missing, duplicate, or already-componentized product references");
 
     snapshot.values.push_back(MakeStringValue(kLegacySfx, REG_SZ,
         {L"{22222222-3333-4444-5555-666666666666}"}));

@@ -111,7 +111,8 @@ bool CanProvisionWithApoEndpointFxSnapshot(
     const ApoEndpointFxSnapshot& snapshot) {
     const auto status = ClassifyApoEndpointFxSnapshot(snapshot).status;
     return CanAppendApoToEndpointEfxChain(status) ||
-        CanPreserveExistingApoComponentizedEfxReference(snapshot);
+        CanPreserveExistingApoComponentizedEfxReference(snapshot) ||
+        CanPreserveExistingApoClassicGlobalEfxReference(snapshot);
 }
 
 bool SamePackageIdentity(const ApoPnpDriverPackageIdentity& left,

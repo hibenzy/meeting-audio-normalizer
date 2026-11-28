@@ -1413,15 +1413,20 @@ bool MatchesApoComponentInfProfile(
 
 bool AreApoPnpProvisionEndpointFxSnapshotsReady(
     std::span<const ApoEndpointFxSnapshot> endpointSnapshots,
-    bool existingComponentReady) {
+    bool existingComponentReady,
+    bool allowClassicGlobalMigration) {
     return !endpointSnapshots.empty() &&
         std::all_of(endpointSnapshots.begin(), endpointSnapshots.end(),
-            [existingComponentReady](const ApoEndpointFxSnapshot& snapshot) {
+            [existingComponentReady,
+                allowClassicGlobalMigration](const ApoEndpointFxSnapshot& snapshot) {
                 const auto status =
                     ClassifyApoEndpointFxSnapshot(snapshot).status;
                 return CanAppendApoToEndpointEfxChain(status) ||
                     (existingComponentReady &&
                         CanPreserveExistingApoComponentizedEfxReference(
+                            snapshot)) ||
+                    (allowClassicGlobalMigration &&
+                        CanPreserveExistingApoClassicGlobalEfxReference(
                             snapshot));
             });
 }
@@ -1434,7 +1439,8 @@ bool CaptureApoPnpProvisionPreflight(
     std::span<const ApoPnpProvisionTarget> targets,
     const std::filesystem::path& packageDirectory,
     ApoPnpProvisionPreflightResult* result,
-    std::wstring* errorMessage) {
+    std::wstring* errorMessage,
+    bool allowClassicGlobalMigration) {
     if (errorMessage != nullptr) errorMessage->clear();
     const auto fail = [errorMessage](const wchar_t* message) {
         SetError(errorMessage, message);
@@ -1515,12 +1521,16 @@ bool CaptureApoPnpProvisionPreflight(
         candidate.snapshot.component ==
             ApoPnpComponentObservation::TrustedOlderReady;
     if (!detail::AreApoPnpProvisionEndpointFxSnapshotsReady(
-            candidate.endpointFxSnapshots, existingComponentReady)) {
+            candidate.endpointFxSnapshots, existingComponentReady,
+            allowClassicGlobalMigration)) {
         for (std::size_t index = 0; index < endpointFxStates.size(); ++index) {
             const auto& state = endpointFxStates[index];
             if (!CanAppendApoToEndpointEfxChain(state.status) &&
                 !(existingComponentReady &&
                     CanPreserveExistingApoComponentizedEfxReference(
+                        candidate.endpointFxSnapshots[index])) &&
+                !(allowClassicGlobalMigration &&
+                    CanPreserveExistingApoClassicGlobalEfxReference(
                         candidate.endpointFxSnapshots[index]))) {
                 SetError(errorMessage, L"所选端点 " + targets[index].endpointId +
                     L" 的现有 FxProperties 效果链尚未确认安全：" + state.reason);

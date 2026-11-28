@@ -90,28 +90,34 @@ bool HasValidEndpointGuidIdentity(const ApoEndpointFxSnapshot& snapshot) {
     return SameName(canonicalGuid.data(), snapshot.endpointGuid);
 }
 
-ApoFxRegistryValue MakeComponentizedEfxValue(
-    const std::vector<std::wstring>& existingChain) {
-    std::array<wchar_t, 40> clsidBuffer{};
+ApoFxRegistryValue MakeEfxMultiString(
+    const std::vector<std::wstring>& chain) {
     ApoFxRegistryValue value;
     value.name = kCompositeEfxEndpointEffectValueName;
     value.type = REG_MULTI_SZ;
-    if (StringFromGUID2(CLSID_SystemGainApoComponentized, clsidBuffer.data(),
-            static_cast<int>(clsidBuffer.size())) == 0) {
-        return {};
-    }
     std::wstring multiString;
-    for (const auto& clsid : existingChain) {
+    for (const auto& clsid : chain) {
         if (clsid.empty() || clsid.find(L'\0') != std::wstring::npos) return {};
         multiString.append(clsid);
         multiString.push_back(L'\0');
     }
-    multiString.append(clsidBuffer.data());
     multiString.push_back(L'\0');
-    multiString.push_back(L'\0');
+    if (chain.empty()) multiString.push_back(L'\0');
     value.data.resize(multiString.size() * sizeof(wchar_t));
     std::memcpy(value.data.data(), multiString.data(), value.data.size());
     return value;
+}
+
+ApoFxRegistryValue MakeComponentizedEfxValue(
+    const std::vector<std::wstring>& existingChain) {
+    std::array<wchar_t, 40> clsidBuffer{};
+    if (StringFromGUID2(CLSID_SystemGainApoComponentized, clsidBuffer.data(),
+            static_cast<int>(clsidBuffer.size())) == 0) {
+        return {};
+    }
+    std::vector<std::wstring> chain = existingChain;
+    chain.emplace_back(clsidBuffer.data());
+    return MakeEfxMultiString(chain);
 }
 
 bool ValidSnapshot(const ApoEndpointFxSnapshot& snapshot) {
@@ -880,6 +886,106 @@ bool BuildApoInstallJournalForEndpoint(
         return false;
     }
     prepared.operations.push_back(std::move(setComposite));
+    if (!ValidateApoInstallJournal(prepared, errorMessage)) return false;
+    *journal = std::move(prepared);
+    return true;
+}
+
+bool BuildApoComponentizedMigrationJournalForEndpoint(
+    const ApoInstallJournalDeviceSnapshot& current,
+    std::wstring transactionId,
+    std::wstring packageSha256,
+    std::wstring catalogSha256,
+    ApoInstallJournal* journal,
+    std::wstring* errorMessage) {
+    if (errorMessage != nullptr) errorMessage->clear();
+    if (journal == nullptr) {
+        SetError(errorMessage, L"组件化迁移的日志目标为空");
+        return false;
+    }
+    if (!ValidString(transactionId, false)) {
+        SetError(errorMessage, L"组件化迁移的事务标识无效");
+        return false;
+    }
+    if (!ValidString(packageSha256, false) || !IsSha256(packageSha256) ||
+        !ValidString(catalogSha256, false) || !IsSha256(catalogSha256)) {
+        SetError(errorMessage, L"组件化迁移的包或目录摘要无效");
+        return false;
+    }
+    if (!ValidSnapshot(current.endpointFx) ||
+        !HasValidEndpointGuidIdentity(current.endpointFx)) {
+        SetError(errorMessage, L"组件化迁移的端点 FxProperties 快照或 GUID 无效");
+        return false;
+    }
+    if (!ValidString(current.endpointInstanceId, false) ||
+        !ValidString(current.parentInstanceId, false) ||
+        !ValidString(current.componentInstanceId, false)) {
+        SetError(errorMessage, L"组件化迁移的端点、父设备或组件实例标识无效");
+        return false;
+    }
+    if (!SameName(current.componentHardwareId,
+            kSystemGainApoComponentHardwareId)) {
+        SetError(errorMessage, L"组件化迁移的硬件 ID 与本产品组件不匹配");
+        return false;
+    }
+    if (!ValidString(current.publishedInfPath, false) ||
+        current.driverVersion != kSystemGainApoComponentDriverVersion ||
+        current.osBuild < 19041) {
+        SetError(errorMessage, L"组件化迁移的驱动包或 Windows 版本不受支持");
+        return false;
+    }
+    if (!CanPreserveExistingApoClassicGlobalEfxReference(current.endpointFx)) {
+        SetError(errorMessage,
+            L"迁移要求 Composite EFX 中存在且仅存在一个 ClassicGlobal 产品引用");
+        return false;
+    }
+
+    const auto* composite = FindValue(current.endpointFx,
+        kCompositeEfxEndpointEffectValueName);
+    if (composite == nullptr || composite->type != REG_MULTI_SZ) {
+        SetError(errorMessage,
+            L"迁移只支持已核验的 Composite EFX REG_MULTI_SZ 值");
+        return false;
+    }
+    std::vector<std::wstring> currentChain;
+    std::vector<std::wstring> migratedChain;
+    if (!ExtractApoEndpointEfxChain(current.endpointFx, &currentChain) ||
+        !BuildComponentizedApoMigrationChain(currentChain, &migratedChain) ||
+        migratedChain.size() != currentChain.size()) {
+        SetError(errorMessage,
+            L"无法保留当前 EFX 顺序并唯一替换 ClassicGlobal 产品引用");
+        return false;
+    }
+    const auto desired = MakeEfxMultiString(migratedChain);
+    if (!ValidValue(desired) || desired.data.empty()) {
+        SetError(errorMessage, L"无法构造组件化 Composite EFX 值");
+        return false;
+    }
+
+    ApoInstallJournal prepared;
+    prepared.transactionId = std::move(transactionId);
+    prepared.endpointId = current.endpointFx.endpointId;
+    prepared.endpointGuid = current.endpointFx.endpointGuid;
+    prepared.endpointInstanceId = current.endpointInstanceId;
+    prepared.parentInstanceId = current.parentInstanceId;
+    prepared.osBuild = current.osBuild;
+    prepared.componentInstanceId = current.componentInstanceId;
+    prepared.componentHardwareId = current.componentHardwareId;
+    prepared.publishedInfPath = current.publishedInfPath;
+    prepared.driverVersion = current.driverVersion;
+    prepared.packageInfName = kSystemGainApoComponentInfName;
+    prepared.packageSha256 = std::move(packageSha256);
+    prepared.catalogSha256 = std::move(catalogSha256);
+    prepared.originalFx = current.endpointFx;
+
+    ApoInstallJournalOperation replaceComposite;
+    replaceComposite.kind = ApoInstallJournalOperationKind::SetFxValue;
+    replaceComposite.valueName = kCompositeEfxEndpointEffectValueName;
+    replaceComposite.expectedKeyExists = true;
+    replaceComposite.expectedCurrent = *composite;
+    replaceComposite.desiredKeyExists = true;
+    replaceComposite.desiredValue = desired;
+    prepared.operations.push_back(std::move(replaceComposite));
     if (!ValidateApoInstallJournal(prepared, errorMessage)) return false;
     *journal = std::move(prepared);
     return true;

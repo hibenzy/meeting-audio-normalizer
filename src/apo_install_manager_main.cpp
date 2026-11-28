@@ -253,6 +253,7 @@ const ApoEndpointComponentSnapshot* FindComponentSnapshot(
 bool BuildInstallTransactions(
     std::span<const std::wstring> requestedGuids,
     const std::filesystem::path& packageDirectory,
+    bool classicGlobalMigration,
     std::vector<PlannedParentTransaction>* transactions,
     std::vector<AudioEndpointInfo>* selectedEndpoints,
     std::wstring* errorMessage) {
@@ -323,7 +324,8 @@ bool BuildInstallTransactions(
     for (const auto& group : groups) {
         ApoPnpProvisionPreflightResult preflight;
         if (!CaptureApoPnpProvisionPreflight(group.parentInstanceId, osBuild,
-                group.targets, packageDirectory, &preflight, errorMessage)) {
+                group.targets, packageDirectory, &preflight, errorMessage,
+                classicGlobalMigration)) {
             return false;
         }
         for (std::size_t targetIndex = 0;
@@ -341,14 +343,22 @@ bool BuildInstallTransactions(
                 preflight.endpointFxSnapshots[targetIndex]);
             const auto componentPreflight =
                 ClassifyApoEndpointComponentSnapshot(*componentSnapshot);
-            if (!CanInstallApoEndpoint(
+            const bool supportedAudioParent = IsApoInstallParentHardwareIdSupported(
+                componentSnapshot->audioParentMatchingIds);
+            const bool allowed = classicGlobalMigration
+                ? CanMigrateClassicGlobalApoEndpoint(
                     endpointPreflight.status,
                     endpointPreflight.productReferenceKind,
-                    componentPreflight.status,
-                    IsApoInstallParentHardwareIdSupported(
-                        componentSnapshot->audioParentMatchingIds))) {
+                    componentPreflight.status, supportedAudioParent)
+                : CanInstallApoEndpoint(
+                    endpointPreflight.status,
+                    endpointPreflight.productReferenceKind,
+                    componentPreflight.status, supportedAudioParent);
+            if (!allowed) {
                 if (errorMessage != nullptr) {
-                    *errorMessage = L"所选端点必须具有可安全追加的效果链、受支持父设备，以及未安装或精确就绪的本产品组件。";
+                    *errorMessage = classicGlobalMigration
+                        ? L"迁移只接受唯一 ClassicGlobal EFX 引用、受支持父设备，以及可由事务安装器安全处理的组件状态。"
+                        : L"所选端点必须具有可安全追加的效果链、受支持父设备，以及未安装或精确就绪的本产品组件。";
                 }
                 return false;
             }
@@ -377,8 +387,11 @@ bool BuildInstallTransactions(
 
 std::wstring BuildInstallConfirmation(
     std::span<const AudioEndpointInfo> endpoints,
-    std::span<const PlannedParentTransaction> transactions) {
-    std::wstring text = L"Meeting Audio Normalizer 将在以下播放设备安装或关联 APO：\n\n";
+    std::span<const PlannedParentTransaction> transactions,
+    bool classicGlobalMigration = false) {
+    std::wstring text = classicGlobalMigration
+        ? L"Meeting Audio Normalizer 将把以下播放设备从 ClassicGlobal APO 迁移到组件化 APO：\n\n"
+        : L"Meeting Audio Normalizer 将在以下播放设备安装或关联 APO：\n\n";
     for (const auto& endpoint : endpoints) {
         text += L"• " + endpoint.friendlyName + L"\n";
     }
@@ -390,11 +403,17 @@ std::wstring BuildInstallConfirmation(
     text += L"\n将创建 " + std::to_wstring(transactions.size()) + L" 个父设备事务。";
     if (readyTransactions != 0) {
         text += L"\n其中 " + std::to_wstring(readyTransactions) +
-            L" 个父设备的精确 APO 组件已安装并启动；只会为所选端点追加 EFX，不重新安装父驱动。";
+            (classicGlobalMigration
+                ? L" 个父设备的精确 APO 组件已安装并启动；迁移只会使用写前日志替换所选端点的唯一产品 CLSID，不重新安装父驱动。"
+                : L" 个父设备的精确 APO 组件已安装并启动；只会为所选端点追加 EFX，不重新安装父驱动。");
     }
     if (provisionTransactions != 0) {
         text += L"\n另有 " + std::to_wstring(provisionTransactions) +
             L" 个父设备需要完成组件包与 Extension INF 配置，可能重新安装对应的当前音频父驱动。";
+    }
+    if (classicGlobalMigration) {
+        text += L"\nClassicGlobal 注册和 DLL 保留；Composite EFX 中其他 APO 的值与顺序保留。"
+            L"若组件化运行验证失败，可通过端点恢复日志恢复原 Global 链。";
     }
     text += L"\n\n此操作只会在每个事务保存写前日志后逐步执行。继续吗？";
     return text;
@@ -1916,10 +1935,21 @@ bool PrepareMissingEndpointJournals(
             return false;
         }
         ApoInstallJournal endpointJournal;
-        if (!BuildApoInstallJournalForEndpoint(snapshots[index], transactionId,
+        const bool classicGlobalMigration =
+            index < journalSet->pnpJournal.originalEndpointFxBaselines.size() &&
+            CanPreserveExistingApoClassicGlobalEfxReference(
+                journalSet->pnpJournal.originalEndpointFxBaselines[index]);
+        const bool journalBuilt = classicGlobalMigration
+            ? BuildApoComponentizedMigrationJournalForEndpoint(
+                snapshots[index], transactionId,
                 journalSet->pnpJournal.componentPackage.infSha256,
                 journalSet->pnpJournal.componentPackage.catalogSha256,
-                &endpointJournal, errorMessage)) {
+                &endpointJournal, errorMessage)
+            : BuildApoInstallJournalForEndpoint(snapshots[index], transactionId,
+                journalSet->pnpJournal.componentPackage.infSha256,
+                journalSet->pnpJournal.componentPackage.catalogSha256,
+                &endpointJournal, errorMessage);
+        if (!journalBuilt) {
             return false;
         }
         endpointJournal.relatedTransactionId = journalSet->pnpJournal.transactionId;
@@ -1993,10 +2023,14 @@ ManagerResult RunTransaction(const std::filesystem::path& storageDirectory,
                     return {kExitBlocked,
                         L"事务日志已完成，但当前活动端点身份或父设备与写入目标不符；停止运行时验证。请刷新设备列表并对当前端点重新执行安装。"};
                 }
-                if (ClassifyApoEndpointFxSnapshot(current.endpointFx).status !=
-                        ApoInstallPreflightStatus::ProductApoReferenceFound) {
+                const auto endpointPreflight =
+                    ClassifyApoEndpointFxSnapshot(current.endpointFx);
+                if (endpointPreflight.status !=
+                        ApoInstallPreflightStatus::ProductApoReferenceFound ||
+                    endpointPreflight.productReferenceKind !=
+                        ApoProductReferenceKind::Componentized) {
                     return {kExitBlocked,
-                        L"事务日志已完成，但当前目标端点未回读到本产品 EFX 引用；停止运行时验证。请刷新设备列表并对当前端点重新执行安装。"};
+                        L"事务日志已完成，但当前目标端点未回读到唯一的组件化本产品 EFX 引用；停止运行时验证。请刷新设备列表并恢复或重新执行迁移。"};
                 }
             }
             return {kExitRuntimeValidation,
@@ -2014,7 +2048,9 @@ ManagerResult RunTransaction(const std::filesystem::path& storageDirectory,
         transactionId};
 }
 
-ManagerResult RunInstallRequest(const ApoInstallManagerRequest& request) {
+ManagerResult RunInstallOrMigrationRequest(
+    const ApoInstallManagerRequest& request,
+    bool classicGlobalMigration) {
     std::wstring error;
     std::filesystem::path executableDirectory;
     if (!GetExecutableDirectory(&executableDirectory, &error)) {
@@ -2024,12 +2060,22 @@ ManagerResult RunInstallRequest(const ApoInstallManagerRequest& request) {
     std::vector<PlannedParentTransaction> transactions;
     std::vector<AudioEndpointInfo> endpoints;
     if (!BuildInstallTransactions(request.endpointGuids, packageDirectory,
+            classicGlobalMigration,
             &transactions, &endpoints, &error)) {
-        return {kExitBlocked, L"只读安装预检拒绝了请求；设备和注册表未修改。\n\n" + error};
+        return {kExitBlocked,
+            (classicGlobalMigration
+                ? L"只读 ClassicGlobal 迁移预检拒绝了请求；设备和注册表未修改。\n\n"
+                : L"只读安装预检拒绝了请求；设备和注册表未修改。\n\n") + error};
     }
-    if (!Confirm(BuildInstallConfirmation(endpoints, transactions),
-            L"Meeting Audio Normalizer APO 安装")) {
-        return {kExitCancelled, L"用户取消了 APO 安装请求。"};
+    if (!Confirm(BuildInstallConfirmation(endpoints, transactions,
+                classicGlobalMigration),
+            classicGlobalMigration
+                ? L"Meeting Audio Normalizer APO 组件化迁移"
+                : L"Meeting Audio Normalizer APO 安装")) {
+        return {kExitCancelled,
+            classicGlobalMigration
+                ? L"用户取消了 ClassicGlobal APO 迁移请求。"
+                : L"用户取消了 APO 安装请求。"};
     }
 
     std::filesystem::path storageDirectory;
@@ -2057,6 +2103,18 @@ ManagerResult RunInstallRequest(const ApoInstallManagerRequest& request) {
         summary += result.message;
     }
     return {kExitRuntimeValidation, std::move(summary)};
+}
+
+ManagerResult RunInstallRequest(const ApoInstallManagerRequest& request) {
+    return RunInstallOrMigrationRequest(request, false);
+}
+
+ManagerResult RunClassicGlobalMigrationRequest(
+    const ApoInstallManagerRequest& request) {
+    if (request.endpointGuids.empty() || request.endpointGuids.size() > 128) {
+        return {kExitUsage, L"--migrate-global 需要 1 到 128 个播放端点 GUID。"};
+    }
+    return RunInstallOrMigrationRequest(request, true);
 }
 
 ManagerResult RunReapplyRequest(const ApoInstallManagerRequest& request) {
@@ -2544,6 +2602,15 @@ ManagerResult RunRequest(const ApoInstallManagerRequest& request) {
         }
         return RunInstallRequest(request);
     }
+    if (request.action == ApoInstallManagerAction::MigrateClassicGlobalEndpoint) {
+        std::uint32_t osBuild = 0;
+        if (!GetWindowsBuildNumber(&osBuild) ||
+            !IsSupportedApoComponentizedInstallBuild(osBuild)) {
+            return {kExitBlocked,
+                L"ClassicGlobal 迁移要求 Windows 10 build 19041 或更高版本；没有修改设备。"};
+        }
+        return RunClassicGlobalMigrationRequest(request);
+    }
     if (request.action == ApoInstallManagerAction::ReapplySelectedEndpoint) {
         return RunReapplyRequest(request);
     }
@@ -2588,7 +2655,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     std::wstring error;
     if (!ParseApoInstallManagerRequest(arguments, &request, &error)) {
         MessageBoxW(nullptr,
-            (error + L"\n\n支持的请求：--install {endpoint-guid} [...]、--reapply {endpoint-guid}、--install-global {endpoint-guid} [--allow-unprotected-audio]、--resume {transaction-guid}、--restore {endpoint-guid} 或 --resume-restore {restore-guid}")
+            (error + L"\n\n支持的请求：--install {endpoint-guid} [...]、--migrate-global {endpoint-guid}、--reapply {endpoint-guid}、--install-global {endpoint-guid} [--allow-unprotected-audio]、--resume {transaction-guid}、--restore {endpoint-guid} 或 --resume-restore {restore-guid}")
                 .c_str(),
             L"APO 安装管理器请求无效",
             MB_OK | MB_ICONERROR | MB_SETFOREGROUND);

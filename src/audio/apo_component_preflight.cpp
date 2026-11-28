@@ -758,6 +758,22 @@ bool CanInstallApoEndpoint(ApoInstallPreflightStatus endpointStatus,
         componentStatus == ApoComponentPreflightStatus::MicrosoftInboxFallbackReady;
 }
 
+bool CanMigrateClassicGlobalApoEndpoint(
+    ApoInstallPreflightStatus endpointStatus,
+    ApoProductReferenceKind productReferenceKind,
+    ApoComponentPreflightStatus componentStatus,
+    bool supportedAudioParent) noexcept {
+    if (!supportedAudioParent ||
+        endpointStatus != ApoInstallPreflightStatus::ProductApoReferenceFound ||
+        productReferenceKind != ApoProductReferenceKind::ClassicGlobal) {
+        return false;
+    }
+    return componentStatus == ApoComponentPreflightStatus::NotInstalled ||
+        componentStatus == ApoComponentPreflightStatus::Ready ||
+        componentStatus == ApoComponentPreflightStatus::PriorPackageUpdateCandidate ||
+        componentStatus == ApoComponentPreflightStatus::MicrosoftInboxFallbackReady;
+}
+
 bool IsApoInstallParentHardwareIdSupported(
     std::span<const std::wstring> hardwareAndCompatibleIds) noexcept {
     constexpr std::wstring_view supportedHardwareIds[]{

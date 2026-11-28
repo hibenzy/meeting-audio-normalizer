@@ -149,6 +149,15 @@ bool CanInstallApoEndpoint(ApoInstallPreflightStatus endpointStatus,
     ApoComponentPreflightStatus componentStatus,
     bool supportedAudioParent) noexcept;
 
+// Explicit migration is separate from ordinary installation. It requires a
+// unique ClassicGlobal reference, a supported audio parent, and a component
+// state that the PnP workflow can safely provision.
+bool CanMigrateClassicGlobalApoEndpoint(
+    ApoInstallPreflightStatus endpointStatus,
+    ApoProductReferenceKind productReferenceKind,
+    ApoComponentPreflightStatus componentStatus,
+    bool supportedAudioParent) noexcept;
+
 // Install candidates are limited to reviewed exact profiles and explicit
 // HDAUDIO/INTELAUDIO family candidates. A match is not runtime support.
 bool IsApoInstallParentHardwareIdSupported(

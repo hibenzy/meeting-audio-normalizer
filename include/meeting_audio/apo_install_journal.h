@@ -120,6 +120,17 @@ bool BuildApoInstallJournalForEndpoint(
     ApoInstallJournal* journal,
     std::wstring* errorMessage = nullptr);
 
+// Creates a write-ahead journal that replaces one unique ClassicGlobal EFX
+// reference with the componentized CLSID in place. Save the journal in the
+// protected endpoint workflow before executing any operation.
+bool BuildApoComponentizedMigrationJournalForEndpoint(
+    const ApoInstallJournalDeviceSnapshot& current,
+    std::wstring transactionId,
+    std::wstring packageSha256,
+    std::wstring catalogSha256,
+    ApoInstallJournal* journal,
+    std::wstring* errorMessage = nullptr);
+
 // Classifies one write-ahead operation against a fresh read-only endpoint
 // snapshot. It never modifies the journal or registry.
 ApoInstallJournalRecoveryPlan PlanApoInstallJournalRecovery(

@@ -2,6 +2,7 @@
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <utility>
@@ -89,6 +90,31 @@ bool ParseApoInstallManagerRequest(
             SetError(errorMessage, L"--reapply 参数必须是带大括号的端点 GUID");
             return false;
         }
+    } else if (SameName(arguments.front(), L"--migrate-global")) {
+        if (arguments.size() < 2 || arguments.size() > 129) {
+            SetError(errorMessage,
+                L"--migrate-global 需要 1 到 128 个播放端点 GUID");
+            return false;
+        }
+        parsed.action = ApoInstallManagerAction::MigrateClassicGlobalEndpoint;
+        parsed.endpointGuids.reserve(arguments.size() - 1);
+        for (std::size_t index = 1; index < arguments.size(); ++index) {
+            std::wstring canonical;
+            if (!ParseCanonicalGuid(arguments[index], &canonical)) {
+                SetError(errorMessage,
+                    L"--migrate-global 参数必须是带大括号的端点 GUID");
+                return false;
+            }
+            if (std::any_of(parsed.endpointGuids.begin(),
+                    parsed.endpointGuids.end(), [&canonical](const std::wstring& existing) {
+                        return SameName(existing, canonical);
+                    })) {
+                SetError(errorMessage,
+                    L"--migrate-global 请求包含重复端点 GUID");
+                return false;
+            }
+            parsed.endpointGuids.push_back(std::move(canonical));
+        }
     } else if (SameName(arguments.front(), L"--install-global")) {
         if ((arguments.size() != 2 && arguments.size() != 3) ||
             (arguments.size() == 3 &&
@@ -148,7 +174,7 @@ bool ParseApoInstallManagerRequest(
         }
     } else {
         SetError(errorMessage,
-            L"只支持 --install、--reapply、--install-global、--resume、--restore 或 --resume-restore 请求");
+            L"只支持 --install、--migrate-global、--reapply、--install-global、--resume、--restore 或 --resume-restore 请求");
         return false;
     }
 

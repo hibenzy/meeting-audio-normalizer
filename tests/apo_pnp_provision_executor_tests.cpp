@@ -694,7 +694,23 @@ bool TestPnpProvisionRequiresCleanEndpointEffectChains() {
         L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"});
     if (!Expect(!detail::AreApoPnpProvisionEndpointFxSnapshotsReady(
                 snapshots, true),
-            "a classic global product reference cannot enter the component refresh path")) {
+            "a classic global product reference cannot enter ordinary component refresh")) {
+        return false;
+    }
+    if (!Expect(detail::AreApoPnpProvisionEndpointFxSnapshotsReady(
+                snapshots, false, true) &&
+            detail::AreApoPnpProvisionEndpointFxSnapshotsReady(
+                snapshots, true, true),
+            "an explicit migration request may retain one ClassicGlobal baseline while provisioning or refreshing the component")) {
+        return false;
+    }
+
+    snapshots.front().values.push_back(MakeFxMultiStringValue(
+        L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7",
+        {L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}"}));
+    if (!Expect(!detail::AreApoPnpProvisionEndpointFxSnapshotsReady(
+                snapshots, true, true),
+            "explicit migration still rejects duplicate ClassicGlobal references across endpoint effect slots")) {
         return false;
     }
 

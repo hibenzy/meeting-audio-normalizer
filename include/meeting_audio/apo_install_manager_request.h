@@ -11,6 +11,7 @@ namespace meeting_audio {
 enum class ApoInstallManagerAction {
     InstallSelectedEndpoints,
     InstallGlobalEndpoint,
+    MigrateClassicGlobalEndpoint,
     ReapplySelectedEndpoint,
     ResumeTransaction,
     RestoreSelectedEndpoints,

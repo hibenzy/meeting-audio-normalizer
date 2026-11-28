@@ -140,6 +140,11 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
 bool CanPreserveExistingApoComponentizedEfxReference(
     const ApoEndpointFxSnapshot& snapshot);
 
+// Permits a journaled ClassicGlobal-to-componentized migration only when the
+// unique ClassicGlobal reference is in Composite EFX.
+bool CanPreserveExistingApoClassicGlobalEfxReference(
+    const ApoEndpointFxSnapshot& snapshot);
+
 // Extracts the EFX CLSID list used for append in chain order. Composite EFX
 // takes precedence when both legacy and composite values are present.
 bool ExtractApoEndpointEfxChain(const ApoEndpointFxSnapshot& snapshot,
@@ -155,6 +160,12 @@ bool BuildClassicGlobalApoEndpointEfxChain(
 // global APO CLSID while preserving every other Composite EFX entry in order.
 // This migration is used only by the Windows 10 compatibility installer.
 bool BuildClassicGlobalApoMigrationChain(
+    std::span<const std::wstring> currentChain,
+    std::vector<std::wstring>* migratedChain);
+
+// Replaces exactly one ClassicGlobal product CLSID with the componentized
+// CLSID at the same position, preserving every other EFX entry and its order.
+bool BuildComponentizedApoMigrationChain(
     std::span<const std::wstring> currentChain,
     std::vector<std::wstring>* migratedChain);
 

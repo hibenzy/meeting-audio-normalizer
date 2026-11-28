@@ -657,6 +657,20 @@ bool CanPreserveExistingApoComponentizedEfxReference(
             }) == 1;
 }
 
+bool CanPreserveExistingApoClassicGlobalEfxReference(
+    const ApoEndpointFxSnapshot& snapshot) {
+    const auto preflight = ClassifyApoEndpointFxSnapshot(snapshot);
+    const std::wstring classicGlobalClsid = UpperInvariant(
+        ClsidString(CLSID_SystemGainApo));
+    return preflight.status == ApoInstallPreflightStatus::ProductApoReferenceFound &&
+        preflight.productReferenceKind == ApoProductReferenceKind::ClassicGlobal &&
+        !classicGlobalClsid.empty() &&
+        std::count_if(preflight.referencedClsids.begin(),
+            preflight.referencedClsids.end(), [&classicGlobalClsid](const std::wstring& clsid) {
+                return UpperInvariant(clsid) == classicGlobalClsid;
+            }) == 1;
+}
+
 bool ExtractApoEndpointEfxChain(const ApoEndpointFxSnapshot& snapshot,
     std::vector<std::wstring>* clsids) {
     if (clsids == nullptr || !snapshot.keyExists ||
@@ -732,6 +746,32 @@ bool BuildClassicGlobalApoMigrationChain(
         }
     }
     migrated.push_back(legacyClsid);
+    *migratedChain = std::move(migrated);
+    return true;
+}
+
+bool BuildComponentizedApoMigrationChain(
+    std::span<const std::wstring> currentChain,
+    std::vector<std::wstring>* migratedChain) {
+    if (migratedChain == nullptr || currentChain.empty()) return false;
+    const std::wstring legacyClsid = ClsidString(CLSID_SystemGainApo);
+    const std::wstring componentizedClsid =
+        ClsidString(CLSID_SystemGainApoComponentized);
+    std::size_t legacyCount = 0;
+    std::size_t componentizedCount = 0;
+    for (const auto& clsid : currentChain) {
+        if (SameRegistryName(clsid, legacyClsid)) ++legacyCount;
+        if (SameRegistryName(clsid, componentizedClsid)) ++componentizedCount;
+    }
+    if (legacyCount != 1 || componentizedCount != 0) return false;
+
+    std::vector<std::wstring> migrated(currentChain.begin(), currentChain.end());
+    const auto legacy = std::find_if(migrated.begin(), migrated.end(),
+        [&legacyClsid](const std::wstring& clsid) {
+            return SameRegistryName(clsid, legacyClsid);
+        });
+    if (legacy == migrated.end()) return false;
+    *legacy = componentizedClsid;
     *migratedChain = std::move(migrated);
     return true;
 }

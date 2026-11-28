@@ -1055,3 +1055,15 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 **通过的运行观察。** 使用持续音流重新执行：GUI/APO 输入约 `-49.0 dBFS`、目标 `-20.0 dBFS`；会话音量由控制器升至 `100%` 后仍低于目标，GUI 先报告 APO 实际增益约 `+5.7 dB`，随后稳定报告 `+6.0 dB`。这证明当前受保护 DLL 路径在本机仍能产生新 APO 回调和端点测量，测试策略键缺失不应阻止用户选择已经存在的 ClassicGlobal 路径。点击停止后界面报告“已停止，原始音量已恢复”；关闭补偿选项后状态显示 APO 补偿已关闭，测试源进程已结束。没有点击“保存设置”，测试选项未作为用户偏好保存。
 
 **判定与边界。** 受保护 DLL 目录下的 ClassicGlobal 注册识别：**PASS**；正增益前等待实际回调/测量：**PASS**；`.100` Realtek 在会话音量到顶后的内部遥测增益 `+6.0 dB`：**PASS**；停止、音量恢复提示、补偿关闭及测试源清理：**PASS**。本轮未作独立扬声器声压或回环录音测量；组件化 Win10 APO 的实时加载及 ClassicGlobal→组件化迁移仍 **NOT_RUN**，不得据此宣称组件化路径、其它 Windows 设备或 Win11 已支持。先保持当前 ClassicGlobal 链，不在这台正在工作的 Realtek 端点上重试组件安装。
+
+#### C2-29 `.100` ClassicGlobal→组件化迁移与 APO 增益闭环验收（2026-11-28）
+
+**范围。** 仅在本机 `.100` Windows 10 22H2 / build 19044 的默认 Realtek 播放端点 `{0.0.0.00000000}.{712bcb7a-9299-40e5-a8bc-cd6048f1ac57}` 操作；未访问 `.14`，未测试 Win11。安装管理器完成父事务 `{D40EC609-7E87-4D62-9071-F6260737D78D}`，结果窗口报告安装日志已完成，待后续 AudioDG、回调与增益验证；以下运行检查均在同一事务完成后进行。一次短测试音在增益检查启动前结束，界面按安全策略等待会话重启并保持 APO `0 dB`，该次记为 **INCONCLUSIVE**；后续改用较长测试音完成闭环。安装包使用本机 TEST_ONLY 测试签名，不能当作生产签名或面向普通用户的正式驱动包。
+
+**迁移后结构核验。** 端点快照 `build-vs-apo-acceptance-20261128/local100-baseline-post-migration-D40EC609.json` 的 SHA-256 为 `40E5D07713C08408CF33E81F3E55810B27F54DCF38F50609D91E8B7CB92062D4`。P11 仍为默认活动 Realtek Render 端点，Realtek 父驱动 `oem74.inf` / `6.0.8816.1` 保持 Started；产品 SoftwareComponent 为 `oem73.inf` / `1.0.1.0`，状态 Started；端点分类为 `PRODUCT_APO_REFERENCE_FOUND`。只读复核 Endpoint FxProperties `{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},15` 的顺序仍为 Realtek OEM `{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}`、Equalizer APO `{EC1CC9CE-FAED-4822-828A-82A81A6F018F}`、产品组件化 APO `{5942E524-E2ED-4EAB-A5B7-9B2587240838}`。因此本机本次迁移保留了 Equalizer APO 条目和相对顺序；联合 APO 的声学听感与其它设备驱动组合仍需单独验证。未改变 Realtek 父驱动。
+
+**低音量 GUI 闭环。** 使用与本次 Release 源码一致的隔离 GUI 验收副本（只替换测试副本的单实例互斥体名称）和 440 Hz、幅度 `0.05` 的低幅持续测试音。显式把 `meeting_tone_source` 会话音量设为 `50%`，启用“会话到顶后补偿”，目标设为 `-20.0 dBFS`，然后启动均衡。界面先观察到会话音量到 `100%` 且声音仍低于目标，再显示 APO 实际增益从约 `+3.0 dB` 上升至配置上限 `+6.0 dB`，同时仍因低幅信号低于目标而保留该增益。点击“停止并恢复”后，界面报告“已停止，原始音量已恢复”，目标会话音量回到 `50%`；测试音结束后未保留测试音进程。该轮证明 `.100` 当前组件化 APO 能被 AudioDG 调用，并在会话音量到顶后实际提供正增益及停止恢复。
+
+**回调与自动化检查。** 停止补偿后运行 8 秒只读 APO 探针，退出码为 0；探针记录 Endpoint callback count 从 `44384` 增至 `45180`，measurement sequence 增至 `45180`，说明测试音仍在播放、补偿关闭后回调/测量继续刷新。Release 与 Debug 全量构建均通过；Release CTest **22/22**、Debug CTest **22/22**。本轮没有并行启动 WASAPI loopback 录音器，以免把观察器自身注册为“其它活动会话”并触发保护策略；GUI 的 +6 dB 证据来自产品 APO 实际增益遥测，不代表独立声压测量。
+
+**判定与未覆盖项。** `.100` Global→组件化迁移事务完成、PnP 组件 Started、产品 CLSID 在端点 EFX、Equalizer APO 与 Realtek EFX 条目保留、低音量补偿达到 `+6.0 dB`、停止后会话音量恢复到 `50%`、AudioDG 回调与测量继续更新、Debug/Release 自动化：**PASS**。本机功能验收已覆盖组件化运行路径；仍未验证生产签名与正式分发、卸载/恢复的完整现场路径、真实声压听感、USB/HDMI/蓝牙/虚拟端点和不同 Win10 配置，以及 Win11。按用户要求，`.14` 继续暂缓，只有 `.100` 当前门槛完成后才讨论下一台设备。

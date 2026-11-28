@@ -41,7 +41,8 @@ bool MatchesApoComponentInfProfile(
 
 bool AreApoPnpProvisionEndpointFxSnapshotsReady(
     std::span<const ApoEndpointFxSnapshot> endpointSnapshots,
-    bool existingComponentReady);
+    bool existingComponentReady,
+    bool allowClassicGlobalMigration = false);
 
 }  // namespace detail
 
@@ -55,7 +56,8 @@ bool CaptureApoPnpProvisionPreflight(
     std::span<const ApoPnpProvisionTarget> targets,
     const std::filesystem::path& packageDirectory,
     ApoPnpProvisionPreflightResult* result,
-    std::wstring* errorMessage);
+    std::wstring* errorMessage,
+    bool allowClassicGlobalMigration = false);
 
 // Windows adapter for one immutable PnP transaction identity. Construction is
 // inert; callers must route mutations through the write-ahead provisioning

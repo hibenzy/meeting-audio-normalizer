@@ -62,6 +62,48 @@ int main() {
             invalidReapplyArguments, &request, &error),
         "reapply does not accept caller-controlled paths");
 
+    const std::vector<std::wstring_view> migrateGlobalArguments{
+        L"--migrate-global", L"{01234567-89ab-cdef-0123-456789abcdef}"};
+    failures += !Expect(ParseApoInstallManagerRequest(
+            migrateGlobalArguments, &request, &error) &&
+            request.action == ApoInstallManagerAction::MigrateClassicGlobalEndpoint &&
+            request.endpointGuids.size() == 1 &&
+            request.endpointGuids.front() ==
+                L"{01234567-89AB-CDEF-0123-456789ABCDEF}",
+        "ClassicGlobal migration accepts a canonical endpoint GUID");
+
+    const std::vector<std::wstring_view> multiMigrationArguments{
+        L"--migrate-global",
+        L"{01234567-89ab-cdef-0123-456789abcdef}",
+        L"{11234567-89ab-cdef-0123-456789abcdef}"};
+    failures += !Expect(ParseApoInstallManagerRequest(
+            multiMigrationArguments, &request, &error) &&
+            request.endpointGuids.size() == 2 &&
+            request.endpointGuids[1] ==
+                L"{11234567-89AB-CDEF-0123-456789ABCDEF}",
+        "ClassicGlobal migration accepts a bounded batch of distinct endpoint GUIDs");
+
+    const std::vector<std::wstring_view> duplicateMigrationArguments{
+        L"--migrate-global",
+        L"{01234567-89AB-CDEF-0123-456789ABCDEF}",
+        L"{01234567-89ab-cdef-0123-456789abcdef}"};
+    failures += !Expect(!ParseApoInstallManagerRequest(
+            duplicateMigrationArguments, &request, &error),
+        "ClassicGlobal migration rejects duplicate endpoint GUIDs");
+
+    const std::vector<std::wstring_view> extraMigrationArguments{
+        L"--migrate-global", L"{01234567-89AB-CDEF-0123-456789ABCDEF}",
+        L"extra"};
+    failures += !Expect(!ParseApoInstallManagerRequest(
+            extraMigrationArguments, &request, &error),
+        "ClassicGlobal migration rejects extra arguments");
+
+    const std::vector<std::wstring_view> invalidMigrationArguments{
+        L"--migrate-global", L"C:\\Windows\\System32"};
+    failures += !Expect(!ParseApoInstallManagerRequest(
+            invalidMigrationArguments, &request, &error),
+        "ClassicGlobal migration does not accept caller-controlled paths");
+
     const std::vector<std::wstring_view> installGlobalArguments{
         L"--install-global", L"{01234567-89ab-cdef-0123-456789abcdef}"};
     failures += !Expect(ParseApoInstallManagerRequest(
