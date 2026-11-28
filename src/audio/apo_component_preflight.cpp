@@ -696,25 +696,34 @@ ApoComponentPreflightResult ClassifyApoEndpointComponentSnapshot(
 }
 
 bool CanSelectApoEndpointForGain(ApoInstallPreflightStatus endpointStatus,
+    ApoProductReferenceKind productReferenceKind,
     ApoComponentPreflightStatus componentStatus,
     bool legacyGlobalPathReady) noexcept {
     if (CanAppendApoToEndpointEfxChain(endpointStatus)) {
         return componentStatus == ApoComponentPreflightStatus::NotInstalled;
     }
     if (endpointStatus == ApoInstallPreflightStatus::ProductApoReferenceFound) {
-        return componentStatus == ApoComponentPreflightStatus::Ready ||
-            (legacyGlobalPathReady &&
-                componentStatus == ApoComponentPreflightStatus::NotInstalled);
+        if (productReferenceKind == ApoProductReferenceKind::ClassicGlobal) {
+            return legacyGlobalPathReady;
+        }
+        return productReferenceKind == ApoProductReferenceKind::Componentized &&
+            componentStatus == ApoComponentPreflightStatus::Ready;
     }
     return false;
 }
 
 bool CanInstallApoEndpoint(ApoInstallPreflightStatus endpointStatus,
+    ApoProductReferenceKind productReferenceKind,
     ApoComponentPreflightStatus componentStatus,
     bool supportedAudioParent) noexcept {
-    if (!supportedAudioParent || !CanAppendApoToEndpointEfxChain(endpointStatus)) {
+    if (!supportedAudioParent) {
         return false;
     }
+    if (endpointStatus == ApoInstallPreflightStatus::ProductApoReferenceFound) {
+        return productReferenceKind == ApoProductReferenceKind::Componentized &&
+            componentStatus == ApoComponentPreflightStatus::Ready;
+    }
+    if (!CanAppendApoToEndpointEfxChain(endpointStatus)) return false;
     return componentStatus == ApoComponentPreflightStatus::NotInstalled ||
         componentStatus == ApoComponentPreflightStatus::Ready;
 }

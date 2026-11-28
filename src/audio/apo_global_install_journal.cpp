@@ -677,23 +677,36 @@ bool ValidateApoGlobalInstallJournal(const ApoGlobalInstallJournal& journal,
     return true;
 }
 
-bool IsApoGlobalRestoreValueSupersededByAppliedKeyRemoval(
+bool IsApoGlobalRestoreOperationSupersededByAppliedRemoval(
     const ApoGlobalInstallJournal& journal, std::size_t operationIndex) noexcept {
     if (!journal.isRestore || operationIndex >= journal.operations.size()) return false;
     const auto& operation = journal.operations[operationIndex];
-    if (operation.kind != ApoGlobalInstallOperationKind::RegistryValue ||
-        operation.state != ApoGlobalInstallOperationState::Applied ||
-        !operation.desiredKeyExists || operation.desiredValue.has_value()) {
+    if (operation.state != ApoGlobalInstallOperationState::Applied &&
+        operation.state != ApoGlobalInstallOperationState::Conflict) {
         return false;
     }
-    return std::any_of(
-        journal.operations.begin() + static_cast<std::ptrdiff_t>(operationIndex + 1),
-        journal.operations.end(), [&operation](const auto& candidate) {
-            return candidate.kind == ApoGlobalInstallOperationKind::RegistryValue &&
-                candidate.state == ApoGlobalInstallOperationState::Applied &&
-                SameName(candidate.objectPath, operation.objectPath) &&
-                !candidate.desiredKeyExists && !candidate.desiredValue.has_value();
-        });
+    const auto laterOperations = journal.operations.begin() +
+        static_cast<std::ptrdiff_t>(operationIndex + 1);
+    if (operation.kind == ApoGlobalInstallOperationKind::RegistryValue &&
+        operation.desiredKeyExists && !operation.desiredValue.has_value()) {
+        return std::any_of(laterOperations, journal.operations.end(),
+            [&operation](const auto& candidate) {
+                return candidate.kind == ApoGlobalInstallOperationKind::RegistryValue &&
+                    candidate.state == ApoGlobalInstallOperationState::Applied &&
+                    SameName(candidate.objectPath, operation.objectPath) &&
+                    !candidate.desiredKeyExists && !candidate.desiredValue.has_value();
+            });
+    }
+    if (operation.kind == ApoGlobalInstallOperationKind::ApoDllFileAccess) {
+        return std::any_of(laterOperations, journal.operations.end(),
+            [&operation](const auto& candidate) {
+                return candidate.kind == ApoGlobalInstallOperationKind::ApoDllFile &&
+                    candidate.state == ApoGlobalInstallOperationState::Applied &&
+                    SameName(candidate.objectPath, operation.objectPath) &&
+                    !candidate.desiredFileExists;
+            });
+    }
+    return false;
 }
 
 ApoGlobalInstallRecoveryPlan PlanApoGlobalInstallJournalRecovery(
@@ -928,6 +941,42 @@ bool ResolveApoGlobalInstallJournalConflict(ApoGlobalInstallJournal* journal,
             ? ApoGlobalInstallJournalPhase::Restored
             : ApoGlobalInstallJournalPhase::AppliedPendingValidation;
     }
+    ++resolved.revision;
+    if (!ValidateApoGlobalInstallJournal(resolved, errorMessage)) return false;
+    *journal = std::move(resolved);
+    return true;
+}
+
+bool ResolveApoGlobalInstallJournalConflictAfterAppliedRemoval(
+    ApoGlobalInstallJournal* journal, std::size_t operationIndex,
+    std::wstring* errorMessage) {
+    if (errorMessage != nullptr) errorMessage->clear();
+    if (journal == nullptr || !ValidateApoGlobalInstallJournal(*journal,
+            errorMessage) || journal->phase != ApoGlobalInstallJournalPhase::Conflict ||
+        operationIndex >= journal->operations.size() ||
+        journal->operations[operationIndex].state !=
+            ApoGlobalInstallOperationState::Conflict ||
+        !IsApoGlobalRestoreOperationSupersededByAppliedRemoval(
+            *journal, operationIndex)) {
+        SetError(errorMessage,
+            L"冲突操作不属于已完成删除所覆盖的全局 APO 恢复状态。");
+        return false;
+    }
+    for (std::size_t index = 0; index < journal->operations.size(); ++index) {
+        if (index != operationIndex &&
+            journal->operations[index].state !=
+                ApoGlobalInstallOperationState::Applied) {
+            SetError(errorMessage,
+                L"仅当冲突以外的恢复操作都已完成时，才能记录该删除结果。");
+            return false;
+        }
+    }
+
+    ApoGlobalInstallJournal resolved = *journal;
+    resolved.operations[operationIndex].state =
+        ApoGlobalInstallOperationState::Applied;
+    resolved.phase = ApoGlobalInstallJournalPhase::Restored;
+    resolved.lastError.clear();
     ++resolved.revision;
     if (!ValidateApoGlobalInstallJournal(resolved, errorMessage)) return false;
     *journal = std::move(resolved);

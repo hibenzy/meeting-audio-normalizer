@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <span>
 #include <string>
 #include <string_view>
@@ -30,5 +31,7 @@ bool ParseApoInstallManagerRequest(
     std::span<const std::wstring_view> arguments,
     ApoInstallManagerRequest* request,
     std::wstring* errorMessage = nullptr);
+
+bool IsSupportedApoComponentizedInstallBuild(std::uint32_t osBuild) noexcept;
 
 }  // namespace meeting_audio

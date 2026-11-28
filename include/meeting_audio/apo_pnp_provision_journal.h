@@ -39,6 +39,7 @@ enum class ApoPnpPackageObservation : std::uint32_t {
     Unknown,
     Missing,
     ExactTrusted,
+    Compatible,
     Different,
     Untrusted,
 };
@@ -48,6 +49,7 @@ enum class ApoPnpComponentObservation : std::uint32_t {
     Missing,
     ExactNotStarted,
     ExactReady,
+    TrustedOlderReady,
     Different,
     Ambiguous,
 };
@@ -129,6 +131,8 @@ struct ApoPnpProvisionSnapshot {
     ApoPnpPackageObservation componentPackage = ApoPnpPackageObservation::Unknown;
     ApoPnpDriverPackageIdentity observedComponentPackage;
     ApoPnpComponentObservation component = ApoPnpComponentObservation::Unknown;
+    std::wstring componentInstanceId;
+    std::wstring componentPublishedInfPath;
 };
 
 struct ApoPnpProvisionRecoveryPlan {

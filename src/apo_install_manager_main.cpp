@@ -327,12 +327,20 @@ bool BuildInstallTransactions(
             const auto* componentSnapshot = FindComponentSnapshot(
                 componentSnapshots, group.targets[targetIndex].endpointId);
             if (componentSnapshot == nullptr ||
-                targetIndex >= preflight.endpointFxSnapshots.size() ||
-                !CanInstallApoEndpoint(
-                    ClassifyApoEndpointFxSnapshot(
-                        preflight.endpointFxSnapshots[targetIndex]).status,
-                    ClassifyApoEndpointComponentSnapshot(
-                        *componentSnapshot).status,
+                targetIndex >= preflight.endpointFxSnapshots.size()) {
+                if (errorMessage != nullptr) {
+                    *errorMessage = L"所选端点缺少组件或效果链预检快照。";
+                }
+                return false;
+            }
+            const auto endpointPreflight = ClassifyApoEndpointFxSnapshot(
+                preflight.endpointFxSnapshots[targetIndex]);
+            const auto componentPreflight =
+                ClassifyApoEndpointComponentSnapshot(*componentSnapshot);
+            if (!CanInstallApoEndpoint(
+                    endpointPreflight.status,
+                    endpointPreflight.productReferenceKind,
+                    componentPreflight.status,
                     IsApoInstallParentHardwareIdSupported(
                         componentSnapshot->audioParentMatchingIds))) {
                 if (errorMessage != nullptr) {
@@ -952,10 +960,10 @@ ManagerResult RunGlobalInstallTransaction(
                 operationIndex = index;
                 break;
             }
-            const bool keyRemovalWasApplied =
-                IsApoGlobalRestoreValueSupersededByAppliedKeyRemoval(*journal, index);
-            if (!GlobalOperationCurrentMatches(journal->operations[index], &error,
-                    keyRemovalWasApplied)) {
+            const bool operationWasSuperseded =
+                IsApoGlobalRestoreOperationSupersededByAppliedRemoval(*journal, index);
+            if (!operationWasSuperseded &&
+                !GlobalOperationCurrentMatches(journal->operations[index], &error)) {
                 const auto changedKind = journal->operations[index].kind;
                 const auto changedObjectPath = journal->operations[index].objectPath;
                 const auto changedValueName = journal->operations[index].valueName;
@@ -1663,6 +1671,50 @@ ManagerResult RunGlobalResumeRestoreRequest(
             journal.transactionId + L"\n\n继续吗？",
             L"Meeting Audio Normalizer 全局 APO 恢复")) {
         return {kExitCancelled, L"用户取消了全局 APO 恢复事务继续操作。"};
+    }
+    if (journal.phase == ApoGlobalInstallJournalPhase::Conflict) {
+        std::size_t conflictIndex = journal.operations.size();
+        for (std::size_t index = 0; index < journal.operations.size(); ++index) {
+            if (journal.operations[index].state !=
+                ApoGlobalInstallOperationState::Conflict) {
+                continue;
+            }
+            if (conflictIndex != journal.operations.size()) {
+                return {kExitBlocked,
+                    L"全局 APO 恢复日志包含多个冲突操作，拒绝自动修复。"};
+            }
+            conflictIndex = index;
+        }
+        if (conflictIndex == journal.operations.size() ||
+            !IsApoGlobalRestoreOperationSupersededByAppliedRemoval(
+                journal, conflictIndex)) {
+            return {kExitBlocked,
+                L"全局 APO 恢复冲突不属于已完成删除覆盖的状态，拒绝自动修复。"};
+        }
+        for (std::size_t index = 0; index < journal.operations.size(); ++index) {
+            if (index == conflictIndex) continue;
+            const auto& operation = journal.operations[index];
+            if (operation.state != ApoGlobalInstallOperationState::Applied) {
+                return {kExitBlocked,
+                    L"全局 APO 恢复冲突仍有其他未完成操作，拒绝自动修复。"};
+            }
+            if (IsApoGlobalRestoreOperationSupersededByAppliedRemoval(
+                    journal, index)) {
+                continue;
+            }
+            if (!GlobalOperationCurrentMatches(operation, &error)) {
+                return {kExitBlocked,
+                    L"全局 APO 恢复只读冲突核验发现其他系统状态已变化；未改写恢复日志。\n\n" +
+                        error};
+            }
+        }
+        if (!ResolveApoGlobalInstallJournalConflictAfterAppliedRemoval(
+                &journal, conflictIndex, &error) ||
+            !SaveGlobalJournal(restorePath, journal, &error)) {
+            return {kExitBlocked,
+                L"已完成删除的冲突核验通过，但无法安全记录恢复完成状态。\n\n" +
+                    error};
+        }
     }
     return RunGlobalRestoreTransaction(restorePath, &journal);
 }
@@ -2482,25 +2534,11 @@ ManagerResult RunRequest(const ApoInstallManagerRequest& request) {
         if (!GetWindowsBuildNumber(&osBuild)) {
             return {kExitBlocked, L"无法读取 Windows build；没有执行 APO 安装。"};
         }
-        if (osBuild >= 22000) return RunInstallRequest(request);
-        if (osBuild < 19041) {
+        if (!IsSupportedApoComponentizedInstallBuild(osBuild)) {
             return {kExitBlocked,
-                L"APO 安装要求 Windows 10 build 19041 或更高版本；没有修改设备。"};
+                L"组件化 APO 安装要求 Windows 10 build 19041 或更高版本；没有修改设备。"};
         }
-
-        std::wstring summary;
-        for (const auto& endpointGuid : request.endpointGuids) {
-            ApoInstallManagerRequest globalRequest = request;
-            globalRequest.action = ApoInstallManagerAction::InstallGlobalEndpoint;
-            globalRequest.endpointGuids = {endpointGuid};
-            const auto result = RunGlobalInstallRequest(globalRequest);
-            if (!summary.empty()) summary += L"\n\n";
-            summary += result.message;
-            if (result.exitCode != kExitRuntimeValidation) {
-                return {result.exitCode, std::move(summary)};
-            }
-        }
-        return {kExitRuntimeValidation, std::move(summary)};
+        return RunInstallRequest(request);
     }
     if (request.action == ApoInstallManagerAction::ReapplySelectedEndpoint) {
         return RunReapplyRequest(request);

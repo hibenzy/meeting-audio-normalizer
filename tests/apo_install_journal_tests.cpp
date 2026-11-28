@@ -437,6 +437,40 @@ int RunTests() {
         ValidateApoInstallJournal(preserveParallelLegacy, &error),
         "when both EFX properties exist, install appends only to Composite EFX and preserves legacy EFX byte-for-byte");
 
+    auto existingProductFx = installFx;
+    const auto existingProductComposite = MakeMultiStringListValue(
+        meeting_audio::kCompositeEfxEndpointEffectValueName,
+        {kFirstExistingEfx, kComponentizedApo});
+    existingProductFx.values.push_back(existingProductComposite);
+    ApoInstallJournal refreshExistingComponent;
+    const auto refreshExistingComponentBuilt = BuildApoInstallJournalForEndpoint(
+        MakeDeviceSnapshot(existingProductFx),
+        L"{ABACABAD-1111-2222-3333-444444444444}", std::wstring(64, L'E'),
+        std::wstring(64, L'F'), &refreshExistingComponent, &error);
+    failures += !Expect(refreshExistingComponentBuilt &&
+        refreshExistingComponent.operations.empty() &&
+        refreshExistingComponent.phase == ApoInstallJournalPhase::Prepared &&
+        refreshExistingComponent.originalFx.values.size() ==
+            existingProductFx.values.size() &&
+        SameValue(FindValue(refreshExistingComponent.originalFx,
+            meeting_audio::kCompositeEfxEndpointEffectValueName),
+            existingProductComposite) &&
+        ValidateApoInstallJournal(refreshExistingComponent, &error),
+        "an existing unique componentized EFX reference creates a package-refresh journal without rewriting the effect chain");
+
+    auto existingLegacyProductFx = installFx;
+    const auto legacyProductComposite = MakeMultiStringListValue(
+        meeting_audio::kCompositeEfxEndpointEffectValueName,
+        {kFirstExistingEfx,
+            L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}"});
+    existingLegacyProductFx.values.push_back(legacyProductComposite);
+    ApoInstallJournal rejectedLegacyRefresh;
+    failures += !Expect(!BuildApoInstallJournalForEndpoint(
+            MakeDeviceSnapshot(existingLegacyProductFx),
+            L"{ABACABAE-1111-2222-3333-444444444444}", std::wstring(64, L'A'),
+            std::wstring(64, L'B'), &rejectedLegacyRefresh, &error),
+        "an existing classic global APO reference must not be mistaken for a component refresh");
+
     if (preserveParallelBuilt) {
         auto installedParallelFx = parallelEfx;
         const auto compositeValue = std::find_if(installedParallelFx.values.begin(),

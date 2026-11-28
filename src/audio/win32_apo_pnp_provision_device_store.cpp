@@ -19,7 +19,10 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cctype>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <string_view>
 #include <system_error>
@@ -52,6 +55,184 @@ bool SamePackageIdentity(const ApoPnpDriverPackageIdentity& left,
         SameName(left.catalogName, right.catalogName) &&
         SameName(left.infSha256, right.infSha256) &&
         SameName(left.catalogSha256, right.catalogSha256);
+}
+
+struct InfDriverVersion {
+    std::array<std::uint32_t, 3> date{}; // year, month, day
+    std::array<std::uint32_t, 4> version{};
+};
+
+template <std::size_t N>
+bool ParseInfNumberList(std::wstring_view text, wchar_t separator,
+    std::array<std::uint32_t, N>* values) {
+    if (values == nullptr) return false;
+    std::array<std::uint32_t, N> parsed{};
+    std::size_t start = 0;
+    for (std::size_t index = 0; index < N; ++index) {
+        const std::size_t end = index + 1 == N
+            ? text.size() : text.find(separator, start);
+        if (end == std::wstring_view::npos || end == start) return false;
+        std::uint32_t value = 0;
+        for (std::size_t digit = start; digit < end; ++digit) {
+            const wchar_t character = text[digit];
+            if (character < L'0' || character > L'9') return false;
+            const std::uint32_t number =
+                static_cast<std::uint32_t>(character - L'0');
+            if (value > ((std::numeric_limits<std::uint32_t>::max)() - number) / 10) {
+                return false;
+            }
+            value = value * 10 + number;
+        }
+        parsed[index] = value;
+        start = end + 1;
+    }
+    if (start != text.size() + 1) return false;
+    *values = parsed;
+    return true;
+}
+
+bool ReadInfDriverVersion(const std::filesystem::path& infPath,
+    InfDriverVersion* version) {
+    if (version == nullptr) return false;
+    UINT errorLine = 0;
+    const HINF inf = SetupOpenInfFileW(infPath.c_str(), nullptr,
+        INF_STYLE_WIN4, &errorLine);
+    if (inf == INVALID_HANDLE_VALUE) return false;
+    INFCONTEXT context{};
+    std::array<wchar_t, MAX_PATH> dateText{};
+    std::array<wchar_t, MAX_PATH> versionText{};
+    const bool found = SetupFindFirstLineW(inf, L"Version", L"DriverVer",
+            &context) != FALSE &&
+        SetupGetStringFieldW(&context, 1, dateText.data(),
+            static_cast<DWORD>(dateText.size()), nullptr) != FALSE &&
+        SetupGetStringFieldW(&context, 2, versionText.data(),
+            static_cast<DWORD>(versionText.size()), nullptr) != FALSE;
+    SetupCloseInfFile(inf);
+    if (!found) return false;
+
+    std::wstring_view date(dateText.data());
+    std::array<std::uint32_t, 3> monthDayYear{};
+    std::array<std::uint32_t, 4> fileVersion{};
+    if (!ParseInfNumberList(date, L'/', &monthDayYear) ||
+        !ParseInfNumberList(std::wstring_view(versionText.data()), L'.',
+            &fileVersion) ||
+        monthDayYear[0] == 0 || monthDayYear[0] > 12 ||
+        monthDayYear[1] == 0 || monthDayYear[1] > 31 ||
+        monthDayYear[2] < 1980) {
+        return false;
+    }
+    version->date = {monthDayYear[2], monthDayYear[0], monthDayYear[1]};
+    version->version = fileVersion;
+    return true;
+}
+
+bool IsNotNewerDriverVersion(const InfDriverVersion& candidate,
+    const InfDriverVersion& expected) {
+    if (candidate.version != expected.version) {
+        return std::lexicographical_compare(candidate.version.begin(),
+            candidate.version.end(), expected.version.begin(),
+            expected.version.end());
+    }
+    return !std::lexicographical_compare(expected.date.begin(),
+        expected.date.end(), candidate.date.begin(), candidate.date.end());
+}
+
+bool ReadTrustedInfSignerName(const std::filesystem::path& infPath,
+    std::wstring* signerName) {
+    if (signerName == nullptr) return false;
+    SP_INF_SIGNER_INFO_W signerInfo{};
+    signerInfo.cbSize = sizeof(signerInfo);
+    const BOOL verified = SetupVerifyInfFileW(infPath.c_str(), nullptr,
+        &signerInfo);
+    const DWORD verifyError = verified ? ERROR_SUCCESS : GetLastError();
+    if (ClassifyApoInfSignatureResult(verified != FALSE, verifyError) ==
+        ApoInfSignatureStatus::Rejected) {
+        return false;
+    }
+    const auto end = std::find(std::begin(signerInfo.DigitalSigner),
+        std::end(signerInfo.DigitalSigner), L'\0');
+    if (end == std::begin(signerInfo.DigitalSigner) ||
+        end == std::end(signerInfo.DigitalSigner)) {
+        return false;
+    }
+    signerName->assign(std::begin(signerInfo.DigitalSigner), end);
+    return true;
+}
+
+bool ReadInfWithoutDriverVer(const std::filesystem::path& infPath,
+    std::string* normalized) {
+    if (normalized == nullptr) return false;
+    std::ifstream input(infPath, std::ios::binary);
+    if (!input) return false;
+    std::string contents((std::istreambuf_iterator<char>(input)),
+        std::istreambuf_iterator<char>());
+    if (!input.eof() && input.fail()) return false;
+
+    std::size_t driverVerStart = std::string::npos;
+    std::size_t driverVerEnd = std::string::npos;
+    std::size_t lineStart = 0;
+    std::size_t driverVerCount = 0;
+    while (lineStart < contents.size()) {
+        const std::size_t newline = contents.find('\n', lineStart);
+        const std::size_t lineEnd = newline == std::string::npos
+            ? contents.size() : newline;
+        std::size_t keyStart = lineStart;
+        while (keyStart < lineEnd &&
+            (contents[keyStart] == ' ' || contents[keyStart] == '\t' ||
+                contents[keyStart] == '\r')) {
+            ++keyStart;
+        }
+        const std::size_t equals = contents.find('=', keyStart);
+        if (equals != std::string::npos && equals < lineEnd) {
+            std::size_t keyEnd = equals;
+            while (keyEnd > keyStart &&
+                (contents[keyEnd - 1] == ' ' || contents[keyEnd - 1] == '\t')) {
+                --keyEnd;
+            }
+            std::string key = contents.substr(keyStart, keyEnd - keyStart);
+            std::transform(key.begin(), key.end(), key.begin(),
+                [](unsigned char character) {
+                    return static_cast<char>(std::tolower(character));
+                });
+            if (key == "driverver") {
+                ++driverVerCount;
+                driverVerStart = lineStart;
+                driverVerEnd = newline == std::string::npos
+                    ? lineEnd : newline + 1;
+            }
+        }
+        if (newline == std::string::npos) break;
+        lineStart = newline + 1;
+    }
+    if (driverVerCount != 1) return false;
+    contents.erase(driverVerStart, driverVerEnd - driverVerStart);
+    *normalized = std::move(contents);
+    return true;
+}
+
+bool IsTrustedCompatiblePackage(const std::filesystem::path& candidateInf,
+    const std::filesystem::path& expectedInf,
+    const ApoPnpDriverPackageIdentity& expectedIdentity,
+    const ApoPnpDriverPackageIdentity& candidateIdentity) {
+    if (!SameName(candidateIdentity.infName, expectedIdentity.infName) ||
+        !SameName(candidateIdentity.catalogName, expectedIdentity.catalogName)) {
+        return false;
+    }
+    std::wstring candidateSigner;
+    std::wstring expectedSigner;
+    InfDriverVersion candidateVersion;
+    InfDriverVersion expectedVersion;
+    std::string candidateInfContent;
+    std::string expectedInfContent;
+    return ReadTrustedInfSignerName(candidateInf, &candidateSigner) &&
+        ReadTrustedInfSignerName(expectedInf, &expectedSigner) &&
+        SameName(candidateSigner, expectedSigner) &&
+        ReadInfDriverVersion(candidateInf, &candidateVersion) &&
+        ReadInfDriverVersion(expectedInf, &expectedVersion) &&
+        IsNotNewerDriverVersion(candidateVersion, expectedVersion) &&
+        ReadInfWithoutDriverVer(candidateInf, &candidateInfContent) &&
+        ReadInfWithoutDriverVer(expectedInf, &expectedInfContent) &&
+        candidateInfContent == expectedInfContent;
 }
 
 bool SameTarget(const ApoPnpProvisionTarget& left,
@@ -95,7 +276,10 @@ bool SameSnapshot(const ApoPnpProvisionSnapshot& left,
         left.componentPackage == right.componentPackage &&
         SamePackageIdentity(left.observedComponentPackage,
             right.observedComponentPackage) &&
-        left.component == right.component;
+        left.component == right.component &&
+        SameName(left.componentInstanceId, right.componentInstanceId) &&
+        SameName(left.componentPublishedInfPath,
+            right.componentPublishedInfPath);
 }
 
 class DeviceInfoSet final {
@@ -436,11 +620,22 @@ bool GetWindowsRootDirectory(std::filesystem::path* windowsDirectory,
 
 ApoPnpPackageObservation ObserveDriverStorePackage(
     const ApoPnpDriverPackageIdentity& expected,
+    const std::filesystem::path& expectedInfPath,
     ApoPnpDriverPackageIdentity* observed,
     std::wstring* errorMessage) {
     if (observed == nullptr || expected.infName.empty() ||
-        std::filesystem::path(expected.infName).has_parent_path()) {
+        std::filesystem::path(expected.infName).has_parent_path() ||
+        expectedInfPath.empty()) {
         SetError(errorMessage, L"Driver Store 包观测目标无效。");
+        return ApoPnpPackageObservation::Unknown;
+    }
+    ApoPnpDriverPackageIdentity sourceIdentity;
+    std::wstring sourceError;
+    if (!ReadSignedApoDriverPackageIdentity(expectedInfPath, &sourceIdentity,
+            nullptr, &sourceError) ||
+        !SamePackageIdentity(sourceIdentity, expected)) {
+        SetError(errorMessage, L"当前源包无法通过精确 INF/CAT 身份核验。" +
+            (sourceError.empty() ? std::wstring{} : L" " + sourceError));
         return ApoPnpPackageObservation::Unknown;
     }
     std::filesystem::path windowsDirectory;
@@ -460,7 +655,9 @@ ApoPnpPackageObservation ObserveDriverStorePackage(
     bool foundDifferent = false;
     bool foundUntrusted = false;
     bool foundExact = false;
+    bool foundCompatible = false;
     ApoPnpDriverPackageIdentity exactIdentity;
+    ApoPnpDriverPackageIdentity compatibleIdentity;
     const std::filesystem::directory_iterator end;
     while (iterator != end) {
         const auto entry = *iterator;
@@ -492,6 +689,13 @@ ApoPnpPackageObservation ObserveDriverStorePackage(
                     } else if (SamePackageIdentity(candidateIdentity, expected)) {
                         foundExact = true;
                         exactIdentity = std::move(candidateIdentity);
+                    } else if (IsTrustedCompatiblePackage(infPath,
+                                   expectedInfPath, expected,
+                                   candidateIdentity)) {
+                        foundCompatible = true;
+                        if (compatibleIdentity.infName.empty()) {
+                            compatibleIdentity = std::move(candidateIdentity);
+                        }
                     } else {
                         foundDifferent = true;
                         if (observed->infName.empty()) {
@@ -515,6 +719,10 @@ ApoPnpPackageObservation ObserveDriverStorePackage(
     if (foundExact) {
         *observed = std::move(exactIdentity);
         return ApoPnpPackageObservation::ExactTrusted;
+    }
+    if (foundCompatible) {
+        *observed = std::move(compatibleIdentity);
+        return ApoPnpPackageObservation::Compatible;
     }
     if (foundCandidate) return ApoPnpPackageObservation::Untrusted;
     return ApoPnpPackageObservation::Missing;
@@ -566,6 +774,7 @@ bool SameComponent(const ApoComponentDeviceSnapshot& left,
 bool ObserveComponents(std::wstring_view parentInstanceId, std::uint32_t osBuild,
     std::span<const ApoPnpProvisionTarget> targets,
     const ApoPnpDriverPackageIdentity& componentPackage,
+    const std::filesystem::path& componentPackageInfPath,
     ApoPnpProvisionSnapshot* provisionSnapshot,
     std::wstring* errorMessage) {
     if (targets.empty()) {
@@ -661,6 +870,9 @@ bool ObserveComponents(std::wstring_view parentInstanceId, std::uint32_t osBuild
         provisionSnapshot->component = ApoPnpComponentObservation::Ambiguous;
         return true;
     }
+    provisionSnapshot->componentInstanceId = commonComponent->instanceId;
+    provisionSnapshot->componentPublishedInfPath =
+        commonComponent->publishedInfPath;
 
     const std::wstring_view expectedClass = osBuild >= 22000
         ? L"AudioProcessingObject" : L"SoftwareComponent";
@@ -684,14 +896,23 @@ bool ObserveComponents(std::wstring_view parentInstanceId, std::uint32_t osBuild
     }
     ApoPnpDriverPackageIdentity componentIdentity;
     if (!ReadSignedApoDriverPackageIdentity(componentInf, &componentIdentity,
-            nullptr, &packageError) ||
-        !SamePackageIdentity(componentIdentity, componentPackage)) {
+            nullptr, &packageError)) {
         provisionSnapshot->component = ApoPnpComponentObservation::Different;
         return true;
     }
-    provisionSnapshot->component = commonComponent->started
-        ? ApoPnpComponentObservation::ExactReady
-        : ApoPnpComponentObservation::ExactNotStarted;
+    if (SamePackageIdentity(componentIdentity, componentPackage)) {
+        provisionSnapshot->component = commonComponent->started
+            ? ApoPnpComponentObservation::ExactReady
+            : ApoPnpComponentObservation::ExactNotStarted;
+        return true;
+    }
+    if (commonComponent->started && IsTrustedCompatiblePackage(componentInf,
+            componentPackageInfPath, componentPackage, componentIdentity)) {
+        provisionSnapshot->component =
+            ApoPnpComponentObservation::TrustedOlderReady;
+        return true;
+    }
+    provisionSnapshot->component = ApoPnpComponentObservation::Different;
     return true;
 }
 
@@ -699,6 +920,8 @@ bool CaptureProvisioningSnapshot(std::wstring_view parentInstanceId,
     std::uint32_t osBuild, std::span<const ApoPnpProvisionTarget> targets,
     const ApoPnpDriverPackageIdentity& extensionPackage,
     const ApoPnpDriverPackageIdentity& componentPackage,
+    const std::filesystem::path& extensionPackageInfPath,
+    const std::filesystem::path& componentPackageInfPath,
     const ApoPnpDriverPackageIdentity* expectedParentBaseDriverPackage,
     ApoPnpProvisionSnapshot* snapshot, std::wstring* errorMessage) {
     if (snapshot == nullptr) {
@@ -731,14 +954,16 @@ bool CaptureProvisioningSnapshot(std::wstring_view parentInstanceId,
     }
 
     snapshot->extensionPackage = ObserveDriverStorePackage(extensionPackage,
+        extensionPackageInfPath,
         &snapshot->observedExtensionPackage, errorMessage);
     if (snapshot->extensionPackage == ApoPnpPackageObservation::Unknown) return false;
     snapshot->componentPackage = ObserveDriverStorePackage(componentPackage,
+        componentPackageInfPath,
         &snapshot->observedComponentPackage, errorMessage);
     if (snapshot->componentPackage == ApoPnpPackageObservation::Unknown) return false;
 
     if (parentFound && !ObserveComponents(parentInstanceId, osBuild, targets,
-            componentPackage, snapshot, errorMessage)) {
+            componentPackage, componentPackageInfPath, snapshot, errorMessage)) {
         return false;
     }
     return true;
@@ -815,6 +1040,180 @@ bool InstallExtensionPackageForCurrentParent(
         return false;
     }
     if (rebootRequired != nullptr) *rebootRequired = needReboot != FALSE;
+    return true;
+}
+
+bool InstallComponentPackageForCurrentParent(
+    const ApoPnpProvisionJournal& journal,
+    std::wstring_view componentInstanceId,
+    const std::filesystem::path& componentInfPath,
+    bool* rebootRequired,
+    std::wstring* errorMessage) {
+    if (rebootRequired != nullptr) *rebootRequired = false;
+    if (componentInstanceId.empty()) {
+        SetError(errorMessage, L"所选父设备缺少唯一 APO 软件组件实例 ID。");
+        return false;
+    }
+    if (!VerifySignedApoDriverPackage(componentInfPath,
+            journal.componentPackage, nullptr, errorMessage)) {
+        return false;
+    }
+
+    DeviceInfoSet set(SetupDiGetClassDevsW(nullptr, nullptr, nullptr,
+        DIGCF_ALLCLASSES | DIGCF_PRESENT));
+    if (set.get() == INVALID_HANDLE_VALUE) {
+        SetError(errorMessage, L"枚举当前 APO 组件设备失败: " +
+            Win32ErrorText(GetLastError()));
+        return false;
+    }
+    SP_DEVINFO_DATA componentDevice{};
+    componentDevice.cbSize = sizeof(componentDevice);
+    bool componentFound = false;
+    if (!FindPresentDevice(set.get(), componentInstanceId, &componentDevice,
+            &componentFound, errorMessage)) {
+        return false;
+    }
+    if (!componentFound) {
+        SetError(errorMessage, L"所选父设备的 APO 软件组件实例已不在当前设备枚举中。");
+        return false;
+    }
+    std::wstring actualParentInstanceId;
+    if (!ReadDevicePropertyString(set.get(), &componentDevice,
+            DEVPKEY_Device_Parent, &actualParentInstanceId, errorMessage) ||
+        !SameName(actualParentInstanceId, journal.parentInstanceId)) {
+        if (errorMessage != nullptr && errorMessage->empty()) {
+            *errorMessage = L"APO 软件组件实例的父设备与所选 Realtek 端点不一致。";
+        }
+        return false;
+    }
+    ULONG statusFlags = 0;
+    ULONG problemNumber = 0;
+    if (CM_Get_DevNode_Status(&statusFlags, &problemNumber,
+            componentDevice.DevInst, 0) != CR_SUCCESS ||
+        (statusFlags & DN_STARTED) == 0) {
+        SetError(errorMessage, L"所选 APO 软件组件当前未启动，拒绝更新驱动。");
+        return false;
+    }
+
+    std::wstring currentPublishedInfPath;
+    if (!ReadDevicePropertyString(set.get(), &componentDevice,
+            DEVPKEY_Device_DriverInfPath, &currentPublishedInfPath,
+            errorMessage)) {
+        return false;
+    }
+    std::filesystem::path currentDriverStoreInf;
+    ApoPnpDriverPackageIdentity currentIdentity;
+    if (!GetApoDriverStoreInfPath(currentPublishedInfPath,
+            &currentDriverStoreInf, errorMessage) ||
+        !ReadSignedApoDriverPackageIdentity(currentDriverStoreInf,
+            &currentIdentity, nullptr, errorMessage)) {
+        return false;
+    }
+    if (SamePackageIdentity(currentIdentity, journal.componentPackage)) {
+        return true;
+    }
+    if (!IsTrustedCompatiblePackage(currentDriverStoreInf, componentInfPath,
+            journal.componentPackage, currentIdentity)) {
+        SetError(errorMessage,
+            L"所选软件组件当前绑定的驱动包既不是目标包，也不是同签名者的兼容旧版包。");
+        return false;
+    }
+
+    if (!SetupDiBuildDriverInfoList(set.get(), &componentDevice,
+            SPDIT_COMPATDRIVER)) {
+        SetError(errorMessage, L"枚举所选 APO 组件的兼容驱动失败: " +
+            Win32ErrorText(GetLastError()));
+        return false;
+    }
+
+    SP_DRVINFO_DATA_W selectedDriver{};
+    selectedDriver.cbSize = sizeof(selectedDriver);
+    std::size_t exactCandidateCount = 0;
+    for (DWORD index = 0;; ++index) {
+        SP_DRVINFO_DATA_W driverInfo{};
+        driverInfo.cbSize = sizeof(driverInfo);
+        if (!SetupDiEnumDriverInfoW(set.get(), &componentDevice,
+                SPDIT_COMPATDRIVER, index, &driverInfo)) {
+            const DWORD enumError = GetLastError();
+            if (enumError == ERROR_NO_MORE_ITEMS) break;
+            SetError(errorMessage, L"读取所选 APO 组件的兼容驱动列表失败: " +
+                Win32ErrorText(enumError));
+            return false;
+        }
+
+        DWORD requiredSize = 0;
+        SetupDiGetDriverInfoDetailW(set.get(), &componentDevice,
+            &driverInfo, nullptr, 0, &requiredSize);
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER ||
+            requiredSize < sizeof(SP_DRVINFO_DETAIL_DATA_W)) {
+            continue;
+        }
+        std::vector<std::byte> detailBytes(requiredSize);
+        auto* detail = reinterpret_cast<SP_DRVINFO_DETAIL_DATA_W*>(
+            detailBytes.data());
+        detail->cbSize = sizeof(*detail);
+        if (!SetupDiGetDriverInfoDetailW(set.get(), &componentDevice,
+                &driverInfo, detail, requiredSize, nullptr)) {
+            continue;
+        }
+        std::filesystem::path publishedInfPath(detail->InfFileName);
+        std::filesystem::path candidateInfPath;
+        std::wstring candidateError;
+        if (!GetApoDriverStoreInfPath(publishedInfPath, &candidateInfPath,
+                &candidateError)) {
+            continue;
+        }
+        ApoPnpDriverPackageIdentity candidateIdentity;
+        if (!ReadSignedApoDriverPackageIdentity(candidateInfPath,
+                &candidateIdentity, nullptr, &candidateError) ||
+            !SamePackageIdentity(candidateIdentity, journal.componentPackage)) {
+            continue;
+        }
+        selectedDriver = driverInfo;
+        ++exactCandidateCount;
+    }
+    if (exactCandidateCount != 1) {
+        SetError(errorMessage, exactCandidateCount == 0
+            ? L"目标签名 APO 组件包未出现在所选 Realtek 软件组件的兼容驱动列表中。"
+            : L"所选 Realtek 软件组件存在多个完全相同的目标驱动包，拒绝猜测选择。");
+        return false;
+    }
+
+    SP_DEVINSTALL_PARAMS_W installParams{};
+    installParams.cbSize = sizeof(installParams);
+    if (!SetupDiGetDeviceInstallParamsW(set.get(), &componentDevice,
+            &installParams)) {
+        SetError(errorMessage, L"读取所选 APO 组件安装参数失败: " +
+            Win32ErrorText(GetLastError()));
+        return false;
+    }
+    installParams.Flags |= DI_QUIETINSTALL;
+    if (!SetupDiSetDeviceInstallParamsW(set.get(), &componentDevice,
+            &installParams) ||
+        !SetupDiSetSelectedDriverW(set.get(), &componentDevice,
+            &selectedDriver)) {
+        SetError(errorMessage, L"选择所选 APO 组件的精确签名驱动包失败: " +
+            Win32ErrorText(GetLastError()));
+        return false;
+    }
+    if (!SetupDiCallClassInstaller(DIF_INSTALLDEVICE, set.get(),
+            &componentDevice)) {
+        SetError(errorMessage, L"更新所选 Realtek APO 软件组件失败: " +
+            Win32ErrorText(GetLastError()));
+        return false;
+    }
+    if (rebootRequired != nullptr) {
+        SP_DEVINSTALL_PARAMS_W finalParams{};
+        finalParams.cbSize = sizeof(finalParams);
+        if (!SetupDiGetDeviceInstallParamsW(set.get(), &componentDevice,
+                &finalParams)) {
+            SetError(errorMessage, L"组件包已应用，但无法读取重启状态: " +
+                Win32ErrorText(GetLastError()));
+            return false;
+        }
+        *rebootRequired = (finalParams.Flags &
+            (DI_NEEDREBOOT | DI_NEEDRESTART)) != 0;
+    }
     return true;
 }
 
@@ -920,12 +1319,19 @@ bool MatchesApoComponentInfProfile(
         SameName(classGuid, L"{5c4c3332-344d-483c-8739-259e934c9cc8}");
 }
 
-bool AreApoPnpProvisionEndpointFxStatesReady(
-    std::span<const ApoInstallPreflightResult> endpointStates) {
-    return !endpointStates.empty() && std::all_of(endpointStates.begin(),
-        endpointStates.end(), [](const ApoInstallPreflightResult& state) {
-            return CanAppendApoToEndpointEfxChain(state.status);
-        });
+bool AreApoPnpProvisionEndpointFxSnapshotsReady(
+    std::span<const ApoEndpointFxSnapshot> endpointSnapshots,
+    bool existingComponentReady) {
+    return !endpointSnapshots.empty() &&
+        std::all_of(endpointSnapshots.begin(), endpointSnapshots.end(),
+            [existingComponentReady](const ApoEndpointFxSnapshot& snapshot) {
+                const auto status =
+                    ClassifyApoEndpointFxSnapshot(snapshot).status;
+                return CanAppendApoToEndpointEfxChain(status) ||
+                    (existingComponentReady &&
+                        CanPreserveExistingApoComponentizedEfxReference(
+                            snapshot));
+            });
 }
 
 }  // namespace detail
@@ -994,7 +1400,9 @@ bool CaptureApoPnpProvisionPreflight(
         return fail(L"APO 组件 INF 的 Class/ClassGuid 与当前 Windows build 不匹配。");
     }
     if (!CaptureProvisioningSnapshot(parentInstanceId, osBuild, targets,
-            candidate.extensionPackage, candidate.componentPackage, nullptr,
+            candidate.extensionPackage, candidate.componentPackage,
+            packageDirectory / candidate.extensionPackage.infName,
+            packageDirectory / candidate.componentPackage.infName, nullptr,
             &candidate.snapshot, errorMessage)) {
         return false;
     }
@@ -1010,10 +1418,18 @@ bool CaptureApoPnpProvisionPreflight(
         endpointFxStates.push_back(ClassifyApoEndpointFxSnapshot(endpointFx));
         candidate.endpointFxSnapshots.push_back(std::move(endpointFx));
     }
-    if (!detail::AreApoPnpProvisionEndpointFxStatesReady(endpointFxStates)) {
+    const bool existingComponentReady =
+        candidate.snapshot.component == ApoPnpComponentObservation::ExactReady ||
+        candidate.snapshot.component ==
+            ApoPnpComponentObservation::TrustedOlderReady;
+    if (!detail::AreApoPnpProvisionEndpointFxSnapshotsReady(
+            candidate.endpointFxSnapshots, existingComponentReady)) {
         for (std::size_t index = 0; index < endpointFxStates.size(); ++index) {
             const auto& state = endpointFxStates[index];
-            if (!CanAppendApoToEndpointEfxChain(state.status)) {
+            if (!CanAppendApoToEndpointEfxChain(state.status) &&
+                !(existingComponentReady &&
+                    CanPreserveExistingApoComponentizedEfxReference(
+                        candidate.endpointFxSnapshots[index]))) {
                 SetError(errorMessage, L"所选端点 " + targets[index].endpointId +
                     L" 的现有 FxProperties 效果链尚未确认安全：" + state.reason);
                 return false;
@@ -1031,6 +1447,7 @@ Win32ApoPnpProvisionDeviceStore::Win32ApoPnpProvisionDeviceStore(
     std::filesystem::path componentPackageDirectory)
     : boundJournal_(journal),
       extensionPackageDirectory_(extensionPackageDirectory),
+      componentPackageDirectory_(componentPackageDirectory),
       extensionPackageStager_(std::move(extensionPackageDirectory)),
       componentPackageStager_(std::move(componentPackageDirectory)) {}
 
@@ -1044,6 +1461,8 @@ bool Win32ApoPnpProvisionDeviceStore::Capture(
     return CaptureProvisioningSnapshot(boundJournal_.parentInstanceId,
         boundJournal_.osBuild, boundJournal_.targets,
         boundJournal_.extensionPackage, boundJournal_.componentPackage,
+        extensionPackageDirectory_ / boundJournal_.extensionPackage.infName,
+        componentPackageDirectory_ / boundJournal_.componentPackage.infName,
         &boundJournal_.parentBaseDriverPackage, snapshot, errorMessage);
 }
 
@@ -1070,10 +1489,9 @@ bool Win32ApoPnpProvisionDeviceStore::VerifyPackagesForOperation(
         return extensionPackageStager_.VerifySourcePackage(
             journal.extensionPackage, errorMessage);
     case ApoPnpProvisionOperationKind::StageComponentPackage:
-        if (current.extensionPackage != ApoPnpPackageObservation::ExactTrusted ||
-            !SamePackageIdentity(current.observedExtensionPackage,
-                journal.extensionPackage)) {
-            SetError(errorMessage, L"暂存组件前必须确认精确可信的 Extension 包已存在。");
+        if (current.extensionPackage != ApoPnpPackageObservation::ExactTrusted &&
+            current.extensionPackage != ApoPnpPackageObservation::Compatible) {
+            SetError(errorMessage, L"暂存组件前必须确认当前 Extension 包为精确或同产品兼容签名包。");
             return false;
         }
         return componentPackageStager_.VerifySourcePackage(
@@ -1082,13 +1500,15 @@ bool Win32ApoPnpProvisionDeviceStore::VerifyPackagesForOperation(
         if (current.parentBaseDriverPackage != ApoPnpPackageObservation::ExactTrusted ||
             !SamePackageIdentity(current.observedParentBaseDriverPackage,
                 journal.parentBaseDriverPackage) ||
-            current.extensionPackage != ApoPnpPackageObservation::ExactTrusted ||
-            !SamePackageIdentity(current.observedExtensionPackage,
-                journal.extensionPackage) ||
+            (current.extensionPackage != ApoPnpPackageObservation::ExactTrusted &&
+                current.extensionPackage != ApoPnpPackageObservation::Compatible) ||
+            (current.extensionPackage == ApoPnpPackageObservation::ExactTrusted &&
+                !SamePackageIdentity(current.observedExtensionPackage,
+                    journal.extensionPackage)) ||
             current.componentPackage != ApoPnpPackageObservation::ExactTrusted ||
             !SamePackageIdentity(current.observedComponentPackage,
                 journal.componentPackage)) {
-            SetError(errorMessage, L"父设备安装前必须确认基础驱动及两个候选包的精确签名身份。");
+            SetError(errorMessage, L"所选设备更新前必须确认基础驱动、组件包及精确或兼容 Extension 包身份。");
             return false;
         }
         return true;
@@ -1150,9 +1570,19 @@ bool Win32ApoPnpProvisionDeviceStore::ApplyIfExpected(
             &publishedInfName, errorMessage);
     }
     case ApoPnpProvisionOperationKind::InstallParentExtension:
-        return InstallExtensionPackageForCurrentParent(journal,
-            extensionPackageDirectory_ / journal.extensionPackage.infName,
-            rebootRequired, errorMessage);
+        if (live.component == ApoPnpComponentObservation::TrustedOlderReady) {
+            return InstallComponentPackageForCurrentParent(journal,
+                live.componentInstanceId,
+                componentPackageDirectory_ / journal.componentPackage.infName,
+                rebootRequired, errorMessage);
+        }
+        if (live.component == ApoPnpComponentObservation::Missing) {
+            return InstallExtensionPackageForCurrentParent(journal,
+                extensionPackageDirectory_ / journal.extensionPackage.infName,
+                rebootRequired, errorMessage);
+        }
+        SetError(errorMessage, L"所选音频父设备的组件状态不允许安装或更新。");
+        return false;
     default:
         SetError(errorMessage, L"未知的 PnP provisioning 操作。");
         return false;

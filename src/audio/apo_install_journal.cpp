@@ -792,7 +792,10 @@ bool BuildApoInstallJournalForEndpoint(
 
     const auto endpointStatus =
         ClassifyApoEndpointFxSnapshot(current.endpointFx).status;
-    if (!CanAppendApoToEndpointEfxChain(endpointStatus)) {
+    const bool existingProductReference = endpointStatus ==
+        ApoInstallPreflightStatus::ProductApoReferenceFound;
+    if (!existingProductReference &&
+        !CanAppendApoToEndpointEfxChain(endpointStatus)) {
         SetError(errorMessage,
             L"端点效果链状态不允许追加组件化 APO，拒绝生成安装日志");
         return false;
@@ -819,6 +822,35 @@ bool BuildApoInstallJournalForEndpoint(
     prepared.packageSha256 = std::move(packageSha256);
     prepared.catalogSha256 = std::move(catalogSha256);
     prepared.originalFx = current.endpointFx;
+
+    if (existingProductReference) {
+        std::array<wchar_t, 40> componentizedClsidBuffer{};
+        std::array<wchar_t, 40> legacyClsidBuffer{};
+        if (StringFromGUID2(CLSID_SystemGainApoComponentized,
+                componentizedClsidBuffer.data(),
+                static_cast<int>(componentizedClsidBuffer.size())) == 0 ||
+            StringFromGUID2(CLSID_SystemGainApo, legacyClsidBuffer.data(),
+                static_cast<int>(legacyClsidBuffer.size())) == 0) {
+            SetError(errorMessage, L"无法读取现有 APO CLSID 身份");
+            return false;
+        }
+        const auto countClsid = [](const std::vector<std::wstring>& clsids,
+                                    std::wstring_view expected) {
+            return static_cast<std::size_t>(std::count_if(clsids.begin(),
+                clsids.end(), [expected](const std::wstring& clsid) {
+                    return SameName(clsid, expected);
+                }));
+        };
+        if (countClsid(existingEfxChain, componentizedClsidBuffer.data()) != 1 ||
+            countClsid(existingEfxChain, legacyClsidBuffer.data()) != 0) {
+            SetError(errorMessage,
+                L"现有产品 EFX 引用不是唯一的组件化 APO；拒绝把经典全局 APO 当作已安装组件");
+            return false;
+        }
+        if (!ValidateApoInstallJournal(prepared, errorMessage)) return false;
+        *journal = std::move(prepared);
+        return true;
+    }
 
     const auto* legacyEfx = FindValue(current.endpointFx,
         kLegacyEfxEndpointEffectValueName);

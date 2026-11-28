@@ -62,6 +62,7 @@ int main() {
     using meeting_audio::ApoGlobalRegistrationSnapshot;
     using meeting_audio::ApoGlobalRegistrationStatus;
     using meeting_audio::ApoInstallPreflightStatus;
+    using meeting_audio::ApoProductReferenceKind;
     using meeting_audio::ApoEndpointFxRestorePlanStatus;
     using meeting_audio::ApoComponentDeviceSnapshot;
     using meeting_audio::ApoComponentPreflightStatus;
@@ -71,6 +72,7 @@ int main() {
     using meeting_audio::CanAdoptApoGlobalAudioEngineOnlyRegistration;
     using meeting_audio::AreApoGlobalAudioEngineRegistrationValuesCompatible;
     using meeting_audio::ClassifyApoEndpointFxSnapshot;
+    using meeting_audio::CanPreserveExistingApoComponentizedEfxReference;
     using meeting_audio::CanInstallApoEndpoint;
     using meeting_audio::CanSelectApoEndpointForGain;
     using meeting_audio::ExtractApoEndpointEfxChain;
@@ -228,40 +230,63 @@ int main() {
 
     failures += !Expect(CanSelectApoEndpointForGain(
             ApoInstallPreflightStatus::ReadyForPackage,
+            ApoProductReferenceKind::None,
             ApoComponentPreflightStatus::NotInstalled, false) &&
         CanSelectApoEndpointForGain(
             ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended,
+            ApoProductReferenceKind::None,
             ApoComponentPreflightStatus::NotInstalled, false) &&
         CanSelectApoEndpointForGain(
             ApoInstallPreflightStatus::ProductApoReferenceFound,
+            ApoProductReferenceKind::Componentized,
             ApoComponentPreflightStatus::Ready, false) &&
         CanSelectApoEndpointForGain(
             ApoInstallPreflightStatus::ProductApoReferenceFound,
+            ApoProductReferenceKind::ClassicGlobal,
             ApoComponentPreflightStatus::NotInstalled, true) &&
         !CanSelectApoEndpointForGain(
             ApoInstallPreflightStatus::ProductApoReferenceFound,
+            ApoProductReferenceKind::ClassicGlobal,
             ApoComponentPreflightStatus::NotInstalled, false) &&
         !CanSelectApoEndpointForGain(
+            ApoInstallPreflightStatus::ProductApoReferenceFound,
+            ApoProductReferenceKind::Componentized,
+            ApoComponentPreflightStatus::NotInstalled, true) &&
+        !CanSelectApoEndpointForGain(
             ApoInstallPreflightStatus::ReadyForPackage,
+            ApoProductReferenceKind::None,
             ApoComponentPreflightStatus::UnsupportedAudioFamily, false),
-        "selection requires a safe effect-chain/component pair for the selected endpoint");
+        "selection requires a matching global/componentized CLSID and ready install path");
 
     failures += !Expect(CanInstallApoEndpoint(
             ApoInstallPreflightStatus::ReadyForPackage,
+            ApoProductReferenceKind::None,
             ApoComponentPreflightStatus::NotInstalled, true) &&
         CanInstallApoEndpoint(
             ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended,
+            ApoProductReferenceKind::None,
             ApoComponentPreflightStatus::Ready, true) &&
         !CanInstallApoEndpoint(
             ApoInstallPreflightStatus::ReadyForPackage,
+            ApoProductReferenceKind::None,
             ApoComponentPreflightStatus::Ready, false) &&
+        CanInstallApoEndpoint(
+            ApoInstallPreflightStatus::ProductApoReferenceFound,
+            ApoProductReferenceKind::Componentized,
+            ApoComponentPreflightStatus::Ready, true) &&
         !CanInstallApoEndpoint(
             ApoInstallPreflightStatus::ProductApoReferenceFound,
+            ApoProductReferenceKind::ClassicGlobal,
             ApoComponentPreflightStatus::Ready, true) &&
         !CanInstallApoEndpoint(
+            ApoInstallPreflightStatus::ProductApoReferenceFound,
+            ApoProductReferenceKind::ClassicGlobal,
+            ApoComponentPreflightStatus::NotInstalled, true) &&
+        !CanInstallApoEndpoint(
             ApoInstallPreflightStatus::ReadyForPackage,
+            ApoProductReferenceKind::None,
             ApoComponentPreflightStatus::ComponentNotStarted, true),
-        "installation accepts a safe unlinked endpoint with an exact ready component and supported parent");
+        "installation accepts only the matching already-linked component, never a ClassicGlobal chain");
 
     componentSnapshot.osBuild = 22621;
     componentSnapshot.components[0].deviceClass = L"AudioProcessingObject";
@@ -488,17 +513,60 @@ int main() {
     snapshot = EmptySnapshot();
     snapshot.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,
         {L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}"}));
-    failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
-        ApoInstallPreflightStatus::ProductApoReferenceFound,
+    result = ClassifyApoEndpointFxSnapshot(snapshot);
+    failures += !Expect(result.status ==
+            ApoInstallPreflightStatus::ProductApoReferenceFound &&
+        result.productReferenceKind == ApoProductReferenceKind::ClassicGlobal,
         "the product CLSID is reported separately from third-party effects");
 
     snapshot = EmptySnapshot();
     snapshot.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,
         {L"{5942E524-E2ED-4EAB-A5B7-9B2587240838}"}));
-    failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==
-        ApoInstallPreflightStatus::ProductApoReferenceFound,
+    result = ClassifyApoEndpointFxSnapshot(snapshot);
+    failures += !Expect(result.status ==
+            ApoInstallPreflightStatus::ProductApoReferenceFound &&
+        result.productReferenceKind == ApoProductReferenceKind::Componentized,
         "the device-relative componentized APO CLSID is recognized as this product");
 
+    snapshot = EmptySnapshot();
+    snapshot.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,
+        {L"{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}",
+         L"{EC1CC9CE-FAED-4822-828A-82A81A6F018F}",
+         L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}"}));
+    result = ClassifyApoEndpointFxSnapshot(snapshot);
+    failures += !Expect(result.status ==
+            ApoInstallPreflightStatus::ProductApoReferenceFound &&
+        result.productReferenceKind == ApoProductReferenceKind::ClassicGlobal &&
+        result.reason.find(L"componentized install request is blocked") !=
+            std::wstring::npos &&
+        result.reason.find(L"retains other endpoint APOs") !=
+            std::wstring::npos,
+        "a ClassicGlobal reference with retained OEM/EAPO entries explains why componentized install is blocked");
+
+    snapshot.values[0] = MakeStringValue(kCompositeEfx, REG_MULTI_SZ,
+        {L"{5942E524-E2ED-4EAB-A5B7-9B2587240838}",
+         L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"});
+    failures += !Expect(CanPreserveExistingApoComponentizedEfxReference(snapshot),
+        "a unique componentized APO reference can be retained while refreshing its PnP package");
+
+    snapshot = EmptySnapshot();
+    snapshot.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,
+        {L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}",
+         L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"}));
+    failures += !Expect(!CanPreserveExistingApoComponentizedEfxReference(snapshot),
+        "a classic global APO reference cannot enter the component package refresh path");
+
+    snapshot = EmptySnapshot();
+    snapshot.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,
+        {L"{5942E524-E2ED-4EAB-A5B7-9B2587240838}"}));
+    snapshot.values.push_back(MakeStringValue(kAuxiliaryEffect, REG_MULTI_SZ,
+        {L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"}));
+    failures += !Expect(!CanPreserveExistingApoComponentizedEfxReference(snapshot),
+        "unvalidated non-EFX APO slots still block package refresh");
+
+    snapshot = EmptySnapshot();
+    snapshot.values.push_back(MakeStringValue(kCompositeEfx, REG_MULTI_SZ,
+        {L"{5942E524-E2ED-4EAB-A5B7-9B2587240838}"}));
     snapshot.values.push_back(MakeStringValue(kLegacyEfx, REG_SZ,
         {L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"}));
     failures += !Expect(ClassifyApoEndpointFxSnapshot(snapshot).status ==

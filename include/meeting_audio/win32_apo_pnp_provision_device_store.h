@@ -39,8 +39,9 @@ bool MatchesApoComponentInfProfile(
     const std::filesystem::path& componentInfPath,
     std::uint32_t osBuild);
 
-bool AreApoPnpProvisionEndpointFxStatesReady(
-    std::span<const ApoInstallPreflightResult> endpointStates);
+bool AreApoPnpProvisionEndpointFxSnapshotsReady(
+    std::span<const ApoEndpointFxSnapshot> endpointSnapshots,
+    bool existingComponentReady);
 
 }  // namespace detail
 
@@ -82,6 +83,7 @@ public:
 private:
     ApoPnpProvisionJournal boundJournal_;
     std::filesystem::path extensionPackageDirectory_;
+    std::filesystem::path componentPackageDirectory_;
     Win32ApoPnpPackageStager extensionPackageStager_;
     Win32ApoPnpPackageStager componentPackageStager_;
 };

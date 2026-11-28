@@ -532,9 +532,13 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
         result.reason = L"The endpoint effect chain still references the legacy R6 APO CLSID; installation is blocked until its effect-chain baseline is recovered.";
         return result;
     }
+    const std::wstring classicGlobalClsid =
+        UpperInvariant(ClsidString(CLSID_SystemGainApo));
+    const std::wstring componentizedClsid =
+        UpperInvariant(ClsidString(CLSID_SystemGainApoComponentized));
     const std::vector<std::wstring> productClsids = {
-        UpperInvariant(ClsidString(CLSID_SystemGainApo)),
-        UpperInvariant(ClsidString(CLSID_SystemGainApoComponentized)),
+        classicGlobalClsid,
+        componentizedClsid,
     };
     const auto isProductClsid = [&productClsids](const std::wstring& clsid) {
         const std::wstring normalized = UpperInvariant(clsid);
@@ -585,12 +589,34 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
     }
 
     if (productReferenceCount == 1) {
+        const auto hasProductReference = [&result](
+            const std::wstring& expectedClsid) {
+            return std::any_of(result.referencedClsids.begin(),
+                result.referencedClsids.end(),
+                [&expectedClsid](const std::wstring& clsid) {
+                    return UpperInvariant(clsid) == expectedClsid;
+                });
+        };
+        if (hasProductReference(classicGlobalClsid)) {
+            result.productReferenceKind =
+                ApoProductReferenceKind::ClassicGlobal;
+        } else if (hasProductReference(componentizedClsid)) {
+            result.productReferenceKind =
+                ApoProductReferenceKind::Componentized;
+        }
         if (endpointProductReferenceCount == 1 &&
             compositeProductReferenceCount == 1) {
             result.status = ApoInstallPreflightStatus::ProductApoReferenceFound;
-            result.reason = hasUnvalidatedReference(endpointEffectClsids)
-                ? L"The Composite EFX slot references this product APO once; other endpoint APOs are retained, and combined runtime behavior remains experimental."
-                : L"The Composite EFX slot references this product APO once; verify package ownership and runtime state before changing it.";
+            if (result.productReferenceKind ==
+                    ApoProductReferenceKind::ClassicGlobal) {
+                result.reason = hasUnvalidatedReference(endpointEffectClsids)
+                    ? L"The Composite EFX slot already references this product's ClassicGlobal APO once and retains other endpoint APOs. This componentized install request is blocked; use the current Global installation or an explicit journaled migration. Combined runtime behavior with retained APOs remains experimental."
+                    : L"The Composite EFX slot already references this product's ClassicGlobal APO once. This componentized install request is blocked until an explicit journaled migration is performed.";
+            } else {
+                result.reason = hasUnvalidatedReference(endpointEffectClsids)
+                    ? L"The Composite EFX slot references this product's componentized APO once; other endpoint APOs are retained, and combined runtime behavior remains experimental."
+                    : L"The Composite EFX slot references this product's componentized APO once; verify package ownership and runtime state before changing it.";
+            }
             return result;
         }
         result.status = ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation;
@@ -613,6 +639,22 @@ ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
         result.reason = L"Only standard stream or mode effects were found outside the endpoint EFX slot; those slots remain unchanged, and package and device-family checks are still required.";
     }
     return result;
+}
+
+bool CanPreserveExistingApoComponentizedEfxReference(
+    const ApoEndpointFxSnapshot& snapshot) {
+    const auto preflight = ClassifyApoEndpointFxSnapshot(snapshot);
+    if (preflight.status != ApoInstallPreflightStatus::ProductApoReferenceFound) {
+        return false;
+    }
+    const std::wstring componentizedClsid = UpperInvariant(
+        ClsidString(CLSID_SystemGainApoComponentized));
+    return !componentizedClsid.empty() &&
+        std::count_if(preflight.referencedClsids.begin(),
+            preflight.referencedClsids.end(),
+            [&componentizedClsid](const std::wstring& clsid) {
+                return UpperInvariant(clsid) == componentizedClsid;
+            }) == 1;
 }
 
 bool ExtractApoEndpointEfxChain(const ApoEndpointFxSnapshot& snapshot,

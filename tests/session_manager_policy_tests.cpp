@@ -44,6 +44,14 @@ int main() {
          Session(200, AudioSessionStateActive, 0.5f)},
         targetProcessTree), "other active output session blocks mixed capture");
     passed &= Check(!HasPotentiallyAudibleSessionOutsideProcessTree(
+        {Session(100, AudioSessionStateActive, 1.0f),
+         Session(300, AudioSessionStateActive, 0.5f)},
+        targetProcessTree, 300), "controller's own audio session is ignored");
+    passed &= Check(HasPotentiallyAudibleSessionOutsideProcessTree(
+        {Session(100, AudioSessionStateActive, 1.0f),
+         Session(200, AudioSessionStateActive, 0.5f)},
+        targetProcessTree, 300), "unrelated active session still blocks compensation");
+    passed &= Check(!HasPotentiallyAudibleSessionOutsideProcessTree(
         {Session(200, AudioSessionStateInactive, 1.0f),
          Session(201, AudioSessionStateActive, 0.0f),
          Session(202, AudioSessionStateActive, 1.0f, true)},

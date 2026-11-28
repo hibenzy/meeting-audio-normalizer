@@ -19,6 +19,14 @@ int main() {
     using namespace meeting_audio;
     int failures = 0;
 
+    failures += !Expect(!IsSupportedApoComponentizedInstallBuild(19040),
+        "componentized APO install rejects builds below the supported Windows 10 floor");
+    failures += !Expect(IsSupportedApoComponentizedInstallBuild(19041),
+        "componentized APO install supports Windows 10 build 19041 and later");
+    failures += !Expect(IsSupportedApoComponentizedInstallBuild(21999) &&
+            IsSupportedApoComponentizedInstallBuild(22000),
+        "componentized APO install stays selected across the Windows 10 and Windows 11 build boundary");
+
     ApoInstallManagerRequest request;
     std::wstring error;
     const std::vector<std::wstring_view> installArguments{

@@ -26,12 +26,14 @@ struct AudioSessionInfo {
 
 inline bool HasPotentiallyAudibleSessionOutsideProcessTree(
     const std::vector<AudioSessionInfo>& endpointSessions,
-    const std::vector<DWORD>& targetProcessIds) {
+    const std::vector<DWORD>& targetProcessIds,
+    DWORD ignoredProcessId = 0) {
     return std::any_of(
         endpointSessions.begin(), endpointSessions.end(),
-        [&targetProcessIds](const AudioSessionInfo& session) {
+        [&targetProcessIds, ignoredProcessId](const AudioSessionInfo& session) {
             return session.state == AudioSessionStateActive &&
                 !session.muted && session.volumeScalar > 0.001f &&
+                session.processId != ignoredProcessId &&
                 std::find(targetProcessIds.begin(), targetProcessIds.end(),
                     session.processId) == targetProcessIds.end();
         });

@@ -107,6 +107,13 @@ bool ValidBaseDriverPackage(const ApoPnpDriverPackageIdentity& package) {
         IsSha256(package.infSha256) && IsSha256(package.catalogSha256);
 }
 
+bool CanProvisionWithApoEndpointFxSnapshot(
+    const ApoEndpointFxSnapshot& snapshot) {
+    const auto status = ClassifyApoEndpointFxSnapshot(snapshot).status;
+    return CanAppendApoToEndpointEfxChain(status) ||
+        CanPreserveExistingApoComponentizedEfxReference(snapshot);
+}
+
 bool SamePackageIdentity(const ApoPnpDriverPackageIdentity& left,
     const ApoPnpDriverPackageIdentity& right) {
     return SameName(left.infName, right.infName) &&
@@ -590,8 +597,7 @@ bool ValidateApoPnpProvisionJournal(const ApoPnpProvisionJournal& journal,
                     return !ValidString(value.name, false) ||
                         value.data.size() > kMaxFxValueBytes;
                 }) ||
-            !CanAppendApoToEndpointEfxChain(
-                ClassifyApoEndpointFxSnapshot(baseline).status)) {
+            !CanProvisionWithApoEndpointFxSnapshot(baseline)) {
             return fail(L"PnP 事务日志中的安装前 FxProperties 基线无效或不能安全扩展");
         }
         for (std::size_t prior = 0; prior < index; ++prior) {
@@ -619,8 +625,7 @@ bool ValidateApoPnpProvisionJournal(const ApoPnpProvisionJournal& journal,
                     return !ValidString(value.name, false) ||
                         value.data.size() > kMaxFxValueBytes;
                 }) ||
-            !CanAppendApoToEndpointEfxChain(
-                ClassifyApoEndpointFxSnapshot(baseline).status)) {
+            !CanProvisionWithApoEndpointFxSnapshot(baseline)) {
             return fail(L"PnP 事务日志中的不可变原始端点或 FxProperties 基线无效");
         }
         for (std::size_t prior = 0; prior < index; ++prior) {
@@ -791,7 +796,8 @@ bool BuildApoPnpProvisionJournal(std::wstring transactionId,
         return fail(L"创建 PnP 事务前必须重新确认选中父设备存在且身份匹配");
     }
     if (current.extensionPackage != ApoPnpPackageObservation::Missing &&
-        current.extensionPackage != ApoPnpPackageObservation::ExactTrusted) {
+        current.extensionPackage != ApoPnpPackageObservation::ExactTrusted &&
+        current.extensionPackage != ApoPnpPackageObservation::Compatible) {
         switch (current.extensionPackage) {
         case ApoPnpPackageObservation::Unknown:
             return fail(L"Extension 包状态无法读取；请先检查 Driver Store 枚举错误和系统权限");
@@ -804,7 +810,8 @@ bool BuildApoPnpProvisionJournal(std::wstring transactionId,
         }
     }
     if (current.componentPackage != ApoPnpPackageObservation::Missing &&
-        current.componentPackage != ApoPnpPackageObservation::ExactTrusted) {
+        current.componentPackage != ApoPnpPackageObservation::ExactTrusted &&
+        current.componentPackage != ApoPnpPackageObservation::Compatible) {
         switch (current.componentPackage) {
         case ApoPnpPackageObservation::Unknown:
             return fail(L"APO 组件包状态无法读取；请先检查 Driver Store 枚举错误和系统权限");
@@ -826,25 +833,38 @@ bool BuildApoPnpProvisionJournal(std::wstring transactionId,
     }
     if (current.component != ApoPnpComponentObservation::Missing &&
         current.component != ApoPnpComponentObservation::ExactNotStarted &&
-        current.component != ApoPnpComponentObservation::ExactReady) {
+        current.component != ApoPnpComponentObservation::ExactReady &&
+        current.component != ApoPnpComponentObservation::TrustedOlderReady) {
         return fail(L"父设备上的组件状态未知、冲突或有歧义");
     }
     if (current.component != ApoPnpComponentObservation::Missing &&
-        current.componentPackage != ApoPnpPackageObservation::ExactTrusted) {
+        current.componentPackage != ApoPnpPackageObservation::ExactTrusted &&
+        current.componentPackage != ApoPnpPackageObservation::Compatible) {
         return fail(L"父设备报告组件存在，但组件驱动包未被确认可信");
     }
+    const bool hasExistingComponentizedReference = std::any_of(
+        candidate.endpointFxBaselines.begin(),
+        candidate.endpointFxBaselines.end(),
+        CanPreserveExistingApoComponentizedEfxReference);
+    if (hasExistingComponentizedReference &&
+        current.component != ApoPnpComponentObservation::ExactReady &&
+        current.component != ApoPnpComponentObservation::TrustedOlderReady) {
+        return fail(L"现有组件化 APO 效果引用要求在所选父设备上核实到已就绪的可信组件");
+    }
     if (current.component == ApoPnpComponentObservation::ExactReady &&
-        current.extensionPackage != ApoPnpPackageObservation::ExactTrusted) {
+        current.extensionPackage != ApoPnpPackageObservation::ExactTrusted &&
+        current.extensionPackage != ApoPnpPackageObservation::Compatible) {
         return fail(L"父设备已就绪，但目标 Extension 包未被确认可信");
     }
     if (current.extensionPackage == ApoPnpPackageObservation::Missing &&
-        current.componentPackage == ApoPnpPackageObservation::ExactTrusted) {
+        (current.componentPackage == ApoPnpPackageObservation::ExactTrusted ||
+            current.componentPackage == ApoPnpPackageObservation::Compatible)) {
         return fail(L"组件包已存在而 Extension 包缺失，需先调查现有 Driver Store 状态");
     }
 
     candidate.operations = {
         {ApoPnpProvisionOperationKind::StageExtensionPackage,
-            current.extensionPackage == ApoPnpPackageObservation::ExactTrusted
+            current.extensionPackage != ApoPnpPackageObservation::Missing
                 ? ApoPnpProvisionOperationState::Applied
                 : ApoPnpProvisionOperationState::Planned},
         {ApoPnpProvisionOperationKind::StageComponentPackage,
@@ -891,8 +911,7 @@ bool AreApoPnpProvisionEndpointFxSnapshotsUnchanged(
         if (current == nullptr ||
             !SameName(current->endpointId, target.endpointId) ||
             !SameName(current->endpointGuid, target.endpointGuid) ||
-            !CanAppendApoToEndpointEfxChain(
-                ClassifyApoEndpointFxSnapshot(*current).status) ||
+            !CanProvisionWithApoEndpointFxSnapshot(*current) ||
             !AreApoEndpointFxSnapshotsEqual(
                 journal.endpointFxBaselines[index], *current)) {
             SetError(errorMessage,
@@ -943,8 +962,7 @@ bool RebindApoPnpProvisionJournalTargets(
             !SameName(target.parentInstanceId, journal->parentInstanceId) ||
             !SameName(baseline.endpointId, target.endpointId) ||
             !SameName(baseline.endpointGuid, target.endpointGuid) ||
-            !CanAppendApoToEndpointEfxChain(
-                ClassifyApoEndpointFxSnapshot(baseline).status)) {
+            !CanProvisionWithApoEndpointFxSnapshot(baseline)) {
             SetError(errorMessage,
                 L"重绑定端点未通过同一父设备和安全 FxProperties 基线核验");
             return false;
@@ -1025,9 +1043,10 @@ ApoPnpProvisionRecoveryPlan PlanApoPnpProvisionRecovery(
     switch (operation.kind) {
     case ApoPnpProvisionOperationKind::StageExtensionPackage:
         before = current.extensionPackage == ApoPnpPackageObservation::Missing;
-        after = current.extensionPackage == ApoPnpPackageObservation::ExactTrusted &&
-            SamePackageIdentity(current.observedExtensionPackage,
-                journal.extensionPackage);
+        after = current.extensionPackage == ApoPnpPackageObservation::Compatible ||
+            (current.extensionPackage == ApoPnpPackageObservation::ExactTrusted &&
+                SamePackageIdentity(current.observedExtensionPackage,
+                    journal.extensionPackage));
         if (current.extensionPackage == ApoPnpPackageObservation::Unknown) {
             return result(ApoPnpProvisionRecoveryAction::AwaitingSnapshot,
                 L"需要重新读取 Extension 包状态");
@@ -1042,9 +1061,8 @@ ApoPnpProvisionRecoveryPlan PlanApoPnpProvisionRecovery(
             return result(ApoPnpProvisionRecoveryAction::AwaitingSnapshot,
                 L"需要重新读取 Extension 包状态");
         }
-        if (current.extensionPackage != ApoPnpPackageObservation::ExactTrusted ||
-            !SamePackageIdentity(current.observedExtensionPackage,
-                journal.extensionPackage)) {
+        if (current.extensionPackage != ApoPnpPackageObservation::ExactTrusted &&
+            current.extensionPackage != ApoPnpPackageObservation::Compatible) {
             if (current.extensionPackage == ApoPnpPackageObservation::ExactTrusted) {
                 return result(ApoPnpProvisionRecoveryAction::Conflict,
                     L"已暂存的 Extension 包哈希与日志不一致");
@@ -1052,7 +1070,8 @@ ApoPnpProvisionRecoveryPlan PlanApoPnpProvisionRecovery(
             return result(ApoPnpProvisionRecoveryAction::Conflict,
                 L"前序 Extension 包状态与事务记录不一致或不可信");
         }
-        before = current.componentPackage == ApoPnpPackageObservation::Missing;
+        before = current.componentPackage == ApoPnpPackageObservation::Missing ||
+            current.componentPackage == ApoPnpPackageObservation::Compatible;
         after = current.componentPackage == ApoPnpPackageObservation::ExactTrusted &&
             SamePackageIdentity(current.observedComponentPackage,
                 journal.componentPackage);
@@ -1080,10 +1099,12 @@ ApoPnpProvisionRecoveryPlan PlanApoPnpProvisionRecovery(
             return result(ApoPnpProvisionRecoveryAction::Conflict,
                 L"所选父设备的基础驱动包与事务记录不一致或不可信");
         }
-        if (current.extensionPackage != ApoPnpPackageObservation::ExactTrusted ||
+        if ((current.extensionPackage != ApoPnpPackageObservation::ExactTrusted &&
+                current.extensionPackage != ApoPnpPackageObservation::Compatible) ||
             current.componentPackage != ApoPnpPackageObservation::ExactTrusted ||
-            !SamePackageIdentity(current.observedExtensionPackage,
-                journal.extensionPackage) ||
+            (current.extensionPackage == ApoPnpPackageObservation::ExactTrusted &&
+                !SamePackageIdentity(current.observedExtensionPackage,
+                    journal.extensionPackage)) ||
             !SamePackageIdentity(current.observedComponentPackage,
                 journal.componentPackage)) {
             if (current.extensionPackage == ApoPnpPackageObservation::Unknown ||
@@ -1102,7 +1123,8 @@ ApoPnpProvisionRecoveryPlan PlanApoPnpProvisionRecovery(
             return result(ApoPnpProvisionRecoveryAction::AwaitingDevice,
                 L"组件已安装但尚未完成启动，等待设备重新枚举");
         }
-        before = current.component == ApoPnpComponentObservation::Missing;
+        before = current.component == ApoPnpComponentObservation::Missing ||
+            current.component == ApoPnpComponentObservation::TrustedOlderReady;
         after = current.component == ApoPnpComponentObservation::ExactReady;
         if (!before && !after) {
             return result(ApoPnpProvisionRecoveryAction::Conflict,
@@ -1134,7 +1156,8 @@ ApoPnpProvisionRecoveryPlan PlanApoPnpProvisionRecovery(
         }
         if (operation.state == ApoPnpProvisionOperationState::IntentDurable) {
             if (operation.kind ==
-                    ApoPnpProvisionOperationKind::InstallParentExtension) {
+                    ApoPnpProvisionOperationKind::InstallParentExtension &&
+                current.component == ApoPnpComponentObservation::Missing) {
                 return result(ApoPnpProvisionRecoveryAction::Conflict,
                     L"父设备 Extension 安装意图已持久化但组件状态未变化；上次 API 调用结果可能未知，为避免重复重装基础驱动，已禁止自动重放");
             }

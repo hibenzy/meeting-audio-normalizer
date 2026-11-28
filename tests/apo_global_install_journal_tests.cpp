@@ -694,13 +694,67 @@ int main(int argc, char** argv) {
     restoredKey.operations.push_back(finalValue);
     failures += !Expect(ValidateApoGlobalInstallJournal(restoredKey, &error),
         "a completed key removal may follow completed value restorations");
-    failures += !Expect(IsApoGlobalRestoreValueSupersededByAppliedKeyRemoval(
+    failures += !Expect(IsApoGlobalRestoreOperationSupersededByAppliedRemoval(
             restoredKey, 0),
         "a later applied empty-key removal supersedes earlier value-absent key state");
     restoredKey.operations[1].state = ApoGlobalInstallOperationState::Planned;
-    failures += !Expect(!IsApoGlobalRestoreValueSupersededByAppliedKeyRemoval(
+    failures += !Expect(!IsApoGlobalRestoreOperationSupersededByAppliedRemoval(
             restoredKey, 0),
         "a planned key removal cannot mask an unexpected missing registry key");
+
+    auto restoredDll = MakeJournal();
+    restoredDll.isRestore = true;
+    restoredDll.relatedTransactionId = restoredDll.transactionId;
+    restoredDll.phase = ApoGlobalInstallJournalPhase::Conflict;
+    restoredDll.operations.clear();
+    restoredDll.lastError = L"file access snapshot changed after DLL removal";
+    ApoGlobalInstallJournalOperation dllAccess;
+    dllAccess.kind = ApoGlobalInstallOperationKind::ApoDllFileAccess;
+    dllAccess.state = ApoGlobalInstallOperationState::Conflict;
+    dllAccess.objectPath = restoredDll.targetDllPath;
+    dllAccess.expectedFileExists = true;
+    dllAccess.expectedFileSha256 = restoredDll.dllSha256;
+    dllAccess.desiredFileExists = true;
+    dllAccess.desiredFileSha256 = restoredDll.dllSha256;
+    dllAccess.expectedFileDaclSddl = L"D:(A;;0x1200a9;;;LS)(A;ID;FA;;;SY)";
+    dllAccess.desiredFileDaclSddl = L"D:(A;ID;FA;;;SY)";
+    ApoGlobalInstallJournalOperation dllRemoval;
+    dllRemoval.kind = ApoGlobalInstallOperationKind::ApoDllFile;
+    dllRemoval.state = ApoGlobalInstallOperationState::Applied;
+    dllRemoval.objectPath = restoredDll.targetDllPath;
+    dllRemoval.expectedFileExists = true;
+    dllRemoval.expectedFileSha256 = restoredDll.dllSha256;
+    dllRemoval.desiredFileExists = false;
+    restoredDll.operations.push_back(dllAccess);
+    restoredDll.operations.push_back(dllRemoval);
+    failures += !Expect(ValidateApoGlobalInstallJournal(restoredDll, &error) &&
+            IsApoGlobalRestoreOperationSupersededByAppliedRemoval(restoredDll, 0),
+        "an applied DLL removal supersedes a prior restore ACL operation on that file");
+    const auto dllConflictRevision = restoredDll.revision;
+    failures += !Expect(ResolveApoGlobalInstallJournalConflictAfterAppliedRemoval(
+            &restoredDll, 0, &error) &&
+            restoredDll.phase == ApoGlobalInstallJournalPhase::Restored &&
+            restoredDll.operations[0].state == ApoGlobalInstallOperationState::Applied &&
+            restoredDll.lastError.empty() &&
+            restoredDll.revision == dllConflictRevision + 1,
+        "a verified completed DLL removal resolves only its superseded restore conflict");
+
+    auto unverifiedDllRemoval = MakeJournal();
+    unverifiedDllRemoval.isRestore = true;
+    unverifiedDllRemoval.relatedTransactionId = unverifiedDllRemoval.transactionId;
+    unverifiedDllRemoval.phase = ApoGlobalInstallJournalPhase::Conflict;
+    unverifiedDllRemoval.operations.clear();
+    unverifiedDllRemoval.lastError = L"test conflict";
+    dllAccess.state = ApoGlobalInstallOperationState::Conflict;
+    dllRemoval.state = ApoGlobalInstallOperationState::Planned;
+    unverifiedDllRemoval.operations.push_back(dllAccess);
+    unverifiedDllRemoval.operations.push_back(dllRemoval);
+    failures += !Expect(!IsApoGlobalRestoreOperationSupersededByAppliedRemoval(
+            unverifiedDllRemoval, 0) &&
+            !ResolveApoGlobalInstallJournalConflictAfterAppliedRemoval(
+                &unverifiedDllRemoval, 0, &error) &&
+            unverifiedDllRemoval.phase == ApoGlobalInstallJournalPhase::Conflict,
+        "a planned DLL removal cannot clear a restore conflict");
 
     if (failures == 0) {
         std::cout << "All global APO install-journal tests passed.\n";

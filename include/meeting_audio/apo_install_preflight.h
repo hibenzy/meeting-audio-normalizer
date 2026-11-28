@@ -28,6 +28,12 @@ enum class ApoInstallPreflightStatus {
     InvalidFxProperties,
 };
 
+enum class ApoProductReferenceKind {
+    None,
+    ClassicGlobal,
+    Componentized,
+};
+
 inline constexpr bool CanAppendApoToEndpointEfxChain(
     ApoInstallPreflightStatus status) noexcept {
     return status == ApoInstallPreflightStatus::ReadyForPackage ||
@@ -98,6 +104,8 @@ struct ApoEndpointFxRestorePlan {
 struct ApoInstallPreflightResult {
     ApoInstallPreflightStatus status = ApoInstallPreflightStatus::InvalidFxProperties;
     std::wstring reason;
+    ApoProductReferenceKind productReferenceKind =
+        ApoProductReferenceKind::None;
     std::vector<std::wstring> referencedClsids;
 };
 
@@ -123,6 +131,12 @@ bool CaptureApoEndpointFxSnapshot(std::wstring_view endpointId,
 // Third-party SFX/MFX chains and unsupported effect slots require validation.
 // Composite EFX is the append target when both legacy and composite values exist.
 ApoInstallPreflightResult ClassifyApoEndpointFxSnapshot(
+    const ApoEndpointFxSnapshot& snapshot);
+
+// Permits refreshing an already componentized APO only when its unique product
+// reference is the device-relative CLSID in Composite EFX. This preserves the
+// existing chain and never authorizes appending or migrating an APO.
+bool CanPreserveExistingApoComponentizedEfxReference(
     const ApoEndpointFxSnapshot& snapshot);
 
 // Extracts the EFX CLSID list used for append in chain order. Composite EFX

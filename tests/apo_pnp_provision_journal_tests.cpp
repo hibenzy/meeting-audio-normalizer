@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <iterator>
 #include <string>
@@ -92,6 +94,32 @@ meeting_audio::ApoEndpointFxSnapshot MakeCleanEndpointFxSnapshot(
     return snapshot;
 }
 
+meeting_audio::ApoFxRegistryValue MakeMultiStringValue(
+    std::wstring name, std::initializer_list<std::wstring> strings) {
+    meeting_audio::ApoFxRegistryValue value;
+    value.name = std::move(name);
+    value.type = REG_MULTI_SZ;
+    std::vector<wchar_t> buffer;
+    for (const auto& string : strings) {
+        buffer.insert(buffer.end(), string.begin(), string.end());
+        buffer.push_back(L'\0');
+    }
+    buffer.push_back(L'\0');
+    value.data.resize(buffer.size() * sizeof(wchar_t));
+    std::memcpy(value.data.data(), buffer.data(), value.data.size());
+    return value;
+}
+
+meeting_audio::ApoEndpointFxSnapshot MakeComponentizedEndpointFxSnapshot(
+    const meeting_audio::ApoPnpProvisionTarget& target) {
+    auto snapshot = MakeCleanEndpointFxSnapshot(target);
+    snapshot.values.push_back(MakeMultiStringValue(
+        meeting_audio::kCompositeEfxEndpointEffectValueName,
+        {L"{5942E524-E2ED-4EAB-A5B7-9B2587240838}",
+         L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"}));
+    return snapshot;
+}
+
 meeting_audio::ApoPnpProvisionSnapshot MakeMissingSnapshot() {
     meeting_audio::ApoPnpProvisionSnapshot snapshot;
     snapshot.parentInstanceId = kParentInstanceId;
@@ -115,13 +143,34 @@ void MarkComponentPackageTrusted(meeting_audio::ApoPnpProvisionSnapshot* snapsho
     snapshot->observedComponentPackage = MakeComponentPackage();
 }
 
+void MarkExtensionPackageCompatible(meeting_audio::ApoPnpProvisionSnapshot* snapshot) {
+    snapshot->extensionPackage = meeting_audio::ApoPnpPackageObservation::Compatible;
+    snapshot->observedExtensionPackage = MakeExtensionPackage();
+    snapshot->observedExtensionPackage.infSha256[0] = L'F';
+    snapshot->observedExtensionPackage.catalogSha256[0] = L'E';
+}
+
+void MarkComponentPackageCompatible(meeting_audio::ApoPnpProvisionSnapshot* snapshot) {
+    snapshot->componentPackage = meeting_audio::ApoPnpPackageObservation::Compatible;
+    snapshot->observedComponentPackage = MakeComponentPackage();
+    snapshot->observedComponentPackage.infSha256[0] = L'G';
+    snapshot->observedComponentPackage.catalogSha256[0] = L'H';
+}
+
 bool MakeJournal(const meeting_audio::ApoPnpProvisionSnapshot& snapshot,
+    meeting_audio::ApoEndpointFxSnapshot endpointFx,
     meeting_audio::ApoPnpProvisionJournal* journal) {
     const auto target = MakeTarget();
     return meeting_audio::BuildApoPnpProvisionJournal(
         L"{AAAAAAAA-1111-2222-3333-444444444444}", L"windows-10-x64",
         kParentInstanceId, 19044, MakeExtensionPackage(), MakeComponentPackage(),
-        {target}, {MakeCleanEndpointFxSnapshot(target)}, snapshot, journal);
+        {target}, {std::move(endpointFx)}, snapshot, journal);
+}
+
+bool MakeJournal(const meeting_audio::ApoPnpProvisionSnapshot& snapshot,
+    meeting_audio::ApoPnpProvisionJournal* journal) {
+    const auto target = MakeTarget();
+    return MakeJournal(snapshot, MakeCleanEndpointFxSnapshot(target), journal);
 }
 
 bool AdvanceToComponentReady(meeting_audio::ApoPnpProvisionJournal* journal,
@@ -381,6 +430,131 @@ bool TestOrderedProvisioningAndCrashRecovery() {
     return Expect(journal.phase == ApoPnpProvisionPhase::ComponentReady &&
             ValidateApoPnpProvisionJournal(journal),
         "all operations should leave a valid ComponentReady journal");
+}
+
+bool TestCompatibleOlderComponentUpgradeRecovery() {
+    using namespace meeting_audio;
+    auto current = MakeMissingSnapshot();
+    MarkExtensionPackageCompatible(&current);
+    MarkComponentPackageCompatible(&current);
+    current.component = ApoPnpComponentObservation::TrustedOlderReady;
+
+    ApoPnpProvisionJournal journal;
+    if (!Expect(MakeJournal(current, &journal),
+            "trusted compatible packages and an older ready component should be journalable")) {
+        return false;
+    }
+    if (!Expect(journal.operations[0].state == ApoPnpProvisionOperationState::Applied &&
+            journal.operations[1].state == ApoPnpProvisionOperationState::Planned &&
+            journal.operations[2].state == ApoPnpProvisionOperationState::Planned,
+            "compatible extension is retained while the exact component package is staged")) {
+        return false;
+    }
+    if (!Expect(PlanApoPnpProvisionRecovery(journal, 1, current).action ==
+            ApoPnpProvisionRecoveryAction::Execute,
+            "a compatible older component package should allow exact package staging")) {
+        return false;
+    }
+    if (!Expect(BeginApoPnpProvisionOperation(&journal, 1, current),
+            "component package staging intent should be durable")) {
+        return false;
+    }
+    MarkComponentPackageTrusted(&current);
+    if (!Expect(CompleteApoPnpProvisionOperation(&journal, 1, current),
+            "exact component package staging should complete while the old component remains bound")) {
+        return false;
+    }
+    if (!Expect(PlanApoPnpProvisionRecovery(journal, 2, current).action ==
+            ApoPnpProvisionRecoveryAction::Execute,
+            "the older component should be eligible for a targeted instance update")) {
+        return false;
+    }
+    if (!Expect(BeginApoPnpProvisionOperation(&journal, 2, current),
+            "targeted component update intent should be durable")) {
+        return false;
+    }
+    if (!Expect(PlanApoPnpProvisionRecovery(journal, 2, current).action ==
+            ApoPnpProvisionRecoveryAction::RetryAfterCrash,
+            "an interrupted targeted update may retry only while the same older component remains")) {
+        return false;
+    }
+    current.component = ApoPnpComponentObservation::ExactReady;
+    if (!Expect(PlanApoPnpProvisionRecovery(journal, 2, current).action ==
+            ApoPnpProvisionRecoveryAction::RecordAppliedAfterCrash,
+            "an exact ready component after interruption should be recorded without another update")) {
+        return false;
+    }
+    if (!Expect(RecordApoPnpProvisionOperationRecovered(&journal, 2, current),
+            "recovery should record the exact component update")) {
+        return false;
+    }
+    return Expect(journal.phase == ApoPnpProvisionPhase::ComponentReady,
+        "compatible package upgrade should reach ComponentReady after exact readback");
+}
+
+bool TestExistingComponentizedEfxReferenceAllowsPackageRefresh() {
+    using namespace meeting_audio;
+    const auto target = MakeTarget();
+    const auto endpointFx = MakeComponentizedEndpointFxSnapshot(target);
+    auto current = MakeMissingSnapshot();
+    MarkExtensionPackageCompatible(&current);
+    MarkComponentPackageCompatible(&current);
+    current.component = ApoPnpComponentObservation::TrustedOlderReady;
+    current.componentInstanceId =
+        L"SWC\\VEN_MAN&CID_SYSTEM_GAIN_APO&5&D0A51B8&0";
+    current.componentPublishedInfPath = L"oem26.inf";
+
+    ApoPnpProvisionJournal journal;
+    if (!Expect(MakeJournal(current, endpointFx, &journal),
+            "a unique componentized product EFX reference can enter the verified older-component refresh path")) {
+        return false;
+    }
+    if (!Expect(journal.operations[0].state == ApoPnpProvisionOperationState::Applied &&
+            journal.operations[1].state == ApoPnpProvisionOperationState::Planned &&
+            journal.operations[2].state == ApoPnpProvisionOperationState::Planned,
+            "refresh stages only the component package and binds the update to the existing parent")) {
+        return false;
+    }
+
+    auto missingComponent = MakeMissingSnapshot();
+    ApoPnpProvisionJournal rejected;
+    if (!Expect(!MakeJournal(missingComponent, endpointFx, &rejected),
+            "a componentized EFX reference without a ready PnP component remains blocked")) {
+        return false;
+    }
+
+    if (!Expect(BeginApoPnpProvisionOperation(&journal, 1, current),
+            "component refresh records its package-stage intent")) {
+        return false;
+    }
+    MarkComponentPackageTrusted(&current);
+    if (!Expect(CompleteApoPnpProvisionOperation(&journal, 1, current),
+            "component refresh records the exact staged package")) {
+        return false;
+    }
+    if (!Expect(BeginApoPnpProvisionOperation(&journal, 2, current),
+            "component refresh records the parent-bound update intent")) {
+        return false;
+    }
+    current.component = ApoPnpComponentObservation::ExactReady;
+    if (!Expect(CompleteApoPnpProvisionOperation(&journal, 2, current),
+            "component refresh reaches exact ready readback")) {
+        return false;
+    }
+    const std::vector<ApoEndpointFxSnapshot> unchangedSnapshots{endpointFx};
+    if (!Expect(AreApoPnpProvisionEndpointFxSnapshotsUnchanged(
+                journal, unchangedSnapshots),
+            "the existing componentized EFX chain is preserved byte-for-byte through PnP refresh")) {
+        return false;
+    }
+
+    auto classicFx = MakeCleanEndpointFxSnapshot(target);
+    classicFx.values.push_back(MakeMultiStringValue(
+        kCompositeEfxEndpointEffectValueName,
+        {L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}",
+         L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"}));
+    return Expect(!MakeJournal(current, std::move(classicFx), &rejected),
+        "classic global APO references never enter the component package refresh path");
 }
 
 bool TestSnapshotIdentityAndWaitStates() {
@@ -666,6 +840,8 @@ bool TestPersistenceChecksumAndRevision() {
 int RunTests() {
     int failures = 0;
     failures += TestOrderedProvisioningAndCrashRecovery() ? 0 : 1;
+    failures += TestCompatibleOlderComponentUpgradeRecovery() ? 0 : 1;
+    failures += TestExistingComponentizedEfxReferenceAllowsPackageRefresh() ? 0 : 1;
     failures += TestSnapshotIdentityAndWaitStates() ? 0 : 1;
     failures += TestParentBaseDriverIdentity() ? 0 : 1;
     failures += TestEndpointFxBaselineIsDurableAndCompared() ? 0 : 1;

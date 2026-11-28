@@ -1,6 +1,6 @@
 # 会话音量到顶后的 APO 增益与播放设备选择
 
-**当前进度（2026-11-28，本机 `.100`）**　分支为 `codex/apo-device-gain-plan`。Realtek ClassicGlobal 安装事务 `{2397BC5A-D8AD-40CC-B9B4-22C4D37BC411}` 已记录 20/20 项写入；最新只读审计中，端点 EFX、全局注册、受保护 DLL 摘要及 AudioDG 读取权限均与事务目标一致，Realtek OEM 与 Equalizer APO 仍在效果链。R11 受控 APO 运行探针通过 unity、`+6/-6 dB`、限幅、心跳超时回退和停止恢复，Windows 主音量未变。R19/R22 隔离 GUI 在本机默认 Realtek 上已验证低音量时增益达到配置上限 `+6 dB`、控制目标变化、第二音流触发降益并在对方持续期间回到 unity、对方停止后恢复增益，以及停止回零。C2-21 的 30 分钟运行与主音量基线检查通过；另以本机故障注入确认目标进程突然退出且经过无回调间隔后，新流第一个 APO 输出样本为 unity；GUI 异常终止后租约约 1.46 秒超时，APO 在约 1.94 秒内回到 unity。完整本机验收仍未关闭：真实扬声器声学输出未独立测量，静音和默认输出路由变化未验收；端点清单中只有 Realtek 为活动 Render 设备，其余 HDMI/虚拟/高保真端点均未连接或禁用，无法在本机覆盖其它端点配置。一次把 WASAPI endpoint loopback 观察器与 GUI 同时运行的尝试令 GUI 按“其他活动声音”策略保持 0 dB；移除该观察器后同一 E2E 再次通过，暂判为测试捕获流干扰，尚无该次会话 PID 清单作最终确认。`.14` 继续暂缓；其他 Win10 设备和 Win11 实机均未验收。事务冲突状态验证器的两处日志顺序问题已修复，Debug/Release 构建与 CTest 各 `22/22` 通过；旧 R16 的短测试音结果为 INCONCLUSIVE，最新状态以文末 C2-21 为准。
+**当前进度（2026-11-28，本机 .100）**　分支为 codex/apo-device-gain-plan。在本机默认 Realtek Render 端点 {0.0.0.00000000}.{712bcb7a-9299-40e5-a8bc-cd6048f1ac57} 完成 TEST_ONLY ClassicGlobal APO 安装事务 {A2E90ADA-5BCF-427E-9996-1499D475E9E1}；事务后读回的 EFX 链保留 Realtek OEM 与 Equalizer APO，并加入产品 APO，Equalizer APO PreMix 未改。播放期间确认 AudioDG 同时加载 Realtek、Equalizer APO 和产品 DLL。GUI 低幅测试音在会话音量 100% 时报告最高 +6.0 dB；将目标降至接近输入 RMS 后报告 0 dB，后续运行恢复目标后再次报告 +6.0 dB；停止后 GUI 显示已恢复原始音量。Release 构建、CTest 22/22 与 CLI self-test 通过。软件安装、加载及受控增益路径在本机 Realtek 上有运行证据；物理声学输出、静音/路由变化和本机其它设备仍未验收。组件化安装路径在本机未能实例化，本轮采用 ClassicGlobal 路径；设备选择器和安装管理器现能将它识别为已安装的另一种产品路径，不会误作组件化升级或重复安装。.14 仍按用户要求暂缓，Win11 与其它 Windows 设备未作验收。当前细节以文末 C2-24 为准。
 
 **2026-11-25 历史观察（当前状态见 C2-9）。** 当天 `.100` WASAPI 只读枚举共 18 个 Render 端点，唯一 `ACTIVE` 端点为默认 Realtek；NVIDIA 目标 `{61E5A091-0D73-4344-A6D0-C2B3EDAF485A}` 为 `NOTPRESENT`。15:40 后置设备基线确认 Realtek P17 `{A89D1151-AD5E-4B47-B21C-34B1FE5AF14D}` 仍为活动默认输出，旧 R6 CLSID `{743DBBC0-7F11-4AC0-9D8E-77841AC10A01}` 已从 Composite EFX 链清除；当时预检报 `EFFECT_CHAIN_UNVERIFIED`，因为 Equalizer APO 的 legacy EFX 与 Realtek OEM Composite EFX 同时存在，处理顺序尚未验证。仅恢复了 Composite 值到同一 HDAUDIO 父设备保存的 OEM 基线 `{A29EB043-6CE2-4ee2-B38C-F58719E0D88F}`；Equalizer APO 的 `{EC1CC9CE-…}` EFX、`{EACD2258-…}` PreMix 和其它 FxProperties 均保留。该端点随后因父设备重枚举换为 C2-9 记录的新 GUID；当天独立后置基线 `build-vs-verify/local-100-baseline-20261125-r2-post-cleanup.json` SHA-256 `8D7E1CCF791C75A767D0BE1F345ECFE0E439E442C1704D6088BBFD35D44FD547`，清理材料见 `build-vs-verify/local100-realtek-r6-cleanup-20261125/`。
 
@@ -987,3 +987,33 @@ ctest --test-dir build-vs -C Release --output-on-failure
 **loopback 观察器尝试与归因。** 为直接测量端点输出，临时把 `LoopbackCapture::InitializeForEndpoint` 加到 GUI E2E 探针。WASAPI loopback capture 成功，unity 基线约 `-30.94 dBFS`；但 GUI 随后将 APO 目标/实际都保持在 `0 dB`，原因与端点检测到外部活动声音一致。撤掉并行捕获后，同一二音流 E2E 通过。GUI 的保护检查只忽略 GUI 自身 PID 和目标进程树，loopback 探针由另一个测试进程打开；因此测试探针被列为“其他活动会话”是最可能原因，但本次未保存活动会话 PID/状态明细，归因仍为 **LIKELY / 未证实**，不能记为产品回归或端点声学测量失败。微软文档说明 WASAPI endpoint loopback 是在 Render 端点上创建的捕获流，捕获 Audio Engine 播放的全局混音，且 loopback stream 按捕获会话处理：[Loopback Recording](https://learn.microsoft.com/en-us/windows/win32/coreaudio/loopback-recording)、[Audio Sessions](https://learn.microsoft.com/en-us/windows/win32/coreaudio/audio-sessions)。此结论仅说明下一次若需回环实测，应先设计不会触发目标应用“其他会话”保护门限的独立观测方案；不把该探针与产品功能并行运行的结果用于验收。
 
 **最新分层判定与剩余本机步骤。** `.100` GUI/APO `+6 dB` 增益、配置上限、二音流退让到 unity、退让解除后恢复、Stop 近 unity、主音量不变、30 分钟运行、目标进程突然退出后的新流首帧 unity、GUI 异常终止后的租约超时回退：**PASS**。受控探针在 APO 内读取处理前/处理后峰值比，短测、多会话和异常恢复均确认实际处理样本变化；独立 WASAPI endpoint loopback 采集：**INCONCLUSIVE（观察器干扰保护策略，尚缺会话 PID 证据）**；真实扬声器/声学响度、EAPO 曲线听感：**NOT_RUN**；静音、默认输出路由变化、捕获流中断时的恢复和停止后状态：**NOT_RUN**。本机仅有一个活动 Realtek Render 端点，HDMI、虚拟设备和其它高保真端点为未连接或禁用，因此其他端点驱动配置需后续设备验证。核心功能及两个重要故障恢复路径达到受控 E2E PASS，但完整本机验收尚未结束；按用户要求继续只处理 `.100`，在本机所有剩余风险有证据关闭前不测试 `.14`，也不声称其他 Windows 10/11 配置已验收。
+
+#### C2-22 执行记录：本机 Realtek APO 安装与 GUI 低音量增益复核（2026-11-28）
+
+**范围与安装结果。** 本轮只在本机 .100 默认 Realtek Render 端点 {0.0.0.00000000}.{712bcb7a-9299-40e5-a8bc-cd6048f1ac57} 执行 TEST_ONLY ClassicGlobal APO 安装，事务 {A2E90ADA-5BCF-427E-9996-1499D475E9E1}。事务回读确认端点 EFX 链包含 Realtek OEM、Equalizer APO EFX 与产品 APO；Equalizer APO PreMix 保持原值。播放期间对 AudioDG 模块做只读枚举，确认已加载 RltkAPO64.dll、EqualizerAPO.dll 和 MeetingAudioNormalizerSystemGainAPO.dll。本轮未访问 .14。
+
+**低音量 GUI 复核。** 使用短时低幅测试音 meeting_tone_source.exe 300 440 0.005，保持会话音量 100%。目标约为 -20 dBFS 时 GUI/APO 实际增益读数达到上限 +6.0 dB；把目标调至约 -49.1 dBFS、接近测试输入 RMS 后，实际增益回到 0 dB；随后恢复目标并再次运行时，GUI 再次报告 +6.0 dB。点击停止后界面显示“已停止，原始音量已恢复”。测试音进程已清理，最后检查未发现残留测试源。此证据验证的是 APO 内读数与 GUI 状态，未用独立麦克风或物理声学测量确认房间声压变化；目标回调中一次连续的 0 → +6 dB 反向调节未做成严格同步记录。
+
+**本机软件验收与边界。** Visual Studio Release 全量构建成功；CTest 22/22 通过；CLI self-test 通过。安装与运行验收覆盖本机 Realtek 的 ClassicGlobal 路径，Equalizer APO 与 Realtek OEM 模块在 AudioDG 中均可见。组件化路径此前在本机没有被 AudioDG 实例化，不能记为通过。物理声学增益、静音及默认输出路由变化、其它本机端点和其它 Windows 设备仍未验收；不能据此声称跨设备兼容已完成。.14 继续暂缓。
+
+**判定。** 本机 Realtek 安装事务与效果链回读：**PASS**；AudioDG 加载产品 APO 并与 Realtek/Equalizer APO 同进程共存：**PASS**；会话音量 100% 时受控达到 +6 dB、匹配较低目标时回到 unity、后续恢复目标再次达到 +6 dB：**PASS（GUI/APO 内部遥测）**；Stop 后界面恢复状态与测试源清理：**PASS**；独立物理声学测量及其他端点/驱动配置：**NOT_RUN**。
+
+#### C2-23 诊断记录：组件化安装请求遇到已存在 ClassicGlobal EFX（2026-11-28）
+
+**报告与只读现场状态。** 用户截图中的安装管理器显示“只读安装预检拒绝了请求；设备和注册表未修改”，并报告 Composite EFX 已有一份产品 APO、保留了其他端点 APO、组合运行仍属实验状态。本轮未重试安装、恢复或改写端点。只读回查的 Realtek Render 端点 {0.0.0.00000000}.{712bcb7a-9299-40e5-a8bc-cd6048f1ac57} 当前 Composite EFX 值为 {A29EB043-6CE2-4EE2-B38C-F58719E0D88F}（Realtek OEM）、{EC1CC9CE-FAED-4822-828A-82A81A6F018F}（Equalizer APO）和 {7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}（本产品 ClassicGlobal），产品 CLSID 恰好一份。组件化版本使用另一 CLSID {5942E524-E2ED-4EAB-A5B7-9B2587240838}。
+
+**代码路径与原因。** 错误来自组件化 --install 的 RunInstallRequest → BuildInstallTransactions → CaptureApoPnpProvisionPreflight。ClassifyApoEndpointFxSnapshot 将“一份产品 CLSID 位于 Composite EFX”分类为 ProductApoReferenceFound；由于链中还存在 Realtek OEM 与 Equalizer APO，原因字符串正是“保留其他 APO、组合运行尚属实验”。当前产品引用是 ClassicGlobal CLSID，不是已就绪组件包的组件化 CLSID；组件化预检因此拒绝把第二种安装路径作为普通追加。此处是 fail-closed 的只读安全门，截图中的提示与现场状态吻合，不表示刚才的功能运行失败，也不表示产品 CLSID 重复。Global 安装请求是独立路径，不能用重复 --install-global 绕过该门禁。
+
+**结论与推进顺序。** 当前本机有效安装仍是此前已运行验证的 ClassicGlobal EFX 路径；若目的是继续使用本机 Windows 10 音量增益，应停止重复安装请求，保留当前链并继续做运行验收。若未来确需改为组件化路径，应先改进设备选择器/安装器状态：识别“ClassicGlobal 已安装”，明确区分使用现有安装、修复和迁移，避免将“已安装但非本请求类型”显示成不明原因安装错误。只有组件化 Win10 运行路径自身已在隔离/可恢复条件下验证后，才设计显式迁移事务：核验唯一且匹配的 ClassicGlobal 安装日志；持久化写前端点链和包状态；按事务恢复 ClassicGlobal 原始链；逐项验证 Realtek OEM 与 Equalizer APO 回到原位置且只移除产品 CLSID；然后安装组件化包并验 AudioDG 实际加载。任何阶段失败都恢复原 ClassicGlobal 事务快照。当前这条正在使用的 Realtek 链不应直接被改写为迁移试验。
+
+**判定。** 截图所示组件化安装预检拒绝且未写设备：**CONFIRMED**；端点当前为一份 ClassicGlobal 产品 CLSID 加 OEM/EAPO：**PASS（只读注册表快照）**；组件化安装或迁移：**NOT_RUN**；本轮设备和注册表写入：**NONE**。
+
+#### C2-24 实现记录：识别并复用现有 ClassicGlobal 安装（2026-11-28）
+
+**范围与安全行为。** 本轮针对 C2-23 截图中的拒绝提示修复状态识别，不重新运行安装器，不改端点效果链或注册表，也不迁移 ClassicGlobal 到组件化包。设备现场仍以 C2-23 的只读快照为准：默认 Realtek Composite EFX 中有一份 ClassicGlobal 产品 CLSID，同时保留 Realtek OEM 与 Equalizer APO；此前 C2-22 的本机运行验收对应的正是这条 ClassicGlobal 路径。
+
+**实现。** 预检结果新增产品引用种类 `None / ClassicGlobal / Componentized`。增益设备选择只接受与实际可用安装路径相匹配的引用：ClassicGlobal 端点要求现有全局 APO 注册就绪；组件化端点要求对应 PnP 组件包就绪。组件安装只允许刷新已匹配且就绪的组件化引用；ClassicGlobal CLSID 永远不能被当作组件包刷新目标。设备选择器会直接标明“复用当前安装”或“未执行迁移”，所选设备已经有产品 APO 时不会再为重复安装启动管理器或申请管理员权限。安装管理器最终门禁使用同一分类，避免 GUI 与提升权限执行路径出现不同判断。
+
+**验证。** 新增单元用例覆盖截图中的 Realtek OEM + Equalizer APO + ClassicGlobal CLSID 组合、两种产品 CLSID 的识别、ClassicGlobal 对组件化安装的拒绝，以及组件化刷新仅接受唯一匹配组件引用的条件。包含本轮代码变更的 Release 构建、CTest 22/22 和 CLI `self-test` 均通过。本次桌面窗口枚举没有返回可检查的 Meeting Audio Normalizer 窗口，因此新的设备选择器提示文案未做可视化实测；这不影响分类器测试结果。
+
+**判定与剩余工作。** ClassicGlobal 与组件化安装的状态区分和安全门禁：**PASS（代码与单元测试）**；对已安装 ClassicGlobal 端点再次发起组件安装时的设备/注册表写入：**NONE**；本机 Realtek ClassicGlobal 增益运行结果：**沿用 C2-22 PASS**；新版设备选择器可视提示：**NOT_RUN**；ClassicGlobal 到组件化迁移：**NOT_RUN，须先具备已验证的组件化 Win10 运行路径与独立回滚事务**。本轮及下一步继续仅限本机 `.100`，`.14` 未操作。物理声学输出、静音/路由变化及其它真实端点仍未验收，不能据此宣称跨设备产品验收完成。

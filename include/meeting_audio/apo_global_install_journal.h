@@ -107,7 +107,7 @@ bool ValidateApoGlobalInstallJournal(
     const ApoGlobalInstallJournal& journal,
     std::wstring* errorMessage = nullptr);
 
-bool IsApoGlobalRestoreValueSupersededByAppliedKeyRemoval(
+bool IsApoGlobalRestoreOperationSupersededByAppliedRemoval(
     const ApoGlobalInstallJournal& journal, std::size_t operationIndex) noexcept;
 
 ApoGlobalInstallRecoveryPlan PlanApoGlobalInstallJournalRecovery(
@@ -142,6 +142,12 @@ bool ResolveApoGlobalInstallJournalConflict(
     ApoGlobalInstallJournal* journal,
     std::size_t operationIndex,
     const ApoGlobalInstallOperationSnapshot& current,
+    std::wstring* errorMessage = nullptr);
+
+// The caller must verify current system snapshots for every applied operation.
+bool ResolveApoGlobalInstallJournalConflictAfterAppliedRemoval(
+    ApoGlobalInstallJournal* journal,
+    std::size_t operationIndex,
     std::wstring* errorMessage = nullptr);
 
 bool SaveApoGlobalInstallJournal(

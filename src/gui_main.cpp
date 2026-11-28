@@ -129,6 +129,7 @@ using meeting_audio::CaptureApoEndpointComponentSnapshots;
 using meeting_audio::ClassifyApoEndpointComponentSnapshot;
 using meeting_audio::ClassifyApoEndpointFxSnapshot;
 using meeting_audio::CanSelectApoEndpointForGain;
+using meeting_audio::ApoProductReferenceKind;
 using meeting_audio::IsApoInstallParentHardwareIdSupported;
 using meeting_audio::GroupApoPnpProvisionTargets;
 using meeting_audio::FeedbackControllerConfig;
@@ -150,6 +151,8 @@ struct ApoDeviceSelectorRow {
     std::optional<ApoPnpProvisionTarget> provisioningTarget;
     ApoInstallPreflightStatus preflightStatus =
         ApoInstallPreflightStatus::InvalidFxProperties;
+    ApoProductReferenceKind productReferenceKind =
+        ApoProductReferenceKind::None;
     std::wstring status;
     bool selectable = false;
     bool productEffectLinked = false;
@@ -1894,6 +1897,7 @@ void GuiApp::ShowApoDeviceSelector() {
             } else {
                 const auto preflight = ClassifyApoEndpointFxSnapshot(snapshot);
                 row.preflightStatus = preflight.status;
+                row.productReferenceKind = preflight.productReferenceKind;
                 row.productEffectLinked =
                     preflight.status == ApoInstallPreflightStatus::ProductApoReferenceFound;
                 if (row.productEffectLinked) {
@@ -1939,10 +1943,12 @@ void GuiApp::ShowApoDeviceSelector() {
                             IsApoInstallParentHardwareIdSupported(
                                 endpointSnapshot.audioParentMatchingIds);
                         const bool installCandidate = CanInstallApoEndpoint(
-                            preflight.status, componentPreflight.status,
+                            preflight.status, preflight.productReferenceKind,
+                            componentPreflight.status,
                             supportedAudioParent);
                         const bool gainCandidate = CanSelectApoEndpointForGain(
-                            preflight.status, componentPreflight.status,
+                            preflight.status, preflight.productReferenceKind,
+                            componentPreflight.status,
                             legacyGlobalPathReady);
                         if (endpointCanAppend && !supportedAudioParent &&
                             (componentPreflight.status ==
@@ -1963,7 +1969,15 @@ void GuiApp::ShowApoDeviceSelector() {
                                 row.status = L"当前设备系列无匹配组件包";
                                 break;
                             case ApoComponentPreflightStatus::NotInstalled:
-                                row.status = L"效果链引用了本产品 APO，但组件未安装";
+                                if (preflight.productReferenceKind ==
+                                    ApoProductReferenceKind::ClassicGlobal) {
+                                    row.status = L"发现 ClassicGlobal EFX 引用，但全局 APO 注册未就绪；请先修复或恢复";
+                                } else if (preflight.productReferenceKind ==
+                                    ApoProductReferenceKind::Componentized) {
+                                    row.status = L"组件化 EFX 引用存在，但对应 APO 组件未安装";
+                                } else {
+                                    row.status = L"效果链引用了本产品 APO，但组件未安装";
+                                }
                                 break;
                             case ApoComponentPreflightStatus::Ambiguous:
                                 row.status = L"发现多个本产品 APO 组件";
@@ -1981,12 +1995,22 @@ void GuiApp::ShowApoDeviceSelector() {
                                 row.status = L"已安装 APO 组件包版本不匹配";
                                 break;
                             case ApoComponentPreflightStatus::Ready:
-                                row.status = L"组件已安装，但端点效果链状态不匹配";
+                                row.status =
+                                    preflight.productReferenceKind ==
+                                            ApoProductReferenceKind::ClassicGlobal
+                                        ? L"组件包已安装，但端点仍关联 ClassicGlobal APO；未执行迁移"
+                                        : L"组件已安装，但端点效果链状态不匹配";
                                 break;
                             }
                         } else {
                             row.selectable = true;
-                            if (installCandidate && endpointCanAppend) {
+                            if (preflight.productReferenceKind ==
+                                ApoProductReferenceKind::ClassicGlobal) {
+                                row.status = componentPreflight.status ==
+                                        ApoComponentPreflightStatus::Ready
+                                    ? L"ClassicGlobal APO 已关联；复用当前安装，组件化包未切换"
+                                    : L"ClassicGlobal APO 已安装；复用当前路径，无需再次安装";
+                            } else if (installCandidate && endpointCanAppend) {
                                 if (endpointSnapshot.endpointPresent &&
                                     endpointSnapshot.supportedAudioParentFound &&
                                     !endpointSnapshot.endpointInstanceId.empty() &&
@@ -2255,6 +2279,25 @@ void GuiApp::ShowApoDeviceSelector() {
     }
 
     if (provisioningTargets.empty() || provisioningGroups.empty()) {
+        const auto selectedExistingProduct = std::find_if(
+            context.rows.begin(), context.rows.end(),
+            [&context](const ApoDeviceSelectorRow& row) {
+                return row.productEffectLinked &&
+                    std::find(context.selections.begin(), context.selections.end(),
+                        row.endpoint.id) != context.selections.end();
+            });
+        if (selectedExistingProduct != context.rows.end() &&
+            selectedExistingProduct->productReferenceKind ==
+                ApoProductReferenceKind::ClassicGlobal) {
+            SetStatus(L"所选设备已安装 ClassicGlobal APO；未重复安装，当前安装保持不变。组件化迁移需单独处理。");
+            return;
+        }
+        if (selectedExistingProduct != context.rows.end() &&
+            selectedExistingProduct->productReferenceKind ==
+                ApoProductReferenceKind::Componentized) {
+            SetStatus(L"所选设备已关联组件化 APO；未重复安装，当前安装保持不变。");
+            return;
+        }
         SetStatus(L"没有已选择且通过安装预检的播放设备；未申请管理员权限。");
         return;
     }
@@ -3781,7 +3824,8 @@ void GuiApp::ProbeMain(
             return false;
         }
         if (HasPotentiallyAudibleSessionOutsideProcessTree(
-                endpointManager.sessions(), targetProcessIds)) {
+                endpointManager.sessions(), targetProcessIds,
+                GetCurrentProcessId())) {
             error = L"所选端点存在目标进程树之外的活动声音";
             return false;
         }
@@ -4286,7 +4330,8 @@ void GuiApp::WorkerMain(
             if (!processScopedCapture &&
                 (!endpointInventoryReady ||
                  HasPotentiallyAudibleSessionOutsideProcessTree(
-                     manager.sessions(), trackedProcessIds))) {
+                     manager.sessions(), trackedProcessIds,
+                     GetCurrentProcessId()))) {
                 statsWindow.Reset();
                 HoldApoAtZero(endpointInventoryReady
                     ? L"旧版兼容捕获检测到其他活动声音，APO 保持 0 dB"
@@ -4413,7 +4458,8 @@ void GuiApp::WorkerMain(
             }
             const bool otherActiveOutputSession =
                 endpointInventoryReady && HasPotentiallyAudibleSessionOutsideProcessTree(
-                    manager.sessions(), trackedProcessIds);
+                    manager.sessions(), trackedProcessIds,
+                    GetCurrentProcessId());
             if (!processScopedCapture &&
                 (!endpointInventoryReady || otherActiveOutputSession)) {
                 statsWindow.Reset();

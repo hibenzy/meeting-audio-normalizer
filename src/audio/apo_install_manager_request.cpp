@@ -42,6 +42,10 @@ void SetError(std::wstring* errorMessage, const wchar_t* message) {
 
 }  // namespace
 
+bool IsSupportedApoComponentizedInstallBuild(std::uint32_t osBuild) noexcept {
+    return osBuild >= 19041;
+}
+
 bool ParseApoInstallManagerRequest(
     std::span<const std::wstring_view> arguments,
     ApoInstallManagerRequest* request,

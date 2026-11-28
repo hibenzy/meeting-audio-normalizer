@@ -6,8 +6,10 @@
 #include <Windows.h>
 
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <string>
 #include <system_error>
@@ -78,6 +80,33 @@ ApoPnpProvisionJournal MakeJournal(const ApoPnpProvisionSnapshot& current) {
         std::cerr << "FAIL: journal creation failed: " << error.size() << '\n';
     }
     return journal;
+}
+
+ApoFxRegistryValue MakeFxMultiStringValue(
+    std::wstring name, std::initializer_list<std::wstring> strings) {
+    ApoFxRegistryValue value;
+    value.name = std::move(name);
+    value.type = REG_MULTI_SZ;
+    std::vector<wchar_t> buffer;
+    for (const auto& string : strings) {
+        buffer.insert(buffer.end(), string.begin(), string.end());
+        buffer.push_back(L'\0');
+    }
+    buffer.push_back(L'\0');
+    value.data.resize(buffer.size() * sizeof(wchar_t));
+    std::memcpy(value.data.data(), buffer.data(), value.data.size());
+    return value;
+}
+
+ApoEndpointFxSnapshot MakeCompositeEfxSnapshot(
+    std::initializer_list<std::wstring> clsids) {
+    ApoEndpointFxSnapshot snapshot;
+    snapshot.endpointId = kEndpointId;
+    snapshot.endpointGuid = kEndpointGuid;
+    snapshot.keyExists = true;
+    snapshot.values.push_back(MakeFxMultiStringValue(
+        kCompositeEfxEndpointEffectValueName, clsids));
+    return snapshot;
 }
 
 class TempJournalFile final {
@@ -620,32 +649,66 @@ bool TestComponentInfProfileMustMatchOsBuild() {
 }
 
 bool TestPnpProvisionRequiresCleanEndpointEffectChains() {
-    ApoInstallPreflightResult ready;
-    ready.status = ApoInstallPreflightStatus::ReadyForPackage;
-    std::vector<ApoInstallPreflightResult> states{ready};
-    if (!Expect(detail::AreApoPnpProvisionEndpointFxStatesReady(states),
+    ApoEndpointFxSnapshot cleanSnapshot;
+    cleanSnapshot.endpointId = kEndpointId;
+    cleanSnapshot.endpointGuid = kEndpointGuid;
+    cleanSnapshot.keyExists = true;
+    auto snapshot = cleanSnapshot;
+    std::vector<ApoEndpointFxSnapshot> snapshots{snapshot};
+    if (!Expect(detail::AreApoPnpProvisionEndpointFxSnapshotsReady(
+                snapshots, false),
             "clean endpoint effect chains permit a first-install preflight")) {
         return false;
     }
-    states.front().status =
-        ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended;
-    if (!Expect(detail::AreApoPnpProvisionEndpointFxStatesReady(states),
+    snapshots.front() = MakeCompositeEfxSnapshot(
+        {L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"});
+    if (!Expect(detail::AreApoPnpProvisionEndpointFxSnapshotsReady(
+                snapshots, false),
             "a sole existing endpoint EFX chain can pass the append-only preflight")) {
         return false;
     }
-    states.front().status = ApoInstallPreflightStatus::LegacyR6ReferenceNeedsRecovery;
-    if (!Expect(!detail::AreApoPnpProvisionEndpointFxStatesReady(states),
+    snapshots.front() = MakeCompositeEfxSnapshot(
+        {kLegacyR6SystemGainApoClsid});
+    if (!Expect(!detail::AreApoPnpProvisionEndpointFxSnapshotsReady(
+                snapshots, false),
             "legacy R6 reference blocks PnP provisioning")) {
         return false;
     }
-    states.front() = ready;
-    states.push_back({ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation,
-        L"third-party effect chain"});
-    if (!Expect(!detail::AreApoPnpProvisionEndpointFxStatesReady(states),
+
+    snapshots.front() = MakeCompositeEfxSnapshot({
+        L"{5942E524-E2ED-4EAB-A5B7-9B2587240838}",
+        L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"});
+    if (!Expect(!detail::AreApoPnpProvisionEndpointFxSnapshotsReady(
+                snapshots, false),
+            "an existing componentized reference is blocked until its PnP component is verified")) {
+        return false;
+    }
+    if (!Expect(detail::AreApoPnpProvisionEndpointFxSnapshotsReady(
+                snapshots, true),
+            "a unique componentized reference can be retained for a ready-component package refresh")) {
+        return false;
+    }
+
+    snapshots.front() = MakeCompositeEfxSnapshot({
+        L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}",
+        L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"});
+    if (!Expect(!detail::AreApoPnpProvisionEndpointFxSnapshotsReady(
+                snapshots, true),
+            "a classic global product reference cannot enter the component refresh path")) {
+        return false;
+    }
+
+    snapshots.front() = MakeCompositeEfxSnapshot({
+        L"{5942E524-E2ED-4EAB-A5B7-9B2587240838}"});
+    snapshots.front().values.push_back(MakeFxMultiStringValue(
+        L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},1",
+        {L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}"}));
+    if (!Expect(!detail::AreApoPnpProvisionEndpointFxSnapshotsReady(
+                snapshots, true),
             "unvalidated third-party effect chain blocks PnP provisioning")) {
         return false;
     }
-    return Expect(!detail::AreApoPnpProvisionEndpointFxStatesReady({}),
+    return Expect(!detail::AreApoPnpProvisionEndpointFxSnapshotsReady({}, false),
         "empty endpoint effect-chain set is not accepted");
 }
 

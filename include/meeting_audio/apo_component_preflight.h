@@ -121,15 +121,19 @@ bool CaptureApoActiveRenderEndpointComponentSnapshots(
 ApoComponentPreflightResult ClassifyApoEndpointComponentSnapshot(
     const ApoEndpointComponentSnapshot& snapshot);
 
-// Allows a saved gain target only when its endpoint FxProperties state and
-// component state form a supported pair.
+// Allows a saved gain target only when the referenced product CLSID matches
+// the ready ClassicGlobal or componentized processing path.
 bool CanSelectApoEndpointForGain(ApoInstallPreflightStatus endpointStatus,
+    ApoProductReferenceKind productReferenceKind,
     ApoComponentPreflightStatus componentStatus,
     bool legacyGlobalPathReady) noexcept;
 
 // Allows installation onto an appendable endpoint when the exact component
-// is either absent (provision it) or already ready (attach EFX only).
+// is either absent (provision it) or already ready (attach EFX only). An
+// existing product reference may be refreshed only for the same componentized
+// CLSID; a ClassicGlobal reference requires a separate migration.
 bool CanInstallApoEndpoint(ApoInstallPreflightStatus endpointStatus,
+    ApoProductReferenceKind productReferenceKind,
     ApoComponentPreflightStatus componentStatus,
     bool supportedAudioParent) noexcept;
 
