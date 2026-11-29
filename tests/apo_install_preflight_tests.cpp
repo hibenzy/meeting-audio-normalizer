@@ -84,6 +84,7 @@ int main() {
     using meeting_audio::BuildComponentizedApoMigrationChain;
     using meeting_audio::IsApoInstallParentHardwareIdSupported;
     using meeting_audio::IsApoEndpointSelectionChangeAllowed;
+    using meeting_audio::IsApoProductReferenceDefinitelyAbsent;
     using meeting_audio::ParsePnpDevicePropertyStringList;
     using meeting_audio::PlanApoEndpointSelectionChanges;
     using meeting_audio::PlanApoEndpointFxRestore;
@@ -99,6 +100,25 @@ int main() {
     constexpr wchar_t kLegacyEfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7";
     constexpr wchar_t kCompositeEfx[] = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},15";
     int failures = 0;
+
+    failures += !Expect(
+        IsApoProductReferenceDefinitelyAbsent(
+            ApoInstallPreflightStatus::ReadyForPackage) &&
+        IsApoProductReferenceDefinitelyAbsent(
+            ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended) &&
+        IsApoProductReferenceDefinitelyAbsent(
+            ApoInstallPreflightStatus::FxPropertiesMissing),
+        "a readable baseline without a product reference is definitive absence");
+    failures += !Expect(
+        !IsApoProductReferenceDefinitelyAbsent(
+            ApoInstallPreflightStatus::ProductApoReferenceFound) &&
+        !IsApoProductReferenceDefinitelyAbsent(
+            ApoInstallPreflightStatus::LegacyR6ReferenceNeedsRecovery) &&
+        !IsApoProductReferenceDefinitelyAbsent(
+            ApoInstallPreflightStatus::ExistingEffectChainNeedsValidation) &&
+        !IsApoProductReferenceDefinitelyAbsent(
+            ApoInstallPreflightStatus::InvalidFxProperties),
+        "linked, legacy, ambiguous, and invalid effect chains are not treated as absent");
 
     const std::vector<std::wstring> installedEndpointIds{
         L"{01234567-89AB-CDEF-0123-456789ABCDEF}",

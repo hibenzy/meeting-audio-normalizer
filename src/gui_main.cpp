@@ -1994,8 +1994,19 @@ void GuiApp::PollApoManagerResult() {
         const bool productLinked =
             preflight.status ==
                 ApoInstallPreflightStatus::ProductApoReferenceFound;
-        endpointSummary += endpoint->friendlyName +
-            (productLinked ? L"：仍关联本产品 APO。" : L"：未发现本产品 APO 引用。");
+        const bool productReferenceDefinitelyAbsent =
+            meeting_audio::IsApoProductReferenceDefinitelyAbsent(
+                preflight.status);
+        endpointSummary += endpoint->friendlyName;
+        if (productLinked) {
+            endpointSummary += L"：仍关联本产品 APO。";
+        } else if (productReferenceDefinitelyAbsent) {
+            endpointSummary += L"：未发现本产品 APO 引用。";
+        } else {
+            endpointSummary +=
+                L"：无法确认本产品 APO 是否仍关联，保留当前设备选择。原因：" +
+                preflight.reason;
+        }
 
         if (pending.isRestore) {
             const auto selected = std::find_if(
@@ -2009,7 +2020,7 @@ void GuiApp::PollApoManagerResult() {
                 });
             if (productLinked && selected == apoSelectedRenderEndpointIds_.end()) {
                 apoSelectedRenderEndpointIds_.push_back(endpoint->id);
-            } else if (!productLinked &&
+            } else if (productReferenceDefinitelyAbsent &&
                 selected != apoSelectedRenderEndpointIds_.end()) {
                 apoSelectedRenderEndpointIds_.erase(selected);
             }

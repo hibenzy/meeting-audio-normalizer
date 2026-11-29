@@ -40,6 +40,13 @@ inline constexpr bool CanAppendApoToEndpointEfxChain(
         status == ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended;
 }
 
+inline constexpr bool IsApoProductReferenceDefinitelyAbsent(
+    ApoInstallPreflightStatus status) noexcept {
+    return status == ApoInstallPreflightStatus::ReadyForPackage ||
+        status == ApoInstallPreflightStatus::ExistingEfxChainCanBeExtended ||
+        status == ApoInstallPreflightStatus::FxPropertiesMissing;
+}
+
 inline constexpr bool IsApoEndpointSelectionChangeAllowed(
     bool selectable, bool wasSelected, bool willBeSelected) noexcept {
     return !willBeSelected || wasSelected || selectable;
