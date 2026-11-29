@@ -331,6 +331,8 @@ private:
     void UpdateDiagnostics();
     void UpdateUi();
     void SetStatus(const std::wstring& status);
+    void SetApoManagerResultStatus(const std::wstring& status);
+    void RenderStatus(const std::wstring& status);
     void AddTrayIcon();
     void UpdateTrayStatus(const UiSnapshot& snapshot);
     void RemoveTrayIcon();
@@ -434,6 +436,7 @@ private:
     HWND probeButton_ = nullptr;
     HWND selectionInfoLabel_ = nullptr;
     HWND statusLabel_ = nullptr;
+    std::wstring apoManagerResultStatus_;
     HWND diagnosticsButton_ = nullptr;
     HWND diagnosticsLabel_ = nullptr;
     HWND autoStartCheck_ = nullptr;
@@ -2050,7 +2053,7 @@ void GuiApp::PollApoManagerResult() {
 
     RefreshOutputEndpoints(true);
     RefreshApoPreflightStatus(true);
-    SetStatus(status);
+    SetApoManagerResultStatus(status);
     if (processComplete) {
         if (pending.process != nullptr) CloseHandle(pending.process);
         pending = {};
@@ -2862,7 +2865,18 @@ void GuiApp::UpdateSettingFields() {
 }
 
 void GuiApp::SetStatus(const std::wstring& status) {
+    apoManagerResultStatus_.clear();
     quickGuideVisible_ = false;
+    RenderStatus(status);
+}
+
+void GuiApp::SetApoManagerResultStatus(const std::wstring& status) {
+    apoManagerResultStatus_ = status;
+    quickGuideVisible_ = false;
+    RenderStatus(status);
+}
+
+void GuiApp::RenderStatus(const std::wstring& status) {
     if (statusLabel_ != nullptr) {
         SetWindowTextW(statusLabel_, status.c_str());
     }
@@ -2891,7 +2905,8 @@ void GuiApp::UpdateUi() {
         if (snapshot.running && !snapshot.apoStatus.empty()) {
             status += L"\n" + snapshot.apoStatus;
         }
-        SetStatus(status);
+        RenderStatus(apoManagerResultStatus_.empty()
+            ? status : apoManagerResultStatus_);
     }
     UpdateTrayStatus(snapshot);
     RECT visualizationRect{
