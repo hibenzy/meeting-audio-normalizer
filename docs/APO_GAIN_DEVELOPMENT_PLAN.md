@@ -1128,6 +1128,6 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 
 **自动化验证。** 当前功能分支 Visual Studio 18 2026 x64 Debug 与 Release 构建均通过；Debug CTest **22/22**、Release CTest **22/22**；Release CLI `self-test` 通过；`git diff --check` 通过。按仓库规则运行 `graphify update .`，源码图谱重建完成。Release 第一次链接时 GUI 进程占用输出文件；确认该进程位于本分支 `build-vs/Release` 后关闭本次测试 GUI，重跑构建通过。
 
-**新版 GUI 回归。** 新版 Release GUI 已启动，设备选择器将 Realtek 默认端点显示为已选择且产品 APO 已关联。为检查结果保持，点击“恢复”后管理器显示既有暂停事务 `{9D00AC2E-E9A0-4CA6-A585-F98D362AA932}` 的继续确认。没有选择“是”，因此没有继续事务。本轮 Computer Use 点击“否”未送达提升后的管理器窗口；Windows 拒绝从普通完整性级别终止该确切等待进程。当前新版 GUI 的确认框回执与状态保持现场验证仍 **WAITING_FOR_USER**，需要用户在 `.100` 点击“否”后核对本次新回执与 GUI 主状态。不要将 C2-33 的旧版回执误记为新版界面回归通过。
+**新版 GUI 回归。** 新版 Release GUI 的 Realtek 默认端点显示为已选择且产品 APO 已关联。点击“恢复”后，管理器显示既有暂停事务 `{9D00AC2E-E9A0-4CA6-A585-F98D362AA932}` 的继续确认；未选择“是”。用户选择“否”后，本次回执文件 `{AC9A72D4-CA13-4986-8598-256BAC073909}.mnar`（418 字节，schema 1）记录同一请求 ID、当前用户 SID、退出码 4、端点 `{712BCB7A-9299-40E5-A8BC-CD6048F1AC57}` 状态 `Cancelled` / 端点退出码 4、无恢复事务 GUID、无尾随数据；消息为用户取消恢复事务继续操作。GUI 主状态显示完整退出码、取消消息及“仍关联本产品 APO”，等待 1.5 秒并跨过多个 UI 刷新周期后内容仍在。取消后的 `FxProperties` 导出为 29,424 字节，SHA-256 `F62E58306676C675E77889B806F53D2A9D779AE0B8F89EF90FC4E5946F770BCE`，与安装快照一致；Realtek / Equalizer APO / 产品 APO 效果链未因本次确认发生变化。新版 GUI 管理器结果持久显示：**PASS**；新版 GUI 用户取消回执和端点回读一致：**PASS**。
 
 **继续门槛。** APO 安装和 Realtek/EAPO/产品效果链保持用于 SPL 测量。校准声压测量、商业/EV 发行身份与 Hardware Dev Center 签名、最终效果链恢复、逐包卸载、测试证书清理和卸载后播放均未完成。`.14` 与 Win11 实机仍按用户决定暂缓。
