@@ -3,12 +3,14 @@
 #include "meeting_audio/apo_install_journal_executor.h"
 #include "meeting_audio/apo_install_manager_journal.h"
 #include "meeting_audio/apo_install_manager_request.h"
+#include "meeting_audio/apo_install_manager_result.h"
 #include "meeting_audio/apo_install_preflight.h"
 #include "meeting_audio/apo_install_workflow_store.h"
 #include "meeting_audio/session_manager.h"
 #include "meeting_audio/win32_apo_driver_package.h"
 #include "meeting_audio/win32_apo_global_install_device_store.h"
 #include "meeting_audio/win32_apo_install_journal_device_store.h"
+#include "meeting_audio/win32_apo_install_manager_result.h"
 #include "meeting_audio/win32_apo_pnp_provision_device_store.h"
 
 #include <Windows.h>
@@ -34,12 +36,8 @@
 namespace {
 
 using namespace meeting_audio;
+using namespace meeting_audio::apo_manager;
 
-constexpr int kExitUsage = 2;
-constexpr int kExitBlocked = 3;
-constexpr int kExitCancelled = 4;
-constexpr int kExitPending = 5;
-constexpr int kExitRuntimeValidation = 6;
 constexpr unsigned int kMaximumWorkflowSteps = 512;
 constexpr wchar_t kSystemGainApoDllName[] =
     L"MeetingAudioNormalizerSystemGainAPO.dll";
@@ -53,7 +51,16 @@ constexpr wchar_t kCompositeEfxRegistryValueName[] =
 struct ManagerResult {
     int exitCode = kExitBlocked;
     std::wstring message;
+    std::vector<ApoInstallManagerEndpointResult> endpoints;
+    std::vector<std::wstring> recoveryTransactionIds;
 };
+
+ApoInstallManagerEndpointState EndpointStateForExitCode(int exitCode) {
+    if (exitCode == 0) return ApoInstallManagerEndpointState::Completed;
+    if (exitCode == kExitCancelled) return ApoInstallManagerEndpointState::Cancelled;
+    if (exitCode == kExitPending) return ApoInstallManagerEndpointState::Paused;
+    return ApoInstallManagerEndpointState::Failed;
+}
 
 struct PlannedParentTransaction {
     ApoPnpProvisionJournal journal;
@@ -1119,7 +1126,8 @@ ManagerResult RunGlobalInstallTransaction(
                 ++journal->revision;
                 SaveGlobalJournal(journalPath, *journal, nullptr);
                 return {kExitPending, L"全局 APO 事务已安全暂停，可用相同事务 ID 恢复。\n\n事务：" +
-                    journal->transactionId + L"\n\n" + error};
+                    journal->transactionId + L"\n\n" + error,
+                    {}, {journal->transactionId}};
             }
             ApoGlobalInstallOperationSnapshot after;
             if (!CaptureApoGlobalInstallOperationSnapshot(operation, &after,
@@ -1127,7 +1135,8 @@ ManagerResult RunGlobalInstallTransaction(
                     journal, operationIndex, after, &error) ||
                 !SaveGlobalJournal(journalPath, *journal, &error)) {
                 return {kExitPending, L"全局 APO 写后核验或日志落盘尚未完成，可用同一事务恢复。\n\n事务：" +
-                    journal->transactionId + L"\n\n" + error};
+                    journal->transactionId + L"\n\n" + error,
+                    {}, {journal->transactionId}};
             }
         }
     }
@@ -1626,7 +1635,8 @@ ManagerResult RunGlobalRestoreRequestForEndpoint(
         if (!Confirm(L"将继续受保护日志中的全局 APO 恢复事务。\n\n恢复事务：" +
                 existingRestore->transactionId + L"\n\n继续吗？",
                 L"Meeting Audio Normalizer 全局 APO 恢复")) {
-            return {kExitCancelled, L"用户取消了全局 APO 恢复。"};
+            return {kExitCancelled, L"用户取消了全局 APO 恢复。", {},
+                {existingRestore->transactionId}};
         }
         ApoGlobalInstallJournal journal = *existingRestore;
         return RunGlobalRestoreTransaction(pathEntry->first, &journal);
@@ -2038,7 +2048,8 @@ ManagerResult RunTransaction(const std::filesystem::path& storageDirectory,
                     transactionId};
         case ApoInstallWorkflowStatus::Pending:
             return {kExitPending, L"事务已安全暂停，可用 --resume 恢复。\n\n父事务：" +
-                transactionId + L"\n\n" + result.reason};
+                transactionId + L"\n\n" + result.reason,
+                {}, {transactionId}};
         case ApoInstallWorkflowStatus::Blocked:
             return {kExitBlocked, L"事务已停止，未自动越过冲突或恢复门禁。\n\n父事务：" +
                 transactionId + L"\n\n" + result.reason};
@@ -2343,7 +2354,8 @@ ManagerResult RunResumeRequest(const ApoInstallManagerRequest& request) {
     if (!Confirm(L"将从受保护事务日志恢复并继续执行已预检的 APO 操作。\n\n父事务：" +
             request.transactionId + L"\n\n继续吗？",
             L"Meeting Audio Normalizer APO 恢复")) {
-        return {kExitCancelled, L"用户取消了事务恢复。"};
+        return {kExitCancelled, L"用户取消了事务恢复。", {},
+            {request.transactionId}};
     }
     if (!CreateOrLoadStorageDirectory(&storageDirectory, &error)) {
         return {kExitBlocked, L"无法核验受保护事务目录。\n\n" + error};
@@ -2395,7 +2407,8 @@ ManagerResult ExecuteRestoreJournal(const std::filesystem::path& path,
         case ApoInstallJournalExecutionStatus::DeviceUnavailable:
             return {kExitPending,
                 L"恢复事务已安全暂停，可用 --resume-restore 恢复。\n\n恢复事务：" +
-                    journal->transactionId + L"\n\n" + result.reason};
+                    journal->transactionId + L"\n\n" + result.reason,
+                {}, {journal->transactionId}};
         case ApoInstallJournalExecutionStatus::Conflict:
         case ApoInstallJournalExecutionStatus::PackageRejected:
         case ApoInstallJournalExecutionStatus::JournalInvalid:
@@ -2537,7 +2550,8 @@ ManagerResult RunRestoreRequestForEndpoint(
     if (globalHandled || globalRestore.exitCode != 0) {
         if (!componentRestore.message.empty()) {
             return {globalRestore.exitCode,
-                componentRestore.message + L"\n\n" + globalRestore.message};
+                componentRestore.message + L"\n\n" + globalRestore.message,
+                {}, globalRestore.recoveryTransactionIds};
         }
         return globalRestore;
     }
@@ -2555,16 +2569,37 @@ ManagerResult RunRestoreRequest(const ApoInstallManagerRequest& request) {
 
     int exitCode = 0;
     std::wstring summary;
-    for (const auto& endpointGuid : request.endpointGuids) {
+    std::vector<ApoInstallManagerEndpointResult> endpointResults;
+    std::vector<std::wstring> recoveryTransactionIds;
+    for (std::size_t index = 0; index < request.endpointGuids.size(); ++index) {
+        const auto& endpointGuid = request.endpointGuids[index];
         const auto result = RunRestoreRequestForEndpoint(endpointGuid);
         if (!summary.empty()) summary += L"\n\n";
         summary += L"端点 " + endpointGuid + L"：\n" + result.message;
+        endpointResults.push_back({endpointGuid,
+            EndpointStateForExitCode(result.exitCode), result.exitCode,
+            result.recoveryTransactionIds});
+        for (const auto& transactionId : result.recoveryTransactionIds) {
+            if (std::find(recoveryTransactionIds.begin(),
+                    recoveryTransactionIds.end(), transactionId) ==
+                recoveryTransactionIds.end()) {
+                recoveryTransactionIds.push_back(transactionId);
+            }
+        }
         if (result.exitCode != 0 && exitCode == 0) {
             exitCode = result.exitCode;
         }
-        if (result.exitCode == kExitCancelled) break;
+        if (result.exitCode == kExitCancelled) {
+            for (std::size_t remaining = index + 1;
+                remaining < request.endpointGuids.size(); ++remaining) {
+                endpointResults.push_back({request.endpointGuids[remaining],
+                    ApoInstallManagerEndpointState::NotStarted, 0, {}});
+            }
+            break;
+        }
     }
-    return {exitCode, std::move(summary)};
+    return {exitCode, std::move(summary), std::move(endpointResults),
+        std::move(recoveryTransactionIds)};
 }
 
 ManagerResult RunResumeRestoreRequest(const ApoInstallManagerRequest& request) {
@@ -2611,7 +2646,8 @@ ManagerResult RunResumeRestoreRequest(const ApoInstallManagerRequest& request) {
             request.transactionId +
             L"\n\nAPO 软件组件和 Driver Store 包仍会保留。继续吗？",
             L"Meeting Audio Normalizer APO 恢复")) {
-        return {kExitCancelled, L"用户取消了 APO 恢复事务继续操作。"};
+        return {kExitCancelled, L"用户取消了 APO 恢复事务继续操作。", {},
+            {request.transactionId}};
     }
     return ExecuteRestoreJournal(restorePath, &restoreJournal);
 }
@@ -2685,7 +2721,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     std::wstring error;
     if (!ParseApoInstallManagerRequest(arguments, &request, &error)) {
         MessageBoxW(nullptr,
-            (error + L"\n\n支持的请求：--install {endpoint-guid} [...]、--migrate-global {endpoint-guid}、--reapply {endpoint-guid}、--install-global {endpoint-guid} [--allow-unprotected-audio]、--resume {transaction-guid}、--restore {endpoint-guid} 或 --resume-restore {restore-guid}")
+            (error + L"\n\n支持的请求：--install {endpoint-guid} [...]、--migrate-global {endpoint-guid}、--reapply {endpoint-guid}、--install-global {endpoint-guid} [--allow-unprotected-audio]、--resume {transaction-guid}、--restore {endpoint-guid} 或 --resume-restore {restore-guid}；GUI 可附加 --result-id {request-guid} --result-user-sid {user-sid}")
                 .c_str(),
             L"APO 安装管理器请求无效",
             MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
@@ -2699,12 +2735,41 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             L"APO 安装管理器", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
         return kExitBlocked;
     }
-    const ManagerResult result = RunRequest(request);
-    const UINT icon = result.exitCode == kExitRuntimeValidation
-        ? MB_ICONINFORMATION
-        : result.exitCode == kExitCancelled ? MB_ICONINFORMATION : MB_ICONERROR;
+    ManagerResult result = RunRequest(request);
+    if (!request.resultId.empty()) {
+        if (result.endpoints.empty()) {
+            for (const auto& endpointGuid : request.endpointGuids) {
+                result.endpoints.push_back({endpointGuid,
+                    EndpointStateForExitCode(result.exitCode),
+                    result.exitCode, result.recoveryTransactionIds});
+            }
+        }
+        if (request.transactionId.size() == 38 &&
+            (result.exitCode == kExitPending ||
+                result.exitCode == kExitCancelled) &&
+            std::find(result.recoveryTransactionIds.begin(),
+                result.recoveryTransactionIds.end(), request.transactionId) ==
+                result.recoveryTransactionIds.end()) {
+            result.recoveryTransactionIds.push_back(request.transactionId);
+            if (result.message.find(request.transactionId) == std::wstring::npos) {
+                result.message += L"\n\n可使用此事务 GUID 继续：" +
+                    request.transactionId;
+            }
+        }
+        ApoInstallManagerResult receipt;
+        receipt.requestId = request.resultId;
+        receipt.resultUserSid = request.resultUserSid;
+        receipt.exitCode = result.exitCode;
+        receipt.message = result.message;
+        receipt.endpoints = result.endpoints;
+        receipt.recoveryTransactionIds = result.recoveryTransactionIds;
+        std::wstring writeError;
+        if (!WriteApoInstallManagerResult(receipt, &writeError)) {
+            result.message += L"\n\n无法向主窗口写入本次结果回执：\n" + writeError;
+        }
+    }
     MessageBoxW(nullptr, result.message.c_str(),
         L"Meeting Audio Normalizer APO 安装管理器",
-        MB_OK | icon | MB_SETFOREGROUND);
+        MB_OK | ResultDialogIcon(result.exitCode) | MB_SETFOREGROUND);
     return result.exitCode;
 }

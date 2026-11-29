@@ -1,4 +1,6 @@
 #include "meeting_audio/apo_install_manager_request.h"
+#include "meeting_audio/apo_install_manager_result.h"
+#include "meeting_audio/win32_apo_install_manager_result.h"
 
 #include <iostream>
 #include <string>
@@ -18,6 +20,18 @@ bool Expect(bool condition, const char* message) {
 int main() {
     using namespace meeting_audio;
     int failures = 0;
+
+    failures += !Expect(apo_manager::ResultDialogIcon(0) == MB_ICONINFORMATION,
+        "completed manager operations show an informational result");
+    failures += !Expect(apo_manager::ResultDialogIcon(4) == MB_ICONINFORMATION &&
+            apo_manager::ResultDialogIcon(6) == MB_ICONINFORMATION,
+        "cancellation and pending runtime validation retain informational results");
+    failures += !Expect(apo_manager::ResultDialogIcon(5) == MB_ICONWARNING,
+        "a paused transaction shows a warning");
+    failures += !Expect(apo_manager::ResultDialogIcon(2) == MB_ICONERROR &&
+            apo_manager::ResultDialogIcon(3) == MB_ICONERROR &&
+            apo_manager::ResultDialogIcon(99) == MB_ICONERROR,
+        "invalid, blocked, and unrecognized outcomes show errors");
 
     failures += !Expect(!IsSupportedApoComponentizedInstallBuild(19040),
         "componentized APO install rejects builds below the supported Windows 10 floor");
@@ -184,6 +198,68 @@ int main() {
             request.transactionId == L"{AAAAAAAA-1111-2222-3333-444444444444}" &&
             request.endpointGuids.empty(),
         "restore recovery requests accept exactly one restore transaction GUID");
+
+    const std::vector<std::wstring_view> restoreWithResultId{
+        L"--restore", L"{01234567-89AB-CDEF-0123-456789ABCDEF}",
+        L"--result-id", L"{BBBBBBBB-1111-2222-3333-444444444444}",
+        L"--result-user-sid", L"S-1-5-21-111111111-222222222-333333333-1001"};
+    failures += !Expect(ParseApoInstallManagerRequest(
+            restoreWithResultId, &request, &error) &&
+            request.action == ApoInstallManagerAction::RestoreSelectedEndpoints &&
+            request.resultId == L"{BBBBBBBB-1111-2222-3333-444444444444}" &&
+            request.resultUserSid ==
+                L"S-1-5-21-111111111-222222222-333333333-1001" &&
+            request.endpointGuids.size() == 1,
+        "manager result requests preserve the action and canonicalize the request GUID");
+
+    const std::vector<std::wstring_view> invalidResultId{
+        L"--restore", L"{01234567-89AB-CDEF-0123-456789ABCDEF}",
+        L"--result-id", L"C:\\ProgramData\\result"};
+    failures += !Expect(!ParseApoInstallManagerRequest(
+            invalidResultId, &request, &error),
+        "manager result requests reject caller-controlled paths");
+
+    const std::vector<std::wstring_view> invalidResultUser{
+        L"--restore", L"{01234567-89AB-CDEF-0123-456789ABCDEF}",
+        L"--result-id", L"{BBBBBBBB-1111-2222-3333-444444444444}",
+        L"--result-user-sid", L"C:\\ProgramData"};
+    failures += !Expect(!ParseApoInstallManagerRequest(
+            invalidResultUser, &request, &error),
+        "manager result requests reject paths where a user SID is required");
+
+    ApoInstallManagerResult result;
+    result.requestId = L"{BBBBBBBB-1111-2222-3333-444444444444}";
+    failures += !Expect(GetCurrentApoInstallManagerResultUserSid(
+            &result.resultUserSid),
+        "current user SID is available to scope manager result receipts");
+    result.exitCode = 5;
+    result.message = L"paused\n恢复事务：{AAAAAAAA-1111-2222-3333-444444444444}";
+    result.endpoints.push_back({L"{01234567-89AB-CDEF-0123-456789ABCDEF}",
+        ApoInstallManagerEndpointState::Paused, 5,
+        {L"{AAAAAAAA-1111-2222-3333-444444444444}"}});
+    result.recoveryTransactionIds = {L"{AAAAAAAA-1111-2222-3333-444444444444}"};
+    std::vector<std::uint8_t> resultBytes;
+    ApoInstallManagerResult decodedResult;
+    failures += !Expect(SerializeApoInstallManagerResult(
+            result, &resultBytes, &error) &&
+            DeserializeApoInstallManagerResult(
+                resultBytes, &decodedResult, &error) &&
+            decodedResult.requestId == result.requestId &&
+            decodedResult.resultUserSid == result.resultUserSid &&
+            decodedResult.exitCode == result.exitCode &&
+            decodedResult.message == result.message &&
+            decodedResult.endpoints.size() == 1 &&
+            decodedResult.endpoints.front().state ==
+                ApoInstallManagerEndpointState::Paused &&
+            decodedResult.endpoints.front().recoveryTransactionIds ==
+                result.endpoints.front().recoveryTransactionIds &&
+            decodedResult.recoveryTransactionIds ==
+                result.recoveryTransactionIds,
+        "manager result receipts round trip endpoint states and resume IDs");
+    resultBytes.push_back(0);
+    failures += !Expect(!DeserializeApoInstallManagerResult(
+            resultBytes, &decodedResult, &error),
+        "manager result receipts reject trailing data");
 
     const std::vector<std::wstring_view> duplicateArguments{
         L"--install",

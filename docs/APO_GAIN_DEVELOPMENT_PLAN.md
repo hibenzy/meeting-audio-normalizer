@@ -1058,7 +1058,7 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 
 #### C2-29 `.100` ClassicGlobal→组件化迁移与 APO 增益闭环验收（2026-11-28）
 
-**范围。** 仅在本机 `.100` Windows 10 22H2 / build 19044 的默认 Realtek 播放端点 `{0.0.0.00000000}.{712bcb7a-9299-40e5-a8bc-cd6048f1ac57}` 操作；未访问 `.14`，未测试 Win11。安装管理器完成父事务 `{D40EC609-7E87-4D62-9071-F6260737D78D}`，结果窗口报告安装日志已完成，待后续 AudioDG、回调与增益验证；以下运行检查均在同一事务完成后进行。一次短测试音在增益检查启动前结束，界面按安全策略等待会话重启并保持 APO `0 dB`，该次记为 **INCONCLUSIVE**；后续改用较长测试音完成闭环。安装包使用本机 TEST_ONLY 测试签名，不能当作生产签名或面向普通用户的正式驱动包。
+**范围。** 仅在本机 `.100` Windows 10 21H2 / build 19044 的默认 Realtek 播放端点 `{0.0.0.00000000}.{712bcb7a-9299-40e5-a8bc-cd6048f1ac57}` 操作；未访问 `.14`，未测试 Win11。安装管理器完成父事务 `{D40EC609-7E87-4D62-9071-F6260737D78D}`，结果窗口报告安装日志已完成，待后续 AudioDG、回调与增益验证；以下运行检查均在同一事务完成后进行。一次短测试音在增益检查启动前结束，界面按安全策略等待会话重启并保持 APO `0 dB`，该次记为 **INCONCLUSIVE**；后续改用较长测试音完成闭环。安装包使用本机 TEST_ONLY 测试签名，不能当作生产签名或面向普通用户的正式驱动包。
 
 **迁移后结构核验。** 端点快照 `build-vs-apo-acceptance-20261128/local100-baseline-post-migration-D40EC609.json` 的 SHA-256 为 `40E5D07713C08408CF33E81F3E55810B27F54DCF38F50609D91E8B7CB92062D4`。P11 仍为默认活动 Realtek Render 端点，Realtek 父驱动 `oem74.inf` / `6.0.8816.1` 保持 Started；产品 SoftwareComponent 为 `oem73.inf` / `1.0.1.0`，状态 Started；端点分类为 `PRODUCT_APO_REFERENCE_FOUND`。只读复核 Endpoint FxProperties `{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},15` 的顺序仍为 Realtek OEM `{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}`、Equalizer APO `{EC1CC9CE-FAED-4822-828A-82A81A6F018F}`、产品组件化 APO `{5942E524-E2ED-4EAB-A5B7-9B2587240838}`。因此本机本次迁移保留了 Equalizer APO 条目和相对顺序；联合 APO 的声学听感与其它设备驱动组合仍需单独验证。未改变 Realtek 父驱动。
 
@@ -1099,3 +1099,15 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 **签名前工具门禁。** `tools/build_apo_component_package.ps1` 现在对每个目标 INF 同时运行 `InfVerif /w` 和面向 Hardware Dev Center 的 `InfVerif /h /v`，任何非零结果都停止包生成；删除了过去将 Win10 2661 视为可继续 TEST_ONLY 打包的例外。`packaging/system_gain_apo/README.md` 说明需要支持 `/h` 的 WDK。使用本机 WDK `10.0.26100.0` 重建离线包 `build-vs/apo-component-packages/win10-infverif-h-fix-20261129/`：包源一致性检查通过；Win10/Win11 各自 `/w` 与 `/h` 退出码均为 0（`/h` 使用规则 build `10.0.26200`）；两份包的 Inf2Cat signability 检查均为零错误、零警告；包清单哈希检查通过。该结果关闭了当前静态 WHQL INF 门槛，但输出仍标为 `UnsignedCandidate`：未签名、未安装、未测 AudioDG，也未做 HLK 实机认证。
 
 **剩余验收。** `.100` 现有安装未改动，当前恢复确认框仍未执行；真实 dB SPL 仍需校准声级计或匹配的测量麦克风/声校准器；生产签名仍需要实际商业发行证书，或 EV 证书及 Hardware Dev Center 账户。Win10 WHQL `/h` 现已静态通过，但 PETrust 属性仍须随正式签名提交验证，硬件兼容性与 HLK 认证也未完成。完整端点恢复、逐包卸载和测试证书清除仍待声压测量及恢复确认后执行。此补丁没有运行在 `.14` 或 Windows 11 实机上。
+
+#### C2-32 `.100` 管理器结果回执修复与收尾门槛复核（2026-11-29）
+
+**本轮范围。** 只处理 APO 管理器结果反馈、自动化回归和收尾状态记录。设备范围保持本机 `.100`，未访问 `.14`，未更改 Realtek/EAPO 效果链、驱动包或证书；没有确认端点恢复、删除包或清理信任证书。当前迁移后安装继续保留，以便在具备校准器材时先完成声压测量。
+
+**实现。** 管理器结果图标按退出码分类：正常完成、用户取消及等待运行验证显示信息图标；事务暂停显示警告；参数错误、预检拒绝和执行失败显示错误。GUI 为每次管理员操作生成随机请求 GUID，并将当前交互用户 SID 一并传入，兼容 UAC 以另一管理员账户提升的情况。管理员管理器在最终结果窗口出现前，将退出码、逐端点状态、错误文本和恢复事务 GUID 序列化为二进制回执，通过临时文件、刷新和原子重命名写入 `ProgramData/MeetingAudioNormalizerApoResults/<用户 SID>`。系统和 Administrators 拥有写权限，请求用户仅获读取权限；路径和文件检查拒绝重解析点，过期七天的精确 GUID 回执会被清理。GUI 校验回执中的请求号、用户 SID 和端点列表，再重新枚举端点及读取 `FxProperties`，最后才更新并保存设备选择。回执本身不作为设备状态或授权依据。
+
+**自动化验证。** 新增请求 GUID 与 SID 参数校验、路径注入拒绝、回执序列化往返、尾随数据拒绝、图标映射和逐端点恢复结果用例。Debug 与 Release 构建通过，CTest 两种配置均 **22/22**，CLI `self-test` 通过。只读假端点集成验证使用不存在的 `{DEADBEEF-DEAD-4BAD-9BAD-000000000001}`，管理器按预期以退出码 3 拒绝，未触碰设备；它写出的回执为 450 字节，包含本次请求 GUID、目标用户 SID、单端点失败状态和与窗口一致的具体原因。回执 ACL 为 System/Administrators 完全控制、当前请求用户读取和执行。该拒绝场景确认了提升进程到 GUI 账户的结果交接，不等于端点恢复路径已通过。
+
+**GUI 现场核验与阻塞。** 新版 Release GUI 显示默认 Realtek 端点中本产品 APO 已关联，设备选择器将其标记为已安装。为核对取消结果，本轮从选择器发起该端点的恢复请求；管理员窗口显示将恢复安装前 `FxProperties` 的确认框。没有点击“是”，因此该请求尚未写端点。窗口属于提升后的 High Integrity 管理器；桌面控制通道处于 Medium Integrity，鼠标、键盘及关闭窗口输入均未能送达该提升窗口。GUI 取消回执及操作结束后的 `FxProperties` 二次读取因此仍 **NOT_RUN**，不能把只读假端点回执测试替代成真实 GUI 取消测试。当前应在提升窗口选择“否”以结束这次未执行的测试请求，再确认 GUI 收到退出码 4、Realtek 产品 APO 引用仍在、已保存设备选择未被错误清除。此前为调试假端点打开的管理员结果框也尚未由该控制通道关闭。
+
+**收尾依赖与状态。** `.100` Realtek 软件增益和会话音量恢复仍沿用 C2-29 的 `+6.0 dB` 内部遥测证据；本轮没有校准声级计或耳模拟器，真实声压级 **WAITING_FOR_CALIBRATED_HARDWARE**。本机只找到 Local Test 证书；管理器与 APO 尚无商业发行签名，驱动包和 PETrust 的正式签名验收 **WAITING_FOR_RELEASE_IDENTITY_AND_SIGNING_CHANNEL**。由于 SPL 必须先于卸载采集、当前恢复请求仍停在未确认窗口，完整效果链恢复、共享产品包逐个卸载、测试证书清理及恢复后真实播放均 **NOT_RUN**。下一步先结束当前取消测试并核对 GUI 回执；取得校准设备后按三轮 `0 → +6 → 0 dB` 测量；再恢复端点链、逐包检查并卸载产品包、按精确指纹清除测试信任，最后复核 Equalizer APO 共存和实际播放。生产签名需获得实际发行证书或 EV/Hardware Dev Center 路线后独立完成。`.14` 继续暂停；Win11 仅保留静态兼容结果，不记录实机通过。

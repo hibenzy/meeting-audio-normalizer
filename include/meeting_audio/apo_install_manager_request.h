@@ -23,6 +23,8 @@ struct ApoInstallManagerRequest {
         ApoInstallManagerAction::InstallSelectedEndpoints;
     std::vector<std::wstring> endpointGuids;
     std::wstring transactionId;
+    std::wstring resultId;
+    std::wstring resultUserSid;
     bool allowUnprotectedAudio = false;
 };
 

@@ -1,6 +1,7 @@
 #include "meeting_audio/feedback_controller.h"
 #include "meeting_audio/apo_component_preflight.h"
 #include "meeting_audio/apo_install_manager_request.h"
+#include "meeting_audio/apo_install_manager_result.h"
 #include "meeting_audio/apo_install_preflight.h"
 #include "meeting_audio/apo_pnp_provision_journal.h"
 #include "meeting_audio/win32_apo_pnp_provision_device_store.h"
@@ -119,6 +120,7 @@ using meeting_audio::ApoEndpointComponentSnapshot;
 using meeting_audio::ApoEndpointFxSnapshot;
 using meeting_audio::ApoGlobalRegistrationSnapshot;
 using meeting_audio::ApoGlobalRegistrationStatus;
+using meeting_audio::ApoInstallManagerResult;
 using meeting_audio::ApoInstallPreflightResult;
 using meeting_audio::ApoInstallPreflightStatus;
 using meeting_audio::ApoPnpProvisionTarget;
@@ -217,6 +219,15 @@ struct UiSnapshot {
     std::wstring error;
 };
 
+struct PendingApoManagerOperation {
+    HANDLE process = nullptr;
+    std::wstring requestId;
+    std::wstring userSid;
+    std::vector<std::wstring> endpointGuids;
+    bool isRestore = false;
+    bool resultConsumed = false;
+};
+
 class AudioStatsAccumulator {
 public:
     void Reset() {
@@ -290,6 +301,9 @@ public:
     ~GuiApp() {
         StopNormalization();
         StopProbe();
+        if (pendingApoManagerOperation_.process != nullptr) {
+            CloseHandle(pendingApoManagerOperation_.process);
+        }
     }
 
     bool Create();
@@ -333,6 +347,13 @@ private:
     void ProbeSelectedTarget();
     void StopProbe();
     void ShowApoDeviceSelector();
+    bool LaunchApoManager(
+        const std::filesystem::path& managerPath,
+        const std::filesystem::path& executableDirectory,
+        std::wstring parameters,
+        const std::vector<std::wstring>& endpointGuids,
+        bool isRestore);
+    void PollApoManagerResult();
     void WorkerMain(DWORD processId, std::wstring imagePath,
                     RuntimeNormalizationSettings settings);
     void ProbeMain(Target target, RuntimeNormalizationSettings settings);
@@ -443,6 +464,7 @@ private:
     std::vector<Target> targets_;
     std::vector<AudioEndpointInfo> outputEndpoints_;
     std::vector<std::wstring> apoSelectedRenderEndpointIds_;
+    PendingApoManagerOperation pendingApoManagerOperation_;
     ApoEndpointComponentSnapshot apoComponentPreflight_{};
     ApoInstallPreflightResult apoPreflight_{};
     ApoGlobalRegistrationSnapshot globalApoRegistration_{};
@@ -1839,8 +1861,205 @@ void GuiApp::RefreshApoPreflightStatus(bool force) {
     SetWindowTextW(apoDeviceStatusLabel_, status.c_str());
 }
 
+bool GuiApp::LaunchApoManager(
+    const std::filesystem::path& managerPath,
+    const std::filesystem::path& executableDirectory,
+    std::wstring parameters,
+    const std::vector<std::wstring>& endpointGuids,
+    bool isRestore) {
+    auto& pending = pendingApoManagerOperation_;
+    if (!pending.requestId.empty()) {
+        SetStatus(L"上一次 APO 管理器操作尚未完成；请先核对其结果。");
+        return false;
+    }
+    GUID requestGuid{};
+    std::array<wchar_t, 40> requestId{};
+    std::wstring userSid;
+    if (FAILED(CoCreateGuid(&requestGuid)) ||
+        StringFromGUID2(requestGuid, requestId.data(),
+            static_cast<int>(requestId.size())) == 0 ||
+        !meeting_audio::GetCurrentApoInstallManagerResultUserSid(&userSid)) {
+        SetStatus(L"无法为 APO 管理器请求生成唯一标识；未请求管理员权限。");
+        return false;
+    }
+    parameters += L" --result-id ";
+    parameters += requestId.data();
+    parameters += L" --result-user-sid ";
+    parameters += userSid;
+
+    SHELLEXECUTEINFOW launch{};
+    launch.cbSize = sizeof(launch);
+    launch.fMask = SEE_MASK_NOCLOSEPROCESS;
+    launch.hwnd = window_;
+    launch.lpVerb = L"runas";
+    launch.lpFile = managerPath.c_str();
+    launch.lpParameters = parameters.c_str();
+    launch.lpDirectory = executableDirectory.c_str();
+    launch.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&launch)) {
+        const DWORD errorCode = GetLastError();
+        SetStatus(errorCode == ERROR_CANCELLED
+            ? L"已取消管理员授权；设备状态与已保存选择未更改。"
+            : std::format(L"无法启动 APO 安装管理器（Windows 错误 {}）。",
+                errorCode));
+        return false;
+    }
+
+    pending.process = launch.hProcess;
+    pending.requestId = requestId.data();
+    pending.userSid = std::move(userSid);
+    pending.endpointGuids = endpointGuids;
+    pending.isRestore = isRestore;
+    pending.resultConsumed = false;
+    SetStatus(L"管理员 APO 管理器正在处理请求；主窗口会核对事务回执和端点效果链。");
+    return true;
+}
+
+void GuiApp::PollApoManagerResult() {
+    auto& pending = pendingApoManagerOperation_;
+    if (pending.requestId.empty()) return;
+
+    ApoInstallManagerResult result;
+    std::wstring readError;
+    bool resultReady = false;
+    if (!pending.resultConsumed &&
+        meeting_audio::ReadApoInstallManagerResult(
+            pending.requestId, pending.userSid, &result, &readError)) {
+        bool matchesRequest = result.endpoints.size() == pending.endpointGuids.size();
+        for (std::size_t index = 0;
+            matchesRequest && index < pending.endpointGuids.size(); ++index) {
+            matchesRequest = CompareStringOrdinal(
+                result.endpoints[index].endpointGuid.c_str(), -1,
+                pending.endpointGuids[index].c_str(), -1, TRUE) == CSTR_EQUAL;
+        }
+        resultReady = matchesRequest;
+        if (resultReady) pending.resultConsumed = true;
+        else readError = L"回执中的端点列表与本次请求不一致。";
+    }
+
+    DWORD processExitCode = STILL_ACTIVE;
+    bool processComplete = pending.process == nullptr && resultReady;
+    if (pending.process != nullptr &&
+        GetExitCodeProcess(pending.process, &processExitCode) &&
+        processExitCode != STILL_ACTIVE) {
+        processComplete = true;
+    }
+    if (pending.resultConsumed && !resultReady) {
+        if (processComplete) {
+            CloseHandle(pending.process);
+            pending = {};
+        }
+        return;
+    }
+    if (!processComplete && !resultReady) return;
+
+    std::vector<AudioEndpointInfo> endpoints;
+    std::wstring enumerationError;
+    const bool endpointsEnumerated =
+        meeting_audio::EnumerateAudioEndpoints(&endpoints, &enumerationError);
+    std::wstring endpointSummary;
+    for (const auto& endpointGuid : pending.endpointGuids) {
+        const auto endpoint = std::find_if(endpoints.begin(), endpoints.end(),
+            [&endpointGuid](const AudioEndpointInfo& candidate) {
+                if (candidate.direction != AudioEndpointDirection::Playback) {
+                    return false;
+                }
+                const std::size_t marker = candidate.id.rfind(L".{");
+                return marker != std::wstring::npos &&
+                    CompareStringOrdinal(candidate.id.c_str() + marker + 1, -1,
+                        endpointGuid.c_str(), -1, TRUE) == CSTR_EQUAL;
+            });
+        if (!endpointSummary.empty()) endpointSummary += L"\n";
+        if (!endpointsEnumerated) {
+            endpointSummary += endpointGuid + L"：无法枚举设备，保留当前保存选择。";
+            continue;
+        }
+        if (endpoint == endpoints.end()) {
+            endpointSummary += endpointGuid + L"：当前未枚举，保留当前保存选择。";
+            continue;
+        }
+        ApoEndpointFxSnapshot snapshot;
+        std::wstring snapshotError;
+        if (!meeting_audio::CaptureApoEndpointFxSnapshot(
+                endpoint->id, &snapshot, &snapshotError)) {
+            endpointSummary += endpoint->friendlyName +
+                L"：无法读取效果链，保留当前保存选择。";
+            continue;
+        }
+        const auto preflight =
+            meeting_audio::ClassifyApoEndpointFxSnapshot(snapshot);
+        const bool productLinked =
+            preflight.status ==
+                ApoInstallPreflightStatus::ProductApoReferenceFound;
+        endpointSummary += endpoint->friendlyName +
+            (productLinked ? L"：仍关联本产品 APO。" : L"：未发现本产品 APO 引用。");
+
+        if (pending.isRestore) {
+            const auto selected = std::find_if(
+                apoSelectedRenderEndpointIds_.begin(),
+                apoSelectedRenderEndpointIds_.end(),
+                [&endpointGuid](const std::wstring& selectedId) {
+                    const std::size_t marker = selectedId.rfind(L".{");
+                    return marker != std::wstring::npos &&
+                        CompareStringOrdinal(selectedId.c_str() + marker + 1,
+                            -1, endpointGuid.c_str(), -1, TRUE) == CSTR_EQUAL;
+                });
+            if (productLinked && selected == apoSelectedRenderEndpointIds_.end()) {
+                apoSelectedRenderEndpointIds_.push_back(endpoint->id);
+            } else if (!productLinked &&
+                selected != apoSelectedRenderEndpointIds_.end()) {
+                apoSelectedRenderEndpointIds_.erase(selected);
+            }
+        }
+    }
+
+    std::wstring status;
+    if (resultReady) {
+        status = std::format(L"管理员操作返回，退出码 {}。\n{}",
+            result.exitCode, result.message);
+        if (!result.recoveryTransactionIds.empty()) {
+            status += L"\n\n可恢复事务：";
+            for (const auto& transactionId : result.recoveryTransactionIds) {
+                status += L"\n" + transactionId;
+            }
+        }
+    } else {
+        status = L"管理员管理器已退出，但没有收到匹配的操作回执。\n" +
+            readError;
+    }
+    if (!endpointSummary.empty()) {
+        status += L"\n\n端点核验：\n" + endpointSummary;
+    } else if (!endpointsEnumerated) {
+        status += L"\n\n无法枚举音频设备：\n" + enumerationError;
+    }
+
+    if (pending.isRestore) {
+        meeting_audio::Preset settings;
+        std::wstring settingsError;
+        if (ReadSettingsFromControls(&settings)) {
+            settings.apoCompensationEnabled = false;
+            settings.apoSelectedRenderEndpointIds = apoSelectedRenderEndpointIds_;
+            if (!meeting_audio::SavePreset(SettingsFilePath().c_str(),
+                    settings, &settingsError)) {
+                status += L"\n\n无法保存已核验的设备选择：\n" + settingsError;
+            }
+        } else {
+            status += L"\n\n无法读取当前设置来保存设备核验结果。";
+        }
+    }
+
+    RefreshOutputEndpoints(true);
+    RefreshApoPreflightStatus(true);
+    SetStatus(status);
+    if (processComplete) {
+        if (pending.process != nullptr) CloseHandle(pending.process);
+        pending = {};
+    }
+}
+
 void GuiApp::ShowApoDeviceSelector() {
-    if (running_ || probeRunning_) {
+    if (running_ || probeRunning_ ||
+        !pendingApoManagerOperation_.requestId.empty()) {
         SetStatus(L"请先停止均衡或检测，再更改 APO 设备选择。");
         return;
     }
@@ -2221,14 +2440,13 @@ void GuiApp::ShowApoDeviceSelector() {
             return;
         }
         settings.apoCompensationEnabled = false;
-        settings.apoSelectedRenderEndpointIds = context.selections;
+        settings.apoSelectedRenderEndpointIds = apoSelectedRenderEndpointIds_;
         if (!meeting_audio::SavePreset(
                 settingsPath.c_str(), settings, &settingsError)) {
             SetStatus(L"无法保存 APO 补偿关闭状态与设备选择；未申请管理员权限。\r\n" +
                 settingsError);
             return;
         }
-        apoSelectedRenderEndpointIds_ = context.selections;
         SendMessageW(apoCompensationCheck_, BM_SETCHECK, BST_UNCHECKED, 0);
         ApplyRuntimeSliderChanges();
 
@@ -2249,24 +2467,12 @@ void GuiApp::ShowApoDeviceSelector() {
         for (const auto& endpointGuid : request.endpointGuids) {
             parameters += L" " + endpointGuid;
         }
-        SHELLEXECUTEINFOW launch{};
-        launch.cbSize = sizeof(launch);
-        launch.hwnd = window_;
-        launch.lpVerb = L"runas";
-        launch.lpFile = managerPath.c_str();
-        launch.lpParameters = parameters.c_str();
-        launch.lpDirectory = executableDirectory->c_str();
-        launch.nShow = SW_SHOWNORMAL;
-        if (!ShellExecuteExW(&launch)) {
-            const DWORD errorCode = GetLastError();
-            SetStatus(errorCode == ERROR_CANCELLED
-                ? L"已取消管理员授权；未提交端点恢复请求。"
-                : std::format(L"无法启动 APO 安装管理器（Windows 错误 {}）。", errorCode));
-            return;
+        if (LaunchApoManager(managerPath, *executableDirectory,
+                std::move(parameters), request.endpointGuids, true)) {
+            SetStatus(std::format(
+                L"已启动管理员恢复管理器，等待核验 {} 个端点；共享组件和驱动包仍会保留。",
+                request.endpointGuids.size()));
         }
-        SetStatus(std::format(
-            L"已启动管理员恢复管理器，将逐端点核对日志并恢复 {} 个端点；共享组件/驱动包保留。",
-            request.endpointGuids.size()));
         return;
     }
 
@@ -2362,24 +2568,8 @@ void GuiApp::ShowApoDeviceSelector() {
         for (const auto& endpointGuid : request.endpointGuids) {
             parameters += L" " + endpointGuid;
         }
-        SHELLEXECUTEINFOW launch{};
-        launch.cbSize = sizeof(launch);
-        launch.hwnd = window_;
-        launch.lpVerb = L"runas";
-        launch.lpFile = managerPath.c_str();
-        launch.lpParameters = parameters.c_str();
-        launch.lpDirectory = executableDirectory->c_str();
-        launch.nShow = SW_SHOWNORMAL;
-        if (!ShellExecuteExW(&launch)) {
-            const DWORD errorCode = GetLastError();
-            SetStatus(errorCode == ERROR_CANCELLED
-                ? L"已取消管理员授权；没有提交 ClassicGlobal 迁移请求。"
-                : std::format(L"无法启动 APO 安装管理器（Windows 错误 {}）。", errorCode));
-            return;
-        }
-        SetStatus(std::format(
-            L"已启动管理员迁移管理器，准备处理 {} 个端点；请核对 ClassicGlobal→组件化切换说明后确认。旧注册与组件包保留，结果由事务管理器报告。",
-            request.endpointGuids.size()));
+        LaunchApoManager(managerPath, *executableDirectory,
+            std::move(parameters), request.endpointGuids, false);
         return;
     }
     if (!installRequested) {
@@ -2478,22 +2668,8 @@ void GuiApp::ShowApoDeviceSelector() {
     for (const auto& endpointGuid : request.endpointGuids) {
         parameters += L" " + endpointGuid;
     }
-    SHELLEXECUTEINFOW launch{};
-    launch.cbSize = sizeof(launch);
-    launch.hwnd = window_;
-    launch.lpVerb = L"runas";
-    launch.lpFile = managerPath.c_str();
-    launch.lpParameters = parameters.c_str();
-    launch.lpDirectory = executableDirectory->c_str();
-    launch.nShow = SW_SHOWNORMAL;
-    if (!ShellExecuteExW(&launch)) {
-        const DWORD errorCode = GetLastError();
-        SetStatus(errorCode == ERROR_CANCELLED
-            ? L"已取消管理员授权；没有提交安装请求。"
-            : std::format(L"无法启动 APO 安装管理器（Windows 错误 {}）。", errorCode));
-        return;
-    }
-    SetStatus(L"已启动管理员安装管理器；请核对其中的设备清单并确认或取消。安装结果会由管理器单独报告。");
+    LaunchApoManager(managerPath, *executableDirectory,
+        std::move(parameters), request.endpointGuids, false);
 }
 
 void GuiApp::RefreshTargets(bool announce) {
@@ -4965,6 +5141,7 @@ LRESULT GuiApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         if (wParam == TIMER_REFRESH) {
             UpdateUi();
             if (!running_ && !probeRunning_) RefreshTargets(false);
+            PollApoManagerResult();
         } else if (wParam == TIMER_QUICK_GUIDE) {
             KillTimer(window_, TIMER_QUICK_GUIDE);
             ShowQuickGuidePrompt();

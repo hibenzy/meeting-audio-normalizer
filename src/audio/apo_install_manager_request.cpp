@@ -1,10 +1,12 @@
 #include "meeting_audio/apo_install_manager_request.h"
 
 #include <Windows.h>
+#include <sddl.h>
 
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <memory>
 #include <utility>
 
 namespace meeting_audio {
@@ -37,6 +39,20 @@ bool ParseCanonicalGuid(std::wstring_view value, std::wstring* canonical) {
     return true;
 }
 
+bool ParseCanonicalSid(std::wstring_view value, std::wstring* canonical) {
+    if (canonical == nullptr || value.empty() || value.size() > 184) return false;
+    const std::wstring input(value);
+    PSID sid = nullptr;
+    if (!ConvertStringSidToSidW(input.c_str(), &sid)) return false;
+    LPWSTR formatted = nullptr;
+    const bool converted = ConvertSidToStringSidW(sid, &formatted) != FALSE;
+    LocalFree(sid);
+    if (!converted) return false;
+    *canonical = formatted;
+    LocalFree(formatted);
+    return true;
+}
+
 void SetError(std::wstring* errorMessage, const wchar_t* message) {
     if (errorMessage != nullptr) *errorMessage = message;
 }
@@ -58,6 +74,26 @@ bool ParseApoInstallManagerRequest(
     }
 
     ApoInstallManagerRequest parsed;
+    if (arguments.size() >= 5 &&
+        SameName(arguments[arguments.size() - 4], L"--result-id") &&
+        SameName(arguments[arguments.size() - 2], L"--result-user-sid")) {
+        if (!ParseCanonicalSid(arguments.back(), &parsed.resultUserSid)) {
+            SetError(errorMessage, L"--result-user-sid 参数必须是 Windows 用户 SID");
+            return false;
+        }
+        arguments = arguments.first(arguments.size() - 2);
+    }
+    if (arguments.size() >= 3 &&
+        SameName(arguments[arguments.size() - 2], L"--result-id")) {
+        if (!ParseCanonicalGuid(arguments.back(), &parsed.resultId)) {
+            SetError(errorMessage, L"--result-id 参数必须是带大括号的请求 GUID");
+            return false;
+        }
+        arguments = arguments.first(arguments.size() - 2);
+    } else if (!parsed.resultUserSid.empty()) {
+        SetError(errorMessage, L"--result-user-sid 必须与 --result-id 一起使用");
+        return false;
+    }
     if (SameName(arguments.front(), L"--install")) {
         if (arguments.size() < 2 || arguments.size() > 129) {
             SetError(errorMessage, L"--install 需要 1 到 128 个播放端点 GUID");
@@ -174,7 +210,7 @@ bool ParseApoInstallManagerRequest(
         }
     } else {
         SetError(errorMessage,
-            L"只支持 --install、--migrate-global、--reapply、--install-global、--resume、--restore 或 --resume-restore 请求");
+            L"只支持 --install、--migrate-global、--reapply、--install-global、--resume、--restore 或 --resume-restore 请求，可附加 --result-id {request-guid}");
         return false;
     }
 

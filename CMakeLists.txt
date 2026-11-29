@@ -104,6 +104,7 @@ add_library(meeting_audio_system_gain STATIC
     src/audio/apo_install_journal_executor.cpp
     src/audio/apo_install_manager_journal.cpp
     src/audio/apo_install_manager_request.cpp
+    src/audio/apo_install_manager_result.cpp
     src/audio/apo_install_workflow.cpp
     src/audio/apo_install_workflow_store.cpp
     src/audio/device_baseline_report.cpp
@@ -122,7 +123,7 @@ add_library(meeting_audio_system_gain STATIC
 
 target_include_directories(meeting_audio_system_gain PUBLIC include)
 target_link_libraries(meeting_audio_system_gain PUBLIC
-    advapi32 bcrypt cfgmgr32 crypt32 mmdevapi newdev ole32 setupapi uuid wintrust
+    advapi32 bcrypt cfgmgr32 crypt32 mmdevapi newdev ole32 setupapi shell32 uuid wintrust
 )
 
 if(MSVC)
