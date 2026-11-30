@@ -30,6 +30,7 @@ Windows 11 runtime remain unverified.
 
 Run `tools/verify_apo_component_package.ps1` for source-level consistency
 checks. `tools/build_apo_component_package.ps1` stages the Release APO DLL,
+runs x64 Windows SDK `mt.exe` to reject an embedded RT_MANIFEST in the APO DLL,
 runs WDK `InfVerif /w` and Hardware Dev Center `InfVerif /h` checks for each
 OS profile, then writes unsigned catalogs and an
 `APO-PACKAGE-MANIFEST.json` under `build-vs`. The manifest and

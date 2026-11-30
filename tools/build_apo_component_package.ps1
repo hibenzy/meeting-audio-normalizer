@@ -123,7 +123,7 @@ foreach ($profile in $profiles) {
         Architecture = 'amd64'
         MinimumWindowsBuild = $profile.MinimumWindowsBuild
         ComponentClass = $profile.ComponentClass
-        DriverVersion = '1.0.1.0'
+        DriverVersion = '1.0.2.0'
         PackageState = 'UnsignedCandidate'
         ComponentHardwareId = 'SWC\VEN_MAN&CID_SYSTEM_GAIN_APO'
         ApoClsid = '{5942E524-E2ED-4EAB-A5B7-9B2587240838}'

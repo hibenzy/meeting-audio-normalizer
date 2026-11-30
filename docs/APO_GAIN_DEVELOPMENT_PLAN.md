@@ -1,6 +1,6 @@
 # 会话音量到顶后的 APO 增益与播放设备选择
 
-**当前进度（2026-11-30，本机 .100）**　分支为 `codex/apo-device-gain-plan`。C2-34 的现场验收确认 Realtek、Equalizer APO 与产品 APO 效果链保持原顺序，取消恢复没有写入端点；产品仍保留在本机供声压测量。C2-35 修正 GUI 在效果链无效、含旧版引用或无法判定时误清设备选择的问题，并新增状态分类回归。独立 Visual Studio Debug/Release 构建通过，CTest 各 22/22，Release CLI `self-test` 通过。Win10/Win11 两套 1.0.1.0 未签名候选包已通过 `InfVerif /w`、`InfVerif /h`、`Inf2Cat` 及 SHA-256 清单核验；这些是静态包检查，不代表签名、AudioDG 加载或 Win11 实机兼容。当前未执行端点安装、恢复、PnP、注册表、证书或音频服务变更。校准声压测量仍等待有效仪器；发行签名仍等待发行身份与 Microsoft 提交流程。按已确定的时间门禁，若 2026-12-18 前仍无校准仪器，先保留现状到测量决策点，再计划最迟 2026-12-21 恢复和卸载，2026-12-22 留作异常处理。`.14` 与 Win11 实机验收仍暂缓；具体证据见文末 C2-35。
+**当前进度（2026-12-01，本机 .100）**　分支为 `codex/apo-device-gain-plan`。C2-44 已定位到 Release APO DLL 含嵌入式 manifest 的包级缺陷，并以 `/MANIFEST:NO` 修复；本机已安装的旧组件为 `1.0.1.0`，因此将修复包版本推进到 `1.0.2.0`，确保测试时能明确升级。Win10/Win11 候选通过 `InfVerif /w`、`InfVerif /h /v`、`Inf2Cat`，Debug/Release CTest 各 22/22，Release CLI `self-test` 通过。当前未部署修复包。恢复管理器仍等待既有 Realtek 事务确认；确认并回读恢复前，本轮不改设备/注册表/证书或音频服务。声学相对测量仍待 APO 正常加载后用本机内置麦克风重做；绝对 SPL 仍需校准声级计。生产签名等待发行身份与 Microsoft WHCP/HLK 渠道；`.14` 与 Win11 实机验收继续暂缓。详细证据见文末 C2-43 至 C2-45。
 
 **2026-11-25 历史观察（当前状态见 C2-9）。** 当天 `.100` WASAPI 只读枚举共 18 个 Render 端点，唯一 `ACTIVE` 端点为默认 Realtek；NVIDIA 目标 `{61E5A091-0D73-4344-A6D0-C2B3EDAF485A}` 为 `NOTPRESENT`。15:40 后置设备基线确认 Realtek P17 `{A89D1151-AD5E-4B47-B21C-34B1FE5AF14D}` 仍为活动默认输出，旧 R6 CLSID `{743DBBC0-7F11-4AC0-9D8E-77841AC10A01}` 已从 Composite EFX 链清除；当时预检报 `EFFECT_CHAIN_UNVERIFIED`，因为 Equalizer APO 的 legacy EFX 与 Realtek OEM Composite EFX 同时存在，处理顺序尚未验证。仅恢复了 Composite 值到同一 HDAUDIO 父设备保存的 OEM 基线 `{A29EB043-6CE2-4ee2-B38C-F58719E0D88F}`；Equalizer APO 的 `{EC1CC9CE-…}` EFX、`{EACD2258-…}` PreMix 和其它 FxProperties 均保留。该端点随后因父设备重枚举换为 C2-9 记录的新 GUID；当天独立后置基线 `build-vs-verify/local-100-baseline-20261125-r2-post-cleanup.json` SHA-256 `8D7E1CCF791C75A767D0BE1F345ECFE0E439E442C1704D6088BBFD35D44FD547`，清理材料见 `build-vs-verify/local100-realtek-r6-cleanup-20261125/`。
 
@@ -1227,3 +1227,13 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 **自动化与静态包验证。** 更新后的 Release APO 目标和 Debug/Release APO 测试目标均构建通过；Debug、Release CTest 各 **22/22** 通过，Release CLI `self-test` 通过。新的 Win10 `SoftwareComponent` 与 Win11 `AudioProcessingObject` 候选包均通过 `InfVerif /w`、`InfVerif /h /v` 和 `Inf2Cat`，无错误、无警告；包脚本中的无 manifest 门禁已在两套包生成中执行通过。
 
 **尚未进行的实机步骤。** 安装/恢复管理器 PID 2860 当前仍显示“Meeting Audio Normalizer APO 恢复”并等待事务 `{9D00AC2E-E9A0-4CA6-A585-F98D362AA932}` 的确认。该提升权限窗口不接收桌面自动化输入，故本轮没有继续恢复、没有安装更新 DLL、没有写设备或注册表，也没有卸载任何驱动包或证书。下一步须先在管理器窗口完成该既有事务并核验 Realtek 写前 FxProperties 基线；随后重新生成并本机 TEST_ONLY 签名 Win10 包，在默认受保护音频策略下安装/验证 AudioDG DLL、APO 初始化与处理回调、映射连接和会话到顶后的目标增益；若加载失败，先保留事件和事务证据定位，不改用全局安全策略绕过。APO 实机通过后再按 C2-43 顺序完成内置麦克风相对电平取证、完整卸载恢复、Equalizer APO 与默认播放验收。声学绝对 SPL 仍需校准声级计；生产签名仍等待发行身份及 Microsoft WHCP/HLK 渠道。`.14` 和 Win11 真机均未纳入本轮。
+
+#### C2-45 修复包版本推进与静态重建（2026-12-01）
+
+**版本门禁。** C2-43 确认当前 Realtek 上已安装的产品组件为 `1.0.1.0`。若修复 DLL 继续使用同一 DriverVer，PnP 可能保留已暂存的旧组件，令“新 DLL 已构建”与“新 DLL 实际生效”无法区分。因此 Win10/Win11 组件 INF 与包验证器、清单生成器及 `kSystemGainApoComponentDriverVersion` 一并推进到 `1.0.2.0`；INF DriverVer 日期设为 `11/30/2026`，以满足本机 Inf2Cat 按 UTC 拒绝未来日期的检查。
+
+**候选包。** 最终未签名输出位于 `build-vs-verify/apo-component-packages/20261201-033133/`。Win10 `SoftwareComponent` INF/CAT/DLL SHA-256 分别为 `B06DB6552F02A3DC32E9AC16815BD4C1B38BDECA0CF383E20AE1D1F58B082948`、`94EC30A0B34D887CB239ABF5E909D2D70848345154D31C5603D010EE24B3D98B`、`BC27650C4FFBC55685FC66B78A47D11630564C717AC186777B885250E98DC889`。Win11 `AudioProcessingObject` INF/CAT 也分别生成并核验；两包 DLL 相同。候选清单标注 `UnsignedCandidate`，以上哈希只标识本次输出，不是签名或实机验收结论。
+
+**验证。** `build_apo_component_package.ps1` 的 manifest 门禁、两套 INF 的 `InfVerif /w`、`InfVerif /h /v`、`Inf2Cat` 和包清单核验均通过，无错误或警告。版本常量变更后重新构建 CTest 目标，Debug 与 Release 各 **22/22** 通过；Release CLI `self-test` 通过。Win11 仍只完成静态验证。
+
+**当前门禁。** 修复包尚未用本机 TEST_ONLY 证书签名或安装。恢复管理器继续等待事务 `{9D00AC2E-E9A0-4CA6-A585-F98D362AA932}` 的用户确认；点击后还需核验事务结果及写前 FxProperties，才能安全安装 `1.0.2.0`。在这之前不恢复或卸载其它共享包，不清理测试证书。当前分支源码和计划文档已包含 1.0.2.0 变更，待通过回归后单独提交与推送。

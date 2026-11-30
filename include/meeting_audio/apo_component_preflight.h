@@ -15,7 +15,7 @@ inline constexpr wchar_t kSystemGainApoComponentHardwareId[] =
     L"SWC\\VEN_MAN&CID_SYSTEM_GAIN_APO";
 inline constexpr wchar_t kSystemGainApoComponentInfName[] =
     L"MeetingAudioNormalizerSystemGainAPO.inf";
-inline constexpr wchar_t kSystemGainApoComponentDriverVersion[] = L"1.0.1.0";
+inline constexpr wchar_t kSystemGainApoComponentDriverVersion[] = L"1.0.2.0";
 inline constexpr wchar_t kSystemGainApoPreviousComponentDriverVersion[] =
     L"1.0.0.0";
 inline constexpr wchar_t kSystemGainApoComponentProvider[] =
