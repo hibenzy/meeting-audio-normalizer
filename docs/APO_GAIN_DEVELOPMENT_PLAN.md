@@ -1168,4 +1168,14 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 
 **事务覆盖缺口。** `C:\Windows\INF\setupapi.dev.log` 记录 2026-11-27 07:23 对 `oem20.inf` 执行过 `pnputil /add-driver C:\Windows\INF\oem20.inf /install`，其后 SetupAPI 将扩展节点应用到 Intel HDAUDIO 父设备。当前有效 PnP provision journals 的目标父设备只有 Realtek 与 NVIDIA，没有 Intel 父设备的本产品写前记录；因此 Intel 的 `oem26.inf` 子组件属于本机产品遗留状态，但现存日志不能证明它的初始状态，也不能由 Realtek 的端点恢复事务代替处理。该设备没有活动 HDMI 端点及相应 FxProperties 运行快照，故不推断其 APO 当前正在处理音频。
 
+**管理器与包级命令的区别。** 当前源码的安装路径通过 `ResolveUniqueApoExtensionHardwareId` 选出最具体匹配 ID，枚举在线设备并要求它只对应 journal 中的目标父实例，否则返回错误；重复设备拒绝用例已在 `apo_pnp_provision_executor_tests` 覆盖。只有通过这一唯一性门禁后才调用 `UpdateDriverForPlugAndPlayDevicesW`。微软文档说明该 API 会更新匹配所给硬件 ID 的设备；SetupAPI 日志中的命令则是直接对整个 INF 使用 `/install`，两者范围不同。仓库当前安装源码和工具脚本没有调用该 `pnputil` 命令，因此不能把日志中的命令归因于当前 GUI 安装器；日志本身未记录其启动者。[Microsoft API 文档](https://learn.microsoft.com/en-us/windows/win32/api/newdev/nf-newdev-updatedriverforplugandplaydevicesa)
+
 **卸载约束。** 保留 Realtek `oem74.inf`、Intel `oem16.inf` 和 Microsoft `c_swcomponent.inf`。在最终清理前重新枚举两台父设备、各自的产品 SoftwareComponent 子设备、所有 Render 端点与 FxProperties、扩展/组件 INF 与 CAT 哈希及所有包使用者；先确认 Intel 子组件只属于本产品，再单独移除该产品组件及扩展绑定。不得用 `pnputil /add-driver ... /install` 这种会作用于所有匹配设备的包级安装来验证单个选择端点，也不能把 Realtek 的端点日志当作 Intel 的原始基线；遇到状态或写前值不符时停止并保存证据。当前 Realtek 安装继续保留供声压测量，本轮没有执行任何设备或驱动包改动。
+
+#### C2-39 当前分支 APO 设备定向安装路径回归（2026-11-30）
+
+**源码路径复核。** 当前管理器读取 Extension INF 的模型硬件 ID，从目标父设备硬件 ID 列表优先选择最具体的匹配项，再枚举在线 PnP 设备，要求匹配实例唯一且与事务目标父实例相同；通过门禁后才调用 `UpdateDriverForPlugAndPlayDevicesW`。Extension INF 同时包含厂商/子系统专用行和通用 `HDAUDIO\FUNC_01`、`INTELAUDIO\FUNC_01` 行，因此唯一匹配检查仍是安装前置条件。现有 `apo_pnp_provision_executor_tests` 覆盖最具体匹配、无匹配以及重复/错误目标拒绝。
+
+**当前代码回归。** 使用 Visual Studio 18 2026 x64 的 `build-vs-verify`：Debug 和 Release 构建均通过；Debug CTest **22/22**、Release CTest **22/22**；Release `meeting_normalizer.exe self-test` 通过。当前代码与工具脚本没有发现 C2-38 SetupAPI 日志所记 `pnputil /add-driver ... /install` 命令的调用点，日志没有记录该命令的启动者，故不归因于 GUI 管理器。本次未修改源码、端点、驱动包、注册表、证书或音频服务。
+
+**验收边界。** 本记录提高了当前源码及自动化设备定向门禁的可信度，但未运行签名候选包，也未观察实际 SetupAPI 对所选端点和非目标 Intel 设备的安装结果。正式包安装仍须在清理旧 TEST_ONLY 状态后验证目标绑定；如发现 Intel 被新安装意外关联，需停止并修复包/安装范围后重新构建、验证及签名。声压测量、生产签名、完整恢复/卸载与播放验收仍未完成，`.14` 和 Win11 实机继续暂缓。
