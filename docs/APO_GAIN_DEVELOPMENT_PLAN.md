@@ -1193,3 +1193,19 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 **日志审计。** 以提升权限运行仓库 journal loader 的只读审计副本，成功读取 `C:\ProgramData\MeetingAudioNormalizerApoTransactions`：14 个事务日志有效，0 个无效。当前 Realtek 恢复日志 `{9D00AC2E-E9A0-4CA6-A585-F98D362AA932}` 关联安装事务 `{5A871756-7FE8-4B0C-A2BA-68CDFAB2FA8D}`，状态仍为 `RestorePending`、revision 1；唯一操作为 `Planned`，`IntentDurable=0`、`Applied=0`、`Conflict=0`，写前 FxProperties 快照有 180 个值。关联安装端点日志仍是 `AppliedPendingValidation`，Realtek PnP 配置事务 `{D40EC609-7E87-4D62-9071-F6260737D78D}` 目标仅为 Realtek，三项操作均已应用。由此确认此前 GUI 选择“否”后恢复仍未进入系统写入阶段。
 
 **执行边界。** 审计结果写入忽略目录 `build-vs-apo-closeout-20261130/local100-journal-audit-elevated-20261130.txt`。本次只读了受保护日志，没有继续/恢复事务，也没有改动端点、驱动、注册表、证书或音频服务。声压测量完成之前继续保留安装；真正恢复前仍需重读日志和 FxProperties，并使用当时有效的事务状态做预检。
+
+#### C2-42 `.100` 内置麦克风相对声学测量与 APO 未加载诊断（2026-12-01）
+
+**范围与方法。** 本轮只使用本机 `.100` 默认 Realtek Render 端点 `{0.0.0.00000000}.{712bcb7a-9299-40e5-a8bc-cd6048f1ac57}`，没有访问 `.14`。按用户指定使用机内 Realtek 麦克风，以 FFmpeg 单声道 48 kHz PCM 采集测试音的相对声学电平。机内麦克风可用于同位置、同音量条件的相对比较，但不能替代校准声级计或匹配耦合器来报告绝对 dB SPL。采集和诊断文件保存在忽略型目录 `build-vs-verify/mic_acoustic_20261201/` 与 `build-vs-verify/mic_diagnostic_20261201-015500/`，未纳入 Git。
+
+**测量结果。** `mic-relative-0-6-0.wav` 与 `mic-relative-triples.wav` 是尝试采集的对照/增益序列；但补偿阶段 GUI 明确显示“APO 控制不可用，保持 0 dB”。当时目标会话音量为 100%、输入读数约 `-29 dBFS`、控制目标 `-20 dBFS`，仍没有 APO 增益。只读探针 `mic_apo_probe.exe 0 4` 返回 `OpenFileMappingW` Win32 错误 2。因为录音期间未确认处理器应用了 `+6 dB`，这些 WAV 不能用于计算 APO 声学增量，也不纳入验收。声学增益判定：**INCONCLUSIVE / 未测定**，既不是通过也不是失败。
+
+**AudioDG 运行时诊断。** 测试音播放期间，AudioDG 模块清单只有 `AUDIODG.EXE`、`AudioSes.dll`、`audioeng.dll` 和 `audiokse.dll`，没有 `MeetingAudioNormalizerSystemGainAPO.dll`。当次读取的 Code Integrity 与 Audio Operational 日志未发现匹配本产品 APO 的拒绝事件。另一个 ETW 解析尝试因 `tracerpt` 找不到输入文件而失败；该 ETW 产物不作为结论证据。由此可以确认本次检查时 APO DLL 未加载，但根因仍未定位。
+
+**临时策略复原。** 为检查保护进程策略是否相关，先记录到 `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio\DisableProtectedAudioDG` 测试前不存在，再临时设 DWORD 1 并重启 AudioSrv；APO 仍未加载。恢复脚本回执 `restore.policy.log` 为 `result=PASS`、`value=absent`、AudioSrv `Running`。策略已返回测试前状态，没有把该诊断设置留在系统中。
+
+**代码验证与卸载前基线。** Visual Studio x64 Debug 和 Release 构建均通过；Debug 与 Release CTest 各 **22/22**，Release CLI `self-test` 通过。测试音已结束；AudioSrv 与 AudioEndpointBuilder 正在运行；GUI 显示停止态且未保存补偿设置。匿名快照 `D:\TEMP\mna-c2-42-before-restore.json` SHA-256 为 `1516B1A5EA6370A54EE09FC397646C88CDC7ECF0B1D81FCC9427F847DD236904`。当天枚举确认 `oem73.inf`（1.0.1.0）绑定 Realtek，`oem26.inf`（1.0.0.0）绑定 Intel Display Audio；`oem20.inf` 扩展包仍在 Driver Store，`oem67.inf` 仍在 Driver Store 且当前设备绑定枚举没有使用者。TEST_ONLY 证书指纹 `19B10D644AB89D1A57DE9AB607CB08E2E740874C` 仍分别存在于 `CurrentUser\My`、`LocalMachine\Root` 和 `LocalMachine\TrustedPublisher`。写入本记录时尚未开始端点恢复或移除驱动包/证书。
+
+**收尾顺序与边界。** 下一步先重读恢复日志 `{9D00AC2E-E9A0-4CA6-A585-F98D362AA932}` 与当前 Realtek FxProperties，确认仍符合写前值后恢复端点链；然后复核扩展/组件 INF 的哈希和全部设备所有者，逐包卸载本产品的 `oem20.inf`、`oem73.inf`、`oem67.inf`、`oem26.inf`，保留 Realtek `oem74.inf`、Intel `oem16.inf`、Equalizer APO 以及 Microsoft inbox `c_swcomponent.inf`。清除包和设备引用后，才按精确指纹移除 TEST_ONLY 证书副本。最后重枚举设备并验证默认 Realtek 播放、Equalizer APO 仍可用、系统策略恢复。声学 `+6 dB` 实测与生产签名/微软签名包往返仍未完成，不据此宣称通过；`.14` 与 Win11 实机继续暂缓。
+
+**恢复请求状态更新。** 提升权限的本分支管理器已读取并显示该端点现有恢复事务 `{9D00AC2E-E9A0-4CA6-A585-F98D362AA932}` 的继续确认。当前对话框仍等待“是/否”；桌面自动化的点击和键盘输入没有被该提升权限窗口接收，因此尚未开始事务写入，也没有声称端点已恢复。下一步需在该窗口确认继续，或在确认输入可用后重试同一日志事务；不得新建事务或直接改写 FxProperties。
