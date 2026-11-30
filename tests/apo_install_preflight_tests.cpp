@@ -255,25 +255,29 @@ int main() {
         "a started Win10 SoftwareComponent with matching package metadata is accepted");
 
     componentSnapshot = MakeComponentSnapshot();
-    componentSnapshot.components[0].driverProvider =
-        meeting_audio::kSystemGainApoComponentProvider;
-    componentSnapshot.components[0].driverVersion =
-        meeting_audio::kSystemGainApoPreviousComponentDriverVersion;
-    failures += !Expect(ClassifyApoEndpointComponentSnapshot(componentSnapshot).status ==
-            ApoComponentPreflightStatus::PriorPackageUpdateCandidate &&
-        CanInstallApoEndpoint(ApoInstallPreflightStatus::ReadyForPackage,
-            ApoProductReferenceKind::None,
-            ApoComponentPreflightStatus::PriorPackageUpdateCandidate, true) &&
-        !CanSelectApoEndpointForGain(ApoInstallPreflightStatus::ReadyForPackage,
-            ApoProductReferenceKind::None,
-            ApoComponentPreflightStatus::PriorPackageUpdateCandidate, false),
-        "the exact prior product package is an update candidate but cannot enable gain before signed package verification");
+    for (const auto previousVersion :
+            meeting_audio::kSystemGainApoPreviousComponentDriverVersions) {
+        componentSnapshot = MakeComponentSnapshot();
+        componentSnapshot.components[0].driverProvider =
+            meeting_audio::kSystemGainApoComponentProvider;
+        componentSnapshot.components[0].driverVersion =
+            std::wstring(previousVersion);
+        failures += !Expect(ClassifyApoEndpointComponentSnapshot(componentSnapshot).status ==
+                ApoComponentPreflightStatus::PriorPackageUpdateCandidate &&
+            CanInstallApoEndpoint(ApoInstallPreflightStatus::ReadyForPackage,
+                ApoProductReferenceKind::None,
+                ApoComponentPreflightStatus::PriorPackageUpdateCandidate, true) &&
+            !CanSelectApoEndpointForGain(ApoInstallPreflightStatus::ReadyForPackage,
+                ApoProductReferenceKind::None,
+                ApoComponentPreflightStatus::PriorPackageUpdateCandidate, false),
+            "a known prior product package is an update candidate but cannot enable gain before signed package verification");
+    }
     componentSnapshot.components[0].driverVersion = L"0.9.0.0";
     failures += !Expect(ClassifyApoEndpointComponentSnapshot(componentSnapshot).status ==
             ApoComponentPreflightStatus::PackageMismatch,
         "an unknown older package version is not accepted as an update candidate");
     componentSnapshot.components[0].driverVersion =
-        meeting_audio::kSystemGainApoPreviousComponentDriverVersion;
+        L"1.0.1.0";
     componentSnapshot.components[0].driverProvider = L"Untrusted Publisher";
     failures += !Expect(ClassifyApoEndpointComponentSnapshot(componentSnapshot).status ==
             ApoComponentPreflightStatus::PackageMismatch,

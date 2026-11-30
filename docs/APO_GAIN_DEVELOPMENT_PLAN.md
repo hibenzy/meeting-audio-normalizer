@@ -1,6 +1,6 @@
 # 会话音量到顶后的 APO 增益与播放设备选择
 
-**当前进度（2026-12-01，本机 .100）**　分支为 `codex/apo-device-gain-plan`。C2-44 已定位到 Release APO DLL 含嵌入式 manifest 的包级缺陷，并以 `/MANIFEST:NO` 修复；本机已安装的旧组件为 `1.0.1.0`，因此将修复包版本推进到 `1.0.2.0`，确保测试时能明确升级。Win10/Win11 候选通过 `InfVerif /w`、`InfVerif /h /v`、`Inf2Cat`，Debug/Release CTest 各 22/22，Release CLI `self-test` 通过。当前未部署修复包。恢复管理器仍等待既有 Realtek 事务确认；确认并回读恢复前，本轮不改设备/注册表/证书或音频服务。声学相对测量仍待 APO 正常加载后用本机内置麦克风重做；绝对 SPL 仍需校准声级计。生产签名等待发行身份与 Microsoft WHCP/HLK 渠道；`.14` 与 Win11 实机验收继续暂缓。详细证据见文末 C2-43 至 C2-45。
+**当前进度（2026-12-01，本机 .100）**　分支为 `codex/apo-device-gain-plan`。C2-44 已用 `/MANIFEST:NO` 修复 APO DLL 嵌入式 manifest 缺陷，C2-45 将修复包版本推进到 `1.0.2.0`。原恢复事务 `{9D00AC2E-E9A0-4CA6-A585-F98D362AA932}` 的管理员结果为“该恢复事务已完成；APO 软件组件和 Driver Store 包仍保留”；Realtek 产品组件仍为 `oem73.inf 1.0.1.0`，所以这不是完整卸载。随后 1.0.2 TEST_ONLY 安装预检在设备写入前拒绝了 1.0.1 组件：升级候选白名单遗漏了该版本。已修复分类器和 PnP 身份门禁，明确支持 1.0.1.0 与 1.0.0.0；Debug/Release 构建通过、CTest 各 22/22、Release CLI `self-test` 通过。尚未重签或安装新版管理器。当前 FxProperties 计数 181，与恢复前摘要快照的 180 不同；Composite EFX 顺序仍为 Realtek、Equalizer APO、产品 APO，须在设备写入前查明这一项差异。后续在 APO 正常加载后，用本机内置麦克风重做相对声学测量；绝对 SPL 仍需校准声级计。生产签名等待发行身份与 Microsoft WHCP/HLK 渠道；`.14` 与 Win11 实机验收继续暂缓。详细证据见文末 C2-43 至 C2-46。
 
 **2026-11-25 历史观察（当前状态见 C2-9）。** 当天 `.100` WASAPI 只读枚举共 18 个 Render 端点，唯一 `ACTIVE` 端点为默认 Realtek；NVIDIA 目标 `{61E5A091-0D73-4344-A6D0-C2B3EDAF485A}` 为 `NOTPRESENT`。15:40 后置设备基线确认 Realtek P17 `{A89D1151-AD5E-4B47-B21C-34B1FE5AF14D}` 仍为活动默认输出，旧 R6 CLSID `{743DBBC0-7F11-4AC0-9D8E-77841AC10A01}` 已从 Composite EFX 链清除；当时预检报 `EFFECT_CHAIN_UNVERIFIED`，因为 Equalizer APO 的 legacy EFX 与 Realtek OEM Composite EFX 同时存在，处理顺序尚未验证。仅恢复了 Composite 值到同一 HDAUDIO 父设备保存的 OEM 基线 `{A29EB043-6CE2-4ee2-B38C-F58719E0D88F}`；Equalizer APO 的 `{EC1CC9CE-…}` EFX、`{EACD2258-…}` PreMix 和其它 FxProperties 均保留。该端点随后因父设备重枚举换为 C2-9 记录的新 GUID；当天独立后置基线 `build-vs-verify/local-100-baseline-20261125-r2-post-cleanup.json` SHA-256 `8D7E1CCF791C75A767D0BE1F345ECFE0E439E442C1704D6088BBFD35D44FD547`，清理材料见 `build-vs-verify/local100-realtek-r6-cleanup-20261125/`。
 
@@ -1236,4 +1236,16 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 
 **验证。** `build_apo_component_package.ps1` 的 manifest 门禁、两套 INF 的 `InfVerif /w`、`InfVerif /h /v`、`Inf2Cat` 和包清单核验均通过，无错误或警告。版本常量变更后重新构建 CTest 目标，Debug 与 Release 各 **22/22** 通过；Release CLI `self-test` 通过。Win11 仍只完成静态验证。
 
-**当前门禁。** 修复包尚未用本机 TEST_ONLY 证书签名或安装。恢复管理器继续等待事务 `{9D00AC2E-E9A0-4CA6-A585-F98D362AA932}` 的用户确认；点击后还需核验事务结果及写前 FxProperties，才能安全安装 `1.0.2.0`。在这之前不恢复或卸载其它共享包，不清理测试证书。当前分支源码和计划文档已包含 1.0.2.0 变更，待通过回归后单独提交与推送。
+**当前门禁。** 事务 `{9D00AC2E-E9A0-4CA6-A585-F98D362AA932}` 已回报完成，但它保留 APO 软件组件和 Driver Store 包；Realtek 仍绑定 1.0.1.0。初次 1.0.2 TEST_ONLY 安装预检在写入前拒绝该版本。原因与修复、测试和新的安全门禁见 C2-46。在核对 FxProperties 从 180 到 181 的值级差异前，不发起新设备写入；不恢复/卸载其它共享包，也不清理测试证书。
+
+#### C2-46 `.100` 恢复回执核验与 1.0.1→1.0.2 升级预检修复（2026-12-01）
+
+**恢复事务结果。** 使用本分支 TEST_ONLY 管理器继续原事务 `{9D00AC2E-E9A0-4CA6-A585-F98D362AA932}`。管理员结果窗口明确显示“该恢复事务已完成；APO 软件组件和 Driver Store 包仍保留。”这证明该恢复日志已处于完成阶段，不代表产品卸载。回读 Realtek `{712BCB7A-9299-40E5-A8BC-CD6048F1AC57}` 仍为活动播放端点；Composite EFX 中 Realtek OEM、Equalizer APO、本产品 APO 的顺序仍在；Realtek 子组件仍绑定 `oem73.inf` 版本 `1.0.1.0`。因此旧 APO 仍在链中，尚未安装修复 DLL。
+
+**发现的预检缺陷。** 用当时已签名的 1.0.2 TEST_ONLY 包仅对 Realtek 端点 `{712BCB7A-9299-40E5-A8BC-CD6048F1AC57}` 发起安装。管理器在创建设备事务前显示“只读安装预检拒绝了请求；设备和注册表未修改。”源码对照发现：组件版本已升至 `1.0.2.0`，但旧包候选常量只列 `1.0.0.0`；本机已安装 `1.0.1.0` 遂落入未知/不匹配状态。NVIDIA Microsoft inbox 子组件和 Intel `oem26.inf` 都没有作为本次安装目标。
+
+**修复与回归。** 将已知旧版精确白名单扩为 `1.0.1.0`、`1.0.0.0`，分类器和 PnP Driver Store 身份门禁统一调用同一判定；其它版本和非本产品 provider 继续拒绝。预检测试遍历两种可升级版本，并保留未知版本及错误 provider 的负向用例。Debug 与 Release 全量构建通过；CTest Debug、Release 各 **22/22**；Release CLI `self-test` 通过。`graphify update .` 已完成。当前源码修复尚未重签进本地 TEST_ONLY 包，也尚未再次运行设备安装预检。
+
+**FxProperties 差异门禁。** 恢复前摘要快照 `D:\TEMP\mna-c2-42-before-restore.json` 的 C2-42 端点计数为 180；当前只读注册表枚举为 181。两次读数的产品引用与 Composite EFX 顺序一致，但摘要快照没有逐项值，因此还不能确定新增值名称、类型和值。后续先只读解析原恢复写前日志并与现场逐值比较；只要差异涉及日志目标值或存在第三方冲突，就停止，不重试写入、不手工改注册表。只有确认额外值与恢复操作无关，或通过事务化修复解释清楚后，才重新打包并安装 1.0.2。
+
+**后续顺序。** (1) 只读核对原恢复日志、当前 181 项 FxProperties 与写前快照差异；(2) 从已验证 Release 重新生成并签本机 TEST_ONLY 包，运行只针对 Realtek 的预检和升级，核对最终 INF、DLL 哈希及签名；(3) 在默认受保护音频策略下确认 AudioDG 加载 DLL、映射与 APO 回调活动，以及会话音量到 100% 后的增益/停止恢复；(4) 固定系统主音量、会话音量、扬声器和本机内置麦克风位置，按 `0 → +6 → 0 dB` 三轮采集并比较同一麦克风的相对 dBFS/频带电平。内置麦克风结果只代表相对声学证据，不报告校准 dB SPL；(5) 增益证据采完后按各安装事务逐项恢复端点链，检查 Realtek 与 Equalizer APO 顺序，按当前 Driver Store 使用者逐包卸载产品组件/扩展并清理 TEST_ONLY 信任，最后实播验收；(6) 生产签名仍需真实发行身份和 Microsoft WHCP/HLK 签名流程，不能由本地 TEST_ONLY 证书替代。`.14` 与 Win11 实机测试保持暂缓。

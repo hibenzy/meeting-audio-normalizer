@@ -16,8 +16,16 @@ inline constexpr wchar_t kSystemGainApoComponentHardwareId[] =
 inline constexpr wchar_t kSystemGainApoComponentInfName[] =
     L"MeetingAudioNormalizerSystemGainAPO.inf";
 inline constexpr wchar_t kSystemGainApoComponentDriverVersion[] = L"1.0.2.0";
-inline constexpr wchar_t kSystemGainApoPreviousComponentDriverVersion[] =
-    L"1.0.0.0";
+inline constexpr std::wstring_view
+    kSystemGainApoPreviousComponentDriverVersions[]{L"1.0.1.0", L"1.0.0.0"};
+inline constexpr bool IsKnownSystemGainApoPreviousComponentDriverVersion(
+    std::wstring_view version) noexcept {
+    for (const std::wstring_view previousVersion :
+            kSystemGainApoPreviousComponentDriverVersions) {
+        if (version == previousVersion) return true;
+    }
+    return false;
+}
 inline constexpr wchar_t kSystemGainApoComponentProvider[] =
     L"Meeting Audio Normalizer";
 inline constexpr wchar_t kApoWin10MicrosoftInboxComponentInf[] =

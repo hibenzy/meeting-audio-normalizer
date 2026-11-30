@@ -701,8 +701,8 @@ ApoComponentPreflightResult ClassifyApoEndpointComponentSnapshot(
     }
     if (!component.publishedInfPath.empty() && component.started &&
         SameText(component.driverProvider, kSystemGainApoComponentProvider) &&
-        SameText(component.driverVersion,
-            kSystemGainApoPreviousComponentDriverVersion)) {
+        IsKnownSystemGainApoPreviousComponentDriverVersion(
+            component.driverVersion)) {
         result.status = ApoComponentPreflightStatus::PriorPackageUpdateCandidate;
         result.reason = L"The exact APO child has the previous product package version; installation must verify its signed Driver Store identity before updating this device instance.";
         return result;

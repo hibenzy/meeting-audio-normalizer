@@ -919,9 +919,9 @@ bool ObserveComponents(std::wstring_view parentInstanceId, std::uint32_t osBuild
     const bool expectedProductVersion = SameName(
         commonComponent->driverVersion,
         kSystemGainApoComponentDriverVersion);
-    const bool expectedPreviousProductVersion = SameName(
-        commonComponent->driverVersion,
-        kSystemGainApoPreviousComponentDriverVersion) &&
+    const bool expectedPreviousProductVersion =
+        IsKnownSystemGainApoPreviousComponentDriverVersion(
+            commonComponent->driverVersion) &&
         SameName(commonComponent->driverProvider,
             kSystemGainApoComponentProvider);
     if (!commonComponent->present || !commonComponent->parentMatchesEndpointPath ||
