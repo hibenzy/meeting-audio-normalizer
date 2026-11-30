@@ -1153,3 +1153,11 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 **现场与发布边界。** 本轮只读审计没有触碰端点、驱动包、注册表、证书、音频服务或其他设备。Realtek、Equalizer APO 与产品 APO 的安装继续保留，供计划中的声压测量使用。声压校准器材是否已具备、正式发行/EV 身份和 Hardware Dev Center 提交条件是否已具备，仍待确认；没有用数字遥测代替声压结论，也没有用 TEST_ONLY 包代替生产签名。最终恢复、逐包卸载、精确清理测试信任及卸载后播放验收仍未开始。
 
 **下一步门禁。** (1) 在 2026-12-18 决策点之前保留当前安装；如有合适的校准声级计与匹配耳模拟器/校准器，先执行 C2-30 定义的 `0 → +6 → 0 dB` 三轮 LAeq 实测；(2) 并行取得发行 Authenticode/EV 与 Hardware Dev Center/HLK 条件，分别完成程序签名和 Microsoft 受信任 APO 包签名；(3) 到恢复窗口后，先再读当前 FxProperties 与目标写前日志，确认它们仍匹配，再按实际恢复事务 GUID 处理；若预检或快照冲突，停止而不强行覆盖；(4) 分包核对并卸载本产品扩展和组件包，再按精确指纹移除 TEST_ONLY 信任；(5) 完成设备枚举/必要重启后，实播验证 Realtek 与 Equalizer APO，并记录完整基线差异。若测量设备或生产签名条件在决策点仍缺失，分别记录未完成原因，不把它们标为通过；`.14` 与 Win11 设备测试仍排在 `.100` 收尾之后。
+
+#### C2-37 `.100` APO 保留安装的当前设备与驱动基线（2026-11-30）
+
+**只读基线。** 使用 Release `meeting_audio_device_baseline.exe` 生成匿名快照 `build-vs-apo-closeout-20261130/local100-baseline-20261130.json`，大小 34,630 字节，SHA-256 `74D1CB7E057CC62B7910E064D1291D50710C21ABC11BED7234960CA7C6A272AB`。系统为 Windows 10 x64 build 19044。端点 `{712BCB7A-9299-40E5-A8BC-CD6048F1AC57}` 仍是活动的默认播放及通信端点，Realtek 父设备 `oem74.inf` Started，48 kHz / 32-bit float / 立体声；`AudioEndpointBuilder` 与 `Audiosrv` 均在运行。FxProperties 共 180 项，状态 `PRODUCT_APO_REFERENCE_FOUND`，产品引用一次；Composite EFX 顺序为 Realtek OEM `{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}` → Equalizer APO `{EC1CC9CE-FAED-4822-828A-82A81A6F018F}` → 本产品 `{5942E524-E2ED-4EAB-A5B7-9B2587240838}`。本产品 SoftwareComponent `oem73.inf` 版本 1.0.1.0 状态 `READY/Started`。
+
+**待卸载对象基线。** Driver Store 中仍有本产品扩展包 `oem20.inf`（`audiodeviceextension.inf`，版本 1.0.0.0）、组件包 `oem73.inf`（1.0.1.0）、旧组件包 `oem67.inf` 与 `oem26.inf`（均为 1.0.0.0）。旧包的实际使用者须在卸载当日重新枚举；本次只确认包仍在 Driver Store，没有卸载任何一包。精确指纹 `19B10D644AB89D1A57DE9AB607CB08E2E740874C` 的 TEST_ONLY 证书仍存在于 `CurrentUser\My`、`LocalMachine\Root` 与 `LocalMachine\TrustedPublisher`，到期日为 2026-12-23；本次没有清理信任。
+
+**结论。** 本快照证明安装仍适合按原方案保留并进行声压测量，同时提供卸载前最新可比较基线；它不证明实际声压、生产签名、所有音频模式的处理效果或安装卸载完整性。后续恢复前再次读取端点和事务日志，并与本快照及写前日志核对；遇到设备、效果链或包所有者变化时，先重建基线再继续。
