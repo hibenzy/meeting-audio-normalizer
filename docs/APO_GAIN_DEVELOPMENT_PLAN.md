@@ -1187,3 +1187,9 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 **本机证书库检查。** 精确指纹 `19B10D644AB89D1A57DE9AB607CB08E2E740874C` 的 Meeting Audio Normalizer APO Local Test 证书仍在 `CurrentUser\My`、`LocalMachine\Root`、`LocalMachine\TrustedPublisher`；只有 CurrentUser\My 副本持有私钥。检查 `CurrentUser\My` 与 `LocalMachine\My` 后，没有发现当前有效且带私钥、含 Code Signing EKU 的发行证书。本机证书检查无法排除硬件令牌或远程签名服务，也不能证明 Partner Center/HLK 账户状态；这些资源仍须另行确认。没有清理证书。
 
 **本轮边界。** 基线采集和证书检查均为只读，未改动端点、包、注册表、证书或服务。当前产品安装仍保留供计划中的声压测量；声压器材状态没有通过本轮检查得到确认。正式签名、声压、全量恢复/卸载和卸载后播放仍未完成，`.14` 与 Win11 实机继续暂缓。
+
+#### C2-41 `.100` 恢复事务只读重审（2026-11-30）
+
+**日志审计。** 以提升权限运行仓库 journal loader 的只读审计副本，成功读取 `C:\ProgramData\MeetingAudioNormalizerApoTransactions`：14 个事务日志有效，0 个无效。当前 Realtek 恢复日志 `{9D00AC2E-E9A0-4CA6-A585-F98D362AA932}` 关联安装事务 `{5A871756-7FE8-4B0C-A2BA-68CDFAB2FA8D}`，状态仍为 `RestorePending`、revision 1；唯一操作为 `Planned`，`IntentDurable=0`、`Applied=0`、`Conflict=0`，写前 FxProperties 快照有 180 个值。关联安装端点日志仍是 `AppliedPendingValidation`，Realtek PnP 配置事务 `{D40EC609-7E87-4D62-9071-F6260737D78D}` 目标仅为 Realtek，三项操作均已应用。由此确认此前 GUI 选择“否”后恢复仍未进入系统写入阶段。
+
+**执行边界。** 审计结果写入忽略目录 `build-vs-apo-closeout-20261130/local100-journal-audit-elevated-20261130.txt`。本次只读了受保护日志，没有继续/恢复事务，也没有改动端点、驱动、注册表、证书或音频服务。声压测量完成之前继续保留安装；真正恢复前仍需重读日志和 FxProperties，并使用当时有效的事务状态做预检。
