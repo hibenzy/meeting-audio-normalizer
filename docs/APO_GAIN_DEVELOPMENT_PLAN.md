@@ -1161,3 +1161,11 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 **待卸载对象基线。** Driver Store 中仍有本产品扩展包 `oem20.inf`（`audiodeviceextension.inf`，版本 1.0.0.0）、组件包 `oem73.inf`（1.0.1.0）、旧组件包 `oem67.inf` 与 `oem26.inf`（均为 1.0.0.0）。旧包的实际使用者须在卸载当日重新枚举；本次只确认包仍在 Driver Store，没有卸载任何一包。精确指纹 `19B10D644AB89D1A57DE9AB607CB08E2E740874C` 的 TEST_ONLY 证书仍存在于 `CurrentUser\My`、`LocalMachine\Root` 与 `LocalMachine\TrustedPublisher`，到期日为 2026-12-23；本次没有清理信任。
 
 **结论。** 本快照证明安装仍适合按原方案保留并进行声压测量，同时提供卸载前最新可比较基线；它不证明实际声压、生产签名、所有音频模式的处理效果或安装卸载完整性。后续恢复前再次读取端点和事务日志，并与本快照及写前日志核对；遇到设备、效果链或包所有者变化时，先重建基线再继续。
+
+#### C2-38 `.100` 扩展包实际绑定范围与未纳入事务的 Intel 组件（2026-11-30）
+
+**实际绑定核对。** `pnputil /enum-devices /drivers` 显示产品扩展 `oem20.inf` 同时安装在 Realtek HDAUDIO `{10EC:0298, SUBSYS 10280774}` 和 Intel Display Audio HDAUDIO `{8086:280B, SUBSYS 80860101}` 上；它们各自的原厂基础包分别是 Realtek `oem74.inf` 与 Intel `oem16.inf`。`Get-PnpDeviceProperty DEVPKEY_Device_Parent` 进一步确认产品组件 `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-47F580A7E729}#SYSTEMGAINAPO&5&D0A51B8&0` 由 `oem73.inf` 绑定到 Realtek 父设备；另一个同产品组件实例 `...#SYSTEMGAINAPO&5&30A581E7&0` 由 `oem26.inf` 绑定到 Intel 父设备。两组件状态均为 Started/OK。`oem67.inf` 当前未发现 `Win32_PnPSignedDriver` 设备绑定，但仍在 Driver Store。扫描所有 Render FxProperties 的文本/多字符串值，本产品 CLSID 只在已记录的 Realtek端点 Composite EFX 值中发现；Intel HDMI 当前没有活动端点快照。
+
+**事务覆盖缺口。** `C:\Windows\INF\setupapi.dev.log` 记录 2026-11-27 07:23 对 `oem20.inf` 执行过 `pnputil /add-driver C:\Windows\INF\oem20.inf /install`，其后 SetupAPI 将扩展节点应用到 Intel HDAUDIO 父设备。当前有效 PnP provision journals 的目标父设备只有 Realtek 与 NVIDIA，没有 Intel 父设备的本产品写前记录；因此 Intel 的 `oem26.inf` 子组件属于本机产品遗留状态，但现存日志不能证明它的初始状态，也不能由 Realtek 的端点恢复事务代替处理。该设备没有活动 HDMI 端点及相应 FxProperties 运行快照，故不推断其 APO 当前正在处理音频。
+
+**卸载约束。** 保留 Realtek `oem74.inf`、Intel `oem16.inf` 和 Microsoft `c_swcomponent.inf`。在最终清理前重新枚举两台父设备、各自的产品 SoftwareComponent 子设备、所有 Render 端点与 FxProperties、扩展/组件 INF 与 CAT 哈希及所有包使用者；先确认 Intel 子组件只属于本产品，再单独移除该产品组件及扩展绑定。不得用 `pnputil /add-driver ... /install` 这种会作用于所有匹配设备的包级安装来验证单个选择端点，也不能把 Realtek 的端点日志当作 Intel 的原始基线；遇到状态或写前值不符时停止并保存证据。当前 Realtek 安装继续保留供声压测量，本轮没有执行任何设备或驱动包改动。
