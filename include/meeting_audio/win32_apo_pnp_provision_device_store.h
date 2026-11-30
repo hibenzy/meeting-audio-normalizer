@@ -39,6 +39,13 @@ bool MatchesApoComponentInfProfile(
     const std::filesystem::path& componentInfPath,
     std::uint32_t osBuild);
 
+// Compares trusted component INF contents after DriverVer is removed. The only
+// accepted profile difference is the empty Windows 11 exclusion section used
+// by the Windows 10 SoftwareComponent package.
+bool AreApoComponentInfContentsCompatibleForUpgrade(
+    std::string_view installedInfWithoutDriverVer,
+    std::string_view targetInfWithoutDriverVer);
+
 bool AreApoPnpProvisionEndpointFxSnapshotsReady(
     std::span<const ApoEndpointFxSnapshot> endpointSnapshots,
     bool existingComponentReady,

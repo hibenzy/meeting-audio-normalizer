@@ -232,7 +232,8 @@ bool IsTrustedCompatiblePackage(const std::filesystem::path& candidateInf,
         IsNotNewerDriverVersion(candidateVersion, expectedVersion) &&
         ReadInfWithoutDriverVer(candidateInf, &candidateInfContent) &&
         ReadInfWithoutDriverVer(expectedInf, &expectedInfContent) &&
-        candidateInfContent == expectedInfContent;
+        detail::AreApoComponentInfContentsCompatibleForUpgrade(
+            candidateInfContent, expectedInfContent);
 }
 
 bool SameTarget(const ApoPnpProvisionTarget& left,
@@ -1409,6 +1410,122 @@ bool MatchesApoComponentInfProfile(
     }
     return SameName(componentClass, L"SoftwareComponent") &&
         SameName(classGuid, L"{5c4c3332-344d-483c-8739-259e934c9cc8}");
+}
+
+bool AreApoComponentInfContentsCompatibleForUpgrade(
+    std::string_view installedInfWithoutDriverVer,
+    std::string_view targetInfWithoutDriverVer) {
+    constexpr std::string_view win10Model =
+        "NTamd64.10.0...19041";
+    constexpr std::string_view win11Model =
+        "NTamd64.10.0...22000";
+    constexpr std::string_view win11ExclusionSection =
+        "[ApoComponents.NTamd64.10.0...22000]";
+
+    const auto trim = [](std::string_view value) {
+        while (!value.empty() && std::isspace(
+                   static_cast<unsigned char>(value.front())) != 0) {
+            value.remove_prefix(1);
+        }
+        while (!value.empty() && std::isspace(
+                   static_cast<unsigned char>(value.back())) != 0) {
+            value.remove_suffix(1);
+        }
+        return value;
+    };
+    const auto equalsAsciiInsensitive = [](std::string_view left,
+            std::string_view right) {
+        if (left.size() != right.size()) return false;
+        for (std::size_t index = 0; index < left.size(); ++index) {
+            const auto leftCharacter = static_cast<unsigned char>(left[index]);
+            const auto rightCharacter = static_cast<unsigned char>(right[index]);
+            if (std::tolower(leftCharacter) != std::tolower(rightCharacter)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const auto normalize = [&](std::string_view contents,
+            std::string* normalized) {
+        if (normalized == nullptr) return false;
+        normalized->clear();
+        bool inManufacturer = false;
+        bool inWin11Exclusion = false;
+        std::size_t manufacturerWin11ModelCount = 0;
+        std::size_t win11ExclusionSectionCount = 0;
+        std::size_t start = 0;
+        while (start < contents.size()) {
+            const std::size_t newline = contents.find('\n', start);
+            const std::size_t end = newline == std::string_view::npos
+                ? contents.size() : newline;
+            std::string_view line = contents.substr(start, end - start);
+            if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+            const std::string_view trimmed = trim(line);
+            start = newline == std::string_view::npos
+                ? contents.size() : newline + 1;
+
+            if (trimmed.empty() || trimmed.front() == ';') continue;
+            if (trimmed.front() == '[' && trimmed.back() == ']') {
+                inWin11Exclusion = false;
+                if (equalsAsciiInsensitive(trimmed, win11ExclusionSection)) {
+                    if (++win11ExclusionSectionCount != 1) return false;
+                    inWin11Exclusion = true;
+                    inManufacturer = false;
+                    continue;
+                }
+                inManufacturer = equalsAsciiInsensitive(
+                    trimmed, "[Manufacturer]");
+                normalized->append(line);
+                normalized->push_back('\n');
+                continue;
+            }
+            if (inWin11Exclusion) {
+                // A non-comment directive in this section changes install
+                // behavior, so it cannot be treated as an inert profile guard.
+                return false;
+            }
+            if (inManufacturer &&
+                line.find(win11Model) != std::string_view::npos) {
+                const std::size_t equals = trimmed.find('=');
+                if (equals == std::string_view::npos) return false;
+                const std::string_view manufacturer =
+                    trim(trimmed.substr(0, equals));
+                std::string_view models = trim(trimmed.substr(equals + 1));
+                const std::size_t firstComma = models.find(',');
+                if (firstComma == std::string_view::npos) return false;
+                const std::string_view baseSection =
+                    trim(models.substr(0, firstComma));
+                models.remove_prefix(firstComma + 1);
+                const std::size_t secondComma = models.find(',');
+                if (secondComma == std::string_view::npos) return false;
+                const std::string_view firstModel =
+                    trim(models.substr(0, secondComma));
+                const std::string_view secondModel =
+                    trim(models.substr(secondComma + 1));
+                if (!equalsAsciiInsensitive(baseSection, "ApoComponents") ||
+                    !equalsAsciiInsensitive(firstModel, win10Model) ||
+                    !equalsAsciiInsensitive(secondModel, win11Model) ||
+                    ++manufacturerWin11ModelCount != 1) {
+                    return false;
+                }
+                normalized->append(manufacturer);
+                normalized->append(" = ApoComponents,");
+                normalized->append(win10Model);
+                normalized->push_back('\n');
+                continue;
+            }
+            normalized->append(line);
+            normalized->push_back('\n');
+        }
+
+        return manufacturerWin11ModelCount == win11ExclusionSectionCount;
+    };
+
+    std::string normalizedInstalled;
+    std::string normalizedTarget;
+    return normalize(installedInfWithoutDriverVer, &normalizedInstalled) &&
+        normalize(targetInfWithoutDriverVer, &normalizedTarget) &&
+        normalizedInstalled == normalizedTarget;
 }
 
 bool AreApoPnpProvisionEndpointFxSnapshotsReady(

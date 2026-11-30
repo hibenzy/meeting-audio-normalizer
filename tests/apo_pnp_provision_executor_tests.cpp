@@ -728,6 +728,58 @@ bool TestPnpProvisionRequiresCleanEndpointEffectChains() {
         "empty endpoint effect-chain set is not accepted");
 }
 
+bool TestCompatibleWin10ComponentInfUpgradeProfile() {
+    const std::string previousInf =
+        "[Version]\n"
+        "Class=SoftwareComponent\n"
+        "[Manufacturer]\n"
+        "%MfgName% = ApoComponents,NTamd64.10.0...19041\n"
+        "[ApoComponents.NTamd64.10.0...19041]\n"
+        "%Apo.ComponentDesc% = ApoComponent_Install,SWC\\VEN_MAN&CID_SYSTEM_GAIN_APO\n"
+        "[ApoComponent_Install]\n"
+        "CopyFiles = Apo_CopyFiles\n";
+    const std::string targetInfWithWin11Guard =
+        "[Version]\n"
+        "Class=SoftwareComponent\n"
+        "[Manufacturer]\n"
+        "%MfgName% = ApoComponents,NTamd64.10.0...19041,NTamd64.10.0...22000\n"
+        "; Win10 SoftwareComponent must not match Win11.\n"
+        "[ApoComponents.NTamd64.10.0...22000]\n"
+        "; Intentionally empty to exclude this package on Windows 11 and later.\n"
+        "[ApoComponents.NTamd64.10.0...19041]\n"
+        "%Apo.ComponentDesc% = ApoComponent_Install,SWC\\VEN_MAN&CID_SYSTEM_GAIN_APO\n"
+        "[ApoComponent_Install]\n"
+        "CopyFiles = Apo_CopyFiles\n";
+    if (!Expect(detail::AreApoComponentInfContentsCompatibleForUpgrade(
+                previousInf, targetInfWithWin11Guard),
+            "an empty Win11 exclusion section is compatible with the prior Win10 INF")) {
+        return false;
+    }
+
+    std::string targetInfWithInstallChange = targetInfWithWin11Guard;
+    const auto installDirective = targetInfWithInstallChange.find(
+        "CopyFiles = Apo_CopyFiles");
+    targetInfWithInstallChange.replace(installDirective,
+        std::string("CopyFiles = Apo_CopyFiles").size(),
+        "CopyFiles = UnexpectedFiles");
+    if (!Expect(!detail::AreApoComponentInfContentsCompatibleForUpgrade(
+                previousInf, targetInfWithInstallChange),
+            "other INF installation changes remain incompatible")) {
+        return false;
+    }
+
+    std::string targetInfWithNonemptyWin11Section = targetInfWithWin11Guard;
+    const auto emptySection = targetInfWithNonemptyWin11Section.find(
+        "[ApoComponents.NTamd64.10.0...22000]\n");
+    const std::string emptySectionHeader =
+        "[ApoComponents.NTamd64.10.0...22000]\n";
+    targetInfWithNonemptyWin11Section.insert(
+        emptySection + emptySectionHeader.size(), "CopyFiles = UnexpectedFiles\n");
+    return Expect(!detail::AreApoComponentInfContentsCompatibleForUpgrade(
+            previousInf, targetInfWithNonemptyWin11Section),
+        "a nonempty Win11 exclusion section must not be ignored as a profile guard");
+}
+
 bool TestDriverStoreDirectoryNameIncludesInfExtension() {
     if (!Expect(IsApoDriverStoreDirectoryNameForInf(
             L"audiodeviceextension.inf_amd64_f98eb7d64d6059ce",
@@ -788,6 +840,7 @@ int main(int argc, char* argv[]) {
         TestInitialPreflightRejectsUnsignedPackage() &&
         TestComponentInfProfileMustMatchOsBuild() &&
         TestPnpProvisionRequiresCleanEndpointEffectChains() &&
+        TestCompatibleWin10ComponentInfUpgradeProfile() &&
         TestDriverStoreDirectoryNameIncludesInfExtension();
     if (passed) std::cout << "All APO PnP provisioning executor tests passed.\n";
     return passed ? 0 : 1;
