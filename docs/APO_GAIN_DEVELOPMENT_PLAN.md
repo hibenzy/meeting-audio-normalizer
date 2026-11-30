@@ -1217,3 +1217,13 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 **签名身份。** 重新检查 `CurrentUser\\My` 与 `LocalMachine\\My`。唯一持有私钥且标注“代码签名”的证书是 Meeting Audio Normalizer APO Local Test，指纹 `19B10D644AB89D1A57DE9AB607CB08E2E740874C`，有效期至 2026-12-23；它是 TEST_ONLY 证书，不是生产发行身份。未发现其它本机生产签名私钥；本地检查不能排除未连接的硬件令牌或远程签名服务，也不证明 Hardware Dev Center/HLK 账户资格。本机生产签名与微软返回的受信任驱动包因此仍 **WAITING_FOR_RELEASE_IDENTITY_AND_SIGNING_CHANNEL**，不以重新生成自签证书替代。
 
 **当前门禁。** 恢复管理器仍等待现有事务 `{9D00AC2E-E9A0-4CA6-A585-F98D362AA932}` 的确认，端点链未恢复，以上四个产品包和三处测试证书副本均未清理。完成恢复前不得删除任何包；恢复成功后按上述基线重算哈希、逐包卸载并重新枚举，再清理测试信任。Realtek `oem74.inf`、Intel `oem16.inf`、Equalizer APO 与 Microsoft `c_swcomponent.inf` 必须保留。
+
+#### C2-44 受保护 AudioDG APO 加载失败的包级缺陷修复（2026-12-01）
+
+**已确认缺陷。** 对照微软[APO 实现与受保护环境说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/implementing-audio-processing-objects)，检查本分支 Release APO DLL 的 RT_MANIFEST 资源。修复前的 `MeetingAudioNormalizerSystemGainAPO.dll` 确实嵌入了 `asInvoker` manifest；微软文档明确指出嵌入式 manifest 会触发受保护 APO 环境禁用的 API，可能造成 AudioDG 不加载 APO。与 C2-42 记录的“测试音播放期间 AudioDG 没有该 DLL、控制映射打不开、APO 保持 0 dB”相吻合。这是确定的二进制缺陷和最强根因，但仍需在更新包实际安装后用 AudioDG 加载、APO 回调及增益完成运行时确认；不得把静态修复写成实机验收通过。
+
+**修复。** `meeting_audio_system_apo` 的 MSVC 链接增加 `/MANIFEST:NO`，仅作用于 APO DLL，不改变 GUI、CLI、管理器的 manifest。组件包构建脚本现在调用 x64 Windows SDK `mt.exe` 检查 RT_MANIFEST：检测到资源或无法确认资源缺失都会中止打包，避免回归。Release APO 已重新生成；`mt.exe -inputresource:<DLL>;#2` 返回 `c101008c`（DLL 不含资源区域），确认嵌入资源缺失。候选目录为 `build-vs-verify/apo-component-packages/20261201-032153/`；Win10 与 Win11 包内 DLL SHA-256 均为 `160A5B187DAD183BCA6B3C32CE97310087BDE1818ECD8B9BBD1A22005A30624C`。两者仍是 `UnsignedCandidate`，不代表签名或 AudioDG 兼容已验收。
+
+**自动化与静态包验证。** 更新后的 Release APO 目标和 Debug/Release APO 测试目标均构建通过；Debug、Release CTest 各 **22/22** 通过，Release CLI `self-test` 通过。新的 Win10 `SoftwareComponent` 与 Win11 `AudioProcessingObject` 候选包均通过 `InfVerif /w`、`InfVerif /h /v` 和 `Inf2Cat`，无错误、无警告；包脚本中的无 manifest 门禁已在两套包生成中执行通过。
+
+**尚未进行的实机步骤。** 安装/恢复管理器 PID 2860 当前仍显示“Meeting Audio Normalizer APO 恢复”并等待事务 `{9D00AC2E-E9A0-4CA6-A585-F98D362AA932}` 的确认。该提升权限窗口不接收桌面自动化输入，故本轮没有继续恢复、没有安装更新 DLL、没有写设备或注册表，也没有卸载任何驱动包或证书。下一步须先在管理器窗口完成该既有事务并核验 Realtek 写前 FxProperties 基线；随后重新生成并本机 TEST_ONLY 签名 Win10 包，在默认受保护音频策略下安装/验证 AudioDG DLL、APO 初始化与处理回调、映射连接和会话到顶后的目标增益；若加载失败，先保留事件和事务证据定位，不改用全局安全策略绕过。APO 实机通过后再按 C2-43 顺序完成内置麦克风相对电平取证、完整卸载恢复、Equalizer APO 与默认播放验收。声学绝对 SPL 仍需校准声级计；生产签名仍等待发行身份及 Microsoft WHCP/HLK 渠道。`.14` 和 Win11 真机均未纳入本轮。

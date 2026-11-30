@@ -154,6 +154,11 @@ target_link_libraries(meeting_audio_system_apo PRIVATE
     uuid
 )
 
+if(MSVC)
+    # Windows protected AudioDG cannot load an APO DLL with an embedded manifest.
+    target_link_options(meeting_audio_system_apo PRIVATE /MANIFEST:NO)
+endif()
+
 set_target_properties(meeting_audio_system_apo PROPERTIES
     OUTPUT_NAME "MeetingAudioNormalizerSystemGainAPO"
 )

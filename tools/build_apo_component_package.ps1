@@ -2,7 +2,8 @@ param(
     [string]$BuildRoot = (Join-Path $PSScriptRoot '..\build-vs'),
     [string]$OutputRoot = '',
     [string]$InfVerifPath = '',
-    [string]$Inf2CatPath = ''
+    [string]$Inf2CatPath = '',
+    [string]$ManifestToolPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,9 +23,16 @@ if ([string]::IsNullOrWhiteSpace($Inf2CatPath)) {
         Sort-Object FullName -Descending | Select-Object -First 1
     if ($null -ne $inf2Cat) { $Inf2CatPath = $inf2Cat.FullName }
 }
+if ([string]::IsNullOrWhiteSpace($ManifestToolPath)) {
+    $manifestTool = Get-ChildItem -LiteralPath (Join-Path $kitsRoot 'bin') -Filter mt.exe -File -Recurse -ErrorAction SilentlyContinue |
+        Where-Object { $_.Directory.Name -eq 'x64' } |
+        Sort-Object FullName -Descending | Select-Object -First 1
+    if ($null -ne $manifestTool) { $ManifestToolPath = $manifestTool.FullName }
+}
 if (-not (Test-Path -LiteralPath $InfVerifPath -PathType Leaf) -or
-    -not (Test-Path -LiteralPath $Inf2CatPath -PathType Leaf)) {
-    throw "WDK InfVerif.exe and Inf2Cat.exe are required under '$kitsRoot'. No package output was created."
+    -not (Test-Path -LiteralPath $Inf2CatPath -PathType Leaf) -or
+    -not (Test-Path -LiteralPath $ManifestToolPath -PathType Leaf)) {
+    throw "WDK InfVerif.exe, Inf2Cat.exe, and x64 mt.exe are required under '$kitsRoot'. No package output was created."
 }
 
 $cmake = (Get-Command cmake.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
@@ -43,6 +51,15 @@ $null = & $cmake --build $buildRootFull --config Release --target meeting_audio_
 if ($LASTEXITCODE -ne 0) { throw 'Building meeting_audio_system_apo failed.' }
 $apoDll = Join-Path $buildRootFull 'Release\MeetingAudioNormalizerSystemGainAPO.dll'
 if (-not (Test-Path -LiteralPath $apoDll -PathType Leaf)) { throw "APO DLL was not produced: $apoDll" }
+$manifestOutput = @(& $ManifestToolPath "-inputresource:$apoDll;#2" '-out:NUL' 2>&1 |
+    ForEach-Object { [string]$_ })
+$manifestExitCode = $LASTEXITCODE
+if ($manifestExitCode -eq 0) {
+    throw 'The APO DLL contains an embedded RT_MANIFEST resource. Protected AudioDG must not load this binary.'
+}
+if (($manifestOutput -join "`n") -notmatch '(?i)c101008c') {
+    throw "Unable to verify that the APO DLL has no embedded manifest (mt.exe exit code $manifestExitCode):`n$($manifestOutput -join "`n")"
+}
 
 if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
     $OutputRoot = Join-Path $buildRootFull ('apo-component-packages\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
