@@ -1143,3 +1143,13 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 **现场边界与剩余门禁。** 本轮没有修改端点 FxProperties、PnP 包、注册表、证书或音频服务，没有启动安装/恢复事务，也没有操作 `.14`。代码分类回归通过；GUI 对真实模糊/无效效果链的交互验收 **NOT_RUN**，因为不应为制造异常而改写本机正在使用的效果链。现有本机安装继续保留，等待至 2026-12-18 的声压设备决策点。真实声压 **WAITING_FOR_CALIBRATED_HARDWARE**；商业/EV 身份、HLK/Hardware Dev Center 提交和微软返回的受信任包 **WAITING_FOR_RELEASE_IDENTITY_AND_SIGNING_CHANNEL**；最终恢复、共享驱动包逐一卸载、TEST_ONLY 信任清理和卸载后实际播放 **NOT_RUN**。若正式签名资源在恢复门禁前仍未到位，可交付的软件状态仍须标为测试签名/未签名；不得将其表述为已生产发布。
 
 **下一阶段顺序。** (1) 若校准设备可用，在保留当前安装时按已定义的三轮 `0 → +6 → 0 dB` 方案采集 LAeq；若 12 月 18 日前仍不可用，记录为未测并按期准备恢复；(2) 收到正式发行/EV 与 Hardware Dev Center 资源后，单独完成 EXE Authenticode 与 APO WHCP/HLK 提交并复核签名包，否则保留未签名边界；(3) 到本机恢复窗口后，使用对应事务写前日志，逐阶段恢复 Realtek 与 Equalizer APO 的原效果链并检查回读；(4) 重新枚举当天 Driver Store，按精确 INF、版本、哈希和所有者逐个卸载本产品扩展/组件包，保留 Realtek 厂商包及 Microsoft inbox 包；(5) 仅按确切指纹清除 TEST_ONLY 证书和信任副本；(6) 重启或重枚举后确认默认 Realtek 可播放、Equalizer APO 生效，记录所有包、证书和策略复原结果；(7) `.100` 收尾通过后再恢复 `.14`，Win11 仍需真实设备单独验收。
+
+#### C2-36 `.100` GUI 取消与受保护事务日志交叉核验（2026-11-30）
+
+**取消操作复核。** 用户在新版 GUI 对恢复事务 `{9D00AC2E-E9A0-4CA6-A585-F98D362AA932}` 选择“否”。本次 GUI 回执 `{AC9A72D4-CA13-4986-8598-256BAC073909}.mnar` 记录退出码 4、端点状态 `Cancelled`、没有恢复事务 GUID；端点 FxProperties SHA-256 仍为 `F62E58306676C675E77889B806F53D2A9D779AE0B8F89EF90FC4E5946F770BCE`，与 C2-34 记录的安装快照相同。GUI 的取消反馈与端点回读一致，没有因本次取消改变效果链。
+
+**受保护日志只读审计。** 使用仓库现有 journal loader 对 `C:\ProgramData\MeetingAudioNormalizerApoTransactions` 中的 14 个 `.apo-journal` 文件进行只读解析，14 个均通过结构与校验，0 个无效。恢复日志 `{9D00AC2E-E9A0-4CA6-A585-F98D362AA932}` 关联安装事务 `{5A871756-7FE8-4B0C-A2BA-68CDFAB2FA8D}`，状态为 `RestorePending`；其 1 项操作仍是 `Planned`，`IntentDurable`、`Applied` 和 `Conflict` 均为 0。代码契约要求对应写入意图先成功持久化，调用方才可修改系统状态（`include/meeting_audio/apo_install_journal.h`）；因此这次被取消的继续请求没有进入端点写入阶段。其余历史安装与全局日志仍保留，本轮未删除、恢复或改写任何日志。
+
+**现场与发布边界。** 本轮只读审计没有触碰端点、驱动包、注册表、证书、音频服务或其他设备。Realtek、Equalizer APO 与产品 APO 的安装继续保留，供计划中的声压测量使用。声压校准器材是否已具备、正式发行/EV 身份和 Hardware Dev Center 提交条件是否已具备，仍待确认；没有用数字遥测代替声压结论，也没有用 TEST_ONLY 包代替生产签名。最终恢复、逐包卸载、精确清理测试信任及卸载后播放验收仍未开始。
+
+**下一步门禁。** (1) 在 2026-12-18 决策点之前保留当前安装；如有合适的校准声级计与匹配耳模拟器/校准器，先执行 C2-30 定义的 `0 → +6 → 0 dB` 三轮 LAeq 实测；(2) 并行取得发行 Authenticode/EV 与 Hardware Dev Center/HLK 条件，分别完成程序签名和 Microsoft 受信任 APO 包签名；(3) 到恢复窗口后，先再读当前 FxProperties 与目标写前日志，确认它们仍匹配，再按实际恢复事务 GUID 处理；若预检或快照冲突，停止而不强行覆盖；(4) 分包核对并卸载本产品扩展和组件包，再按精确指纹移除 TEST_ONLY 信任；(5) 完成设备枚举/必要重启后，实播验证 Realtek 与 Equalizer APO，并记录完整基线差异。若测量设备或生产签名条件在决策点仍缺失，分别记录未完成原因，不把它们标为通过；`.14` 与 Win11 设备测试仍排在 `.100` 收尾之后。
