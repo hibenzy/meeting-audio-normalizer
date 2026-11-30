@@ -1179,3 +1179,11 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 **当前代码回归。** 使用 Visual Studio 18 2026 x64 的 `build-vs-verify`：Debug 和 Release 构建均通过；Debug CTest **22/22**、Release CTest **22/22**；Release `meeting_normalizer.exe self-test` 通过。当前代码与工具脚本没有发现 C2-38 SetupAPI 日志所记 `pnputil /add-driver ... /install` 命令的调用点，日志没有记录该命令的启动者，故不归因于 GUI 管理器。本次未修改源码、端点、驱动包、注册表、证书或音频服务。
 
 **验收边界。** 本记录提高了当前源码及自动化设备定向门禁的可信度，但未运行签名候选包，也未观察实际 SetupAPI 对所选端点和非目标 Intel 设备的安装结果。正式包安装仍须在清理旧 TEST_ONLY 状态后验证目标绑定；如发现 Intel 被新安装意外关联，需停止并修复包/安装范围后重新构建、验证及签名。声压测量、生产签名、完整恢复/卸载与播放验收仍未完成，`.14` 和 Win11 实机继续暂缓。
+
+#### C2-40 `.100` 最新基线与本机发行证书检查（2026-11-30）
+
+**当前基线复核。** 使用 Release `meeting_audio_device_baseline.exe` 再次生成只读匿名快照 `build-vs-verify/local100-followup-20261130-201859.json`，大小 34,630 字节，SHA-256 `74D1CB7E057CC62B7910E064D1291D50710C21ABC11BED7234960CA7C6A272AB`，与 C2-37 快照逐字节一致。这说明本次源码测试没有造成可见的音频设备基线变化；该结果仍是安装后的状态，不能代替恢复写前快照。
+
+**本机证书库检查。** 精确指纹 `19B10D644AB89D1A57DE9AB607CB08E2E740874C` 的 Meeting Audio Normalizer APO Local Test 证书仍在 `CurrentUser\My`、`LocalMachine\Root`、`LocalMachine\TrustedPublisher`；只有 CurrentUser\My 副本持有私钥。检查 `CurrentUser\My` 与 `LocalMachine\My` 后，没有发现当前有效且带私钥、含 Code Signing EKU 的发行证书。本机证书检查无法排除硬件令牌或远程签名服务，也不能证明 Partner Center/HLK 账户状态；这些资源仍须另行确认。没有清理证书。
+
+**本轮边界。** 基线采集和证书检查均为只读，未改动端点、包、注册表、证书或服务。当前产品安装仍保留供计划中的声压测量；声压器材状态没有通过本轮检查得到确认。正式签名、声压、全量恢复/卸载和卸载后播放仍未完成，`.14` 与 Win11 实机继续暂缓。
