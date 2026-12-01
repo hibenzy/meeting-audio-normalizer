@@ -14,6 +14,7 @@ enum class ApoInstallManagerAction {
     MigrateClassicGlobalEndpoint,
     ReapplySelectedEndpoint,
     ResumeTransaction,
+    RemoveProductReference,
     RestoreSelectedEndpoints,
     ResumeRestoreTransaction,
 };

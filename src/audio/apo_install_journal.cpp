@@ -1194,6 +1194,102 @@ bool BuildApoInstallRestoreJournal(const ApoInstallJournal& installation,
     return true;
 }
 
+bool BuildApoProductReferenceRemovalJournalForEndpoint(
+    const ApoInstallJournalDeviceSnapshot& current,
+    std::wstring relatedTransactionId,
+    std::wstring removalTransactionId,
+    ApoInstallJournal* removalJournal,
+    std::wstring* errorMessage) {
+    if (errorMessage != nullptr) errorMessage->clear();
+    if (removalJournal == nullptr ||
+        !ValidString(relatedTransactionId, false) ||
+        !ValidString(removalTransactionId, false) ||
+        !ValidSnapshot(current.endpointFx) ||
+        !HasValidEndpointGuidIdentity(current.endpointFx) ||
+        !ValidString(current.endpointInstanceId, false) ||
+        !ValidString(current.parentInstanceId, false) ||
+        !ValidString(current.componentInstanceId) ||
+        !ValidString(current.componentHardwareId) ||
+        !ValidString(current.publishedInfPath) ||
+        !ValidString(current.driverVersion) || current.osBuild < 19041) {
+        SetError(errorMessage, L"产品 APO 引用清理事务的端点身份或事务参数无效");
+        return false;
+    }
+
+    ApoEndpointFxSnapshot cleanedEndpointFx;
+    if (!RemoveApoProductReferencesFromEndpointFxSnapshot(
+            current.endpointFx, &cleanedEndpointFx, errorMessage)) {
+        return false;
+    }
+    const auto restorePlan = PlanApoEndpointFxRestore(
+        cleanedEndpointFx, current.endpointFx, current.endpointFx);
+    if (restorePlan.status != ApoEndpointFxRestorePlanStatus::Ready) {
+        SetError(errorMessage, restorePlan.reason);
+        return false;
+    }
+
+    ApoInstallJournal removal;
+    removal.transactionId = std::move(removalTransactionId);
+    removal.relatedTransactionId = std::move(relatedTransactionId);
+    removal.phase = ApoInstallJournalPhase::RestorePending;
+    removal.endpointId = current.endpointFx.endpointId;
+    removal.endpointGuid = current.endpointFx.endpointGuid;
+    removal.endpointInstanceId = current.endpointInstanceId;
+    removal.parentInstanceId = current.parentInstanceId;
+    removal.osBuild = current.osBuild;
+    removal.componentInstanceId = current.componentInstanceId;
+    removal.componentHardwareId = current.componentHardwareId;
+    removal.publishedInfPath = current.publishedInfPath;
+    removal.driverVersion = current.driverVersion;
+    removal.originalFx = current.endpointFx;
+
+    for (const auto& valueRestore : restorePlan.values) {
+        ApoInstallJournalOperation operation;
+        operation.valueName = valueRestore.name;
+        operation.expectedKeyExists = true;
+        operation.expectedCurrent = valueRestore.expectedCurrent;
+        operation.desiredKeyExists = true;
+        if (valueRestore.restoreTo.has_value()) {
+            operation.kind = ApoInstallJournalOperationKind::SetFxValue;
+            operation.desiredValue = valueRestore.restoreTo;
+        } else {
+            operation.kind = ApoInstallJournalOperationKind::DeleteFxValue;
+        }
+        removal.operations.push_back(std::move(operation));
+    }
+
+    if (restorePlan.removeKeyIfEmpty) {
+        auto finalValues = current.endpointFx.values;
+        for (const auto& valueRestore : restorePlan.values) {
+            const auto found = std::find_if(finalValues.begin(), finalValues.end(),
+                [&valueRestore](const ApoFxRegistryValue& value) {
+                    return SameName(value.name, valueRestore.name);
+                });
+            if (valueRestore.restoreTo.has_value()) {
+                if (found == finalValues.end()) {
+                    finalValues.push_back(*valueRestore.restoreTo);
+                } else {
+                    *found = *valueRestore.restoreTo;
+                }
+            } else if (found != finalValues.end()) {
+                finalValues.erase(found);
+            }
+        }
+        if (finalValues.empty()) {
+            ApoInstallJournalOperation operation;
+            operation.kind =
+                ApoInstallJournalOperationKind::RemoveFxPropertiesKeyIfEmpty;
+            operation.expectedKeyExists = true;
+            operation.desiredKeyExists = false;
+            removal.operations.push_back(std::move(operation));
+        }
+    }
+
+    if (!ValidateApoInstallJournal(removal, errorMessage)) return false;
+    *removalJournal = std::move(removal);
+    return true;
+}
+
 bool BeginApoInstallJournalOperation(ApoInstallJournal* journal,
     std::size_t operationIndex, const ApoInstallJournalDeviceSnapshot& current,
     std::wstring* errorMessage) {

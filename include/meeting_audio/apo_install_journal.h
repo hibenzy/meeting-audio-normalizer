@@ -146,6 +146,17 @@ bool BuildApoInstallRestoreJournal(const ApoInstallJournal& installation,
     ApoInstallJournal* restoreJournal,
     std::wstring* errorMessage = nullptr);
 
+// Creates a write-ahead endpoint restore journal that removes only known
+// product APO CLSIDs from EFX, preserving the current values for every other
+// APO and effect slot. The related transaction identifies the product install
+// history that motivated this explicit cleanup.
+bool BuildApoProductReferenceRemovalJournalForEndpoint(
+    const ApoInstallJournalDeviceSnapshot& current,
+    std::wstring relatedTransactionId,
+    std::wstring removalTransactionId,
+    ApoInstallJournal* removalJournal,
+    std::wstring* errorMessage = nullptr);
+
 // Records write-ahead progress in memory. The caller must durably save after
 // Begin and before touching the registry, then save again after Complete.
 bool BeginApoInstallJournalOperation(ApoInstallJournal* journal,

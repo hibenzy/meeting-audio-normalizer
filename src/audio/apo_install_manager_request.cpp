@@ -177,6 +177,20 @@ bool ParseApoInstallManagerRequest(
             SetError(errorMessage, L"--resume 参数必须是带大括号的父事务 GUID");
             return false;
         }
+    } else if (SameName(arguments.front(), L"--remove-product-reference")) {
+        if (arguments.size() != 2) {
+            SetError(errorMessage,
+                L"--remove-product-reference 只接受一个播放端点 GUID");
+            return false;
+        }
+        parsed.action = ApoInstallManagerAction::RemoveProductReference;
+        if (!ParseCanonicalGuid(arguments[1],
+                &parsed.endpointGuids.emplace_back())) {
+            parsed.endpointGuids.clear();
+            SetError(errorMessage,
+                L"--remove-product-reference 参数必须是带大括号的端点 GUID");
+            return false;
+        }
     } else if (SameName(arguments.front(), L"--restore")) {
         if (arguments.size() < 2 || arguments.size() > 129) {
             SetError(errorMessage, L"--restore 需要 1 到 128 个播放端点 GUID");
@@ -210,7 +224,7 @@ bool ParseApoInstallManagerRequest(
         }
     } else {
         SetError(errorMessage,
-            L"只支持 --install、--migrate-global、--reapply、--install-global、--resume、--restore 或 --resume-restore 请求，可附加 --result-id {request-guid}");
+            L"只支持 --install、--migrate-global、--reapply、--install-global、--resume、--remove-product-reference、--restore 或 --resume-restore 请求，可附加 --result-id {request-guid}");
         return false;
     }
 

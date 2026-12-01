@@ -152,6 +152,15 @@ bool CanPreserveExistingApoComponentizedEfxReference(
 bool CanPreserveExistingApoClassicGlobalEfxReference(
     const ApoEndpointFxSnapshot& snapshot);
 
+// Removes only this product's known APO CLSIDs from endpoint EFX values.
+// Other endpoint APOs, non-endpoint slots, and all unrelated FxProperties are
+// preserved byte-for-byte. The caller must journal and apply the returned
+// snapshot separately.
+bool RemoveApoProductReferencesFromEndpointFxSnapshot(
+    const ApoEndpointFxSnapshot& current,
+    ApoEndpointFxSnapshot* withoutProductReferences,
+    std::wstring* errorMessage = nullptr);
+
 // Extracts the EFX CLSID list used for append in chain order. Composite EFX
 // takes precedence when both legacy and composite values are present.
 bool ExtractApoEndpointEfxChain(const ApoEndpointFxSnapshot& snapshot,

@@ -160,6 +160,25 @@ int main() {
             request.endpointGuids.empty(),
         "resume requests accept exactly one transaction GUID");
 
+    const std::vector<std::wstring_view> removeProductReferenceArguments{
+        L"--remove-product-reference",
+        L"{01234567-89ab-cdef-0123-456789abcdef}"};
+    failures += !Expect(ParseApoInstallManagerRequest(
+            removeProductReferenceArguments, &request, &error) &&
+            request.action == ApoInstallManagerAction::RemoveProductReference &&
+            request.endpointGuids.size() == 1 &&
+            request.endpointGuids.front() ==
+                L"{01234567-89AB-CDEF-0123-456789ABCDEF}" &&
+            request.transactionId.empty(),
+        "product reference cleanup accepts one canonical endpoint GUID");
+
+    const std::vector<std::wstring_view> extraProductReferenceArguments{
+        L"--remove-product-reference",
+        L"{01234567-89AB-CDEF-0123-456789ABCDEF}", L"extra"};
+    failures += !Expect(!ParseApoInstallManagerRequest(
+            extraProductReferenceArguments, &request, &error),
+        "product reference cleanup rejects extra arguments");
+
     const std::vector<std::wstring_view> restoreArguments{
         L"--restore", L"{01234567-89ab-cdef-0123-456789abcdef}"};
     failures += !Expect(ParseApoInstallManagerRequest(

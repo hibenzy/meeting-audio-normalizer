@@ -1293,3 +1293,13 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 再次对默认 Realtek `{712BCB7A-9299-40E5-A8BC-CD6048F1AC57}` 执行 `--install` 后，管理器通过只读预检并显示确认安装/关联 APO 的窗口；提示目标只有 Realtek，会创建一个父设备事务，并可能重新安装音频驱动。当前调用会话为 `23882`，管理器进程 PID `16708` 仍运行。窗口提到前台后，CUA 点击“是(Y)”仍未被提升权限窗口接收；确认页保持不变。当前没有观察到安装结果，不能继续声学测试。
 
 **恢复条件。** 当前确认框需要在本机选择“是(Y)”后，才能继续查看本次事务、PnP 和 AudioDG 结果；不需要复制窗口原文。操作成功后再核对 SetupAPI 选中的版本、组件绑定、FxProperties 与结果回执。随后先验证 GUI 补偿解锁及 `+6 dB` 处理，再进行内置麦克风相对 dBFS 测量；完成后恢复设备链并清理产品包与本地测试信任。若窗口再次取消，保持基线并记录退出码，不将其作为安装或回归通过。
+
+#### C2-52 `.100` 事务化移除遗留产品 EFX 引用（2026-12-02）
+
+**恢复结果独立核验。** 用户报告在恢复提示中选择“是”，但无法复制结果原文。使用管理员只读快照 `D:\TEMP\mna_c2_57_admin_snapshot.json`（`2026-12-01T16:09:55Z`，`is_admin=true`，采集错误 0）核验：Realtek `{712BCB7A-9299-40E5-A8BC-CD6048F1AC57}` 的 `FxProperties` 仍有 181 项，Composite EFX 仍含 Realtek OEM APO `{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}` 与本产品组件 APO `{5942E524-E2ED-4EAB-A5B7-9B2587240838}`；Equalizer APO `{EC1CC9CE-FAED-4822-828A-82A81A6F018F}` 仍位于独立槽位 `{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7`。快照所复制的四个结果回执最新仍是 2026-11-30，未发现本次“是”操作的新回执。因此只记录了用户所见结果，未把它当作效果链已恢复的证据。该快照同时确认 TEST_ONLY 产品组件包 `oem93.inf 1.0.2.0` 仍绑定；旧组件 `oem26.inf 1.0.0.0` 也仍在 Driver Store，不能开始证书/包清理。
+
+**事务化修复。** 新增只接受一个播放端点 GUID 的 `--remove-product-reference` 管理器请求。管理器要求受保护事务目录和该端点关联的既有安装日志，重新读取当前 `FxProperties` 后，创建独立的 `RestorePending` 写前日志，再调用现有逐项恢复执行器。快照变换只移除本产品已知的 ClassicGlobal、组件化及旧 R6 CLSID，且只允许这些引用位于端点 EFX 槽；保留 Realtek、Equalizer APO、其它厂商效果、非 EFX 属性和原有顺序。值类型/格式异常、非 EFX 槽出现产品引用、写前状态变化或日志冲突均失败关闭。该步骤不触碰 Driver Store、PnP 组件、COM 全局注册、测试证书或 Protected Audio 策略；这些仍须分别核验后处理。
+
+**自动验证。** 为请求解析、正常移除与保留其它 EFX 成员、ClassicGlobal 单值清理、非端点槽拒绝增加回归覆盖。Visual Studio 18 2026 x64 Debug 与 Release 均构建成功；Debug / Release CTest 各 **22/22**，Release CLI `self-test` 通过；`git diff --check` 与 `graphify update .` 完成。本机尚未运行新清理事务；当前效果链、PnP、证书和音频服务未因本次代码工作改变。
+
+**现场后续与限制。** 下一步用新 Release 管理器对上述 Realtek GUID 执行一次精确清理，核验新事务回执、日志每个写入步骤及效果链回读；只有确认产品 CLSID 从所有当前端点 EFX 中消失，才逐个复核并卸载本产品组件/扩展包和精确指纹测试证书，最后验证 Realtek 默认播放与 Equalizer APO。此前 AudioDG ETW 未加载本产品 APO DLL，探针也未建立共享映射；因此内置麦克风的测试音前后 dBFS 差异目前不能归因于 APO，增益测量须等回调确实活动后再做，否则应记录为 INCONCLUSIVE。生产签名仍等待真实发行身份及 Microsoft WHCP/HLK 通道；`.14` 和 Win11 实机仍暂缓。

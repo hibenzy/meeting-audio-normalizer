@@ -671,6 +671,132 @@ bool CanPreserveExistingApoClassicGlobalEfxReference(
             }) == 1;
 }
 
+bool RemoveApoProductReferencesFromEndpointFxSnapshot(
+    const ApoEndpointFxSnapshot& current,
+    ApoEndpointFxSnapshot* withoutProductReferences,
+    std::wstring* errorMessage) {
+    if (errorMessage != nullptr) errorMessage->clear();
+    if (withoutProductReferences == nullptr ||
+        !HasValidEndpointIdentity(current) || !HasUniqueFxValueNames(current)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = L"端点 FxProperties 身份或值名称无效，不能生成产品引用清理快照。";
+        }
+        return false;
+    }
+
+    const std::vector<std::wstring> productClsids = {
+        UpperInvariant(ClsidString(CLSID_SystemGainApo)),
+        UpperInvariant(ClsidString(CLSID_SystemGainApoComponentized)),
+        UpperInvariant(kLegacyR6SystemGainApoClsid),
+    };
+    const auto isProductClsid = [&productClsids](const std::wstring& clsid) {
+        const std::wstring normalized = UpperInvariant(clsid);
+        return std::find(productClsids.begin(), productClsids.end(), normalized) !=
+            productClsids.end();
+    };
+
+    std::size_t productReferences = 0;
+    std::size_t endpointProductReferences = 0;
+    for (const auto& value : current.values) {
+        if (!IsRelevantValueName(value.name)) continue;
+        std::vector<std::wstring> clsids;
+        if (!ParseRelevantValue(value, &clsids)) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"播放效果属性格式无效，不能安全清理产品 APO 引用。";
+            }
+            return false;
+        }
+        for (const auto& clsid : clsids) {
+            if (!isProductClsid(clsid)) continue;
+            ++productReferences;
+            if (IsEndpointEffectValueName(value.name)) {
+                ++endpointProductReferences;
+            }
+        }
+    }
+    if (productReferences == 0) {
+        if (errorMessage != nullptr) {
+            *errorMessage = L"所选端点没有可清理的本产品 APO 引用。";
+        }
+        return false;
+    }
+    if (productReferences != endpointProductReferences) {
+        if (errorMessage != nullptr) {
+            *errorMessage = L"本产品 APO 还出现在非端点 EFX 槽位；本清理操作不会改写该效果路径。";
+        }
+        return false;
+    }
+
+    ApoEndpointFxSnapshot cleaned = current;
+    auto valueIt = cleaned.values.begin();
+    while (valueIt != cleaned.values.end()) {
+        if (!IsEndpointEffectValueName(valueIt->name)) {
+            ++valueIt;
+            continue;
+        }
+
+        std::vector<std::wstring> clsids;
+        if (!ParseRelevantValue(*valueIt, &clsids)) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"端点 EFX 值格式无效，未生成清理计划。";
+            }
+            return false;
+        }
+        const std::size_t originalCount = clsids.size();
+        clsids.erase(std::remove_if(clsids.begin(), clsids.end(), isProductClsid),
+            clsids.end());
+        if (clsids.size() == originalCount) {
+            ++valueIt;
+            continue;
+        }
+        if (clsids.empty()) {
+            valueIt = cleaned.values.erase(valueIt);
+            continue;
+        }
+
+        std::wstring encoded;
+        if (valueIt->type == REG_SZ) {
+            if (clsids.size() != 1) {
+                if (errorMessage != nullptr) {
+                    *errorMessage = L"单字符串 EFX 值包含多个 CLSID，拒绝改写。";
+                }
+                return false;
+            }
+            encoded = clsids.front();
+            encoded.push_back(L'\0');
+        } else if (valueIt->type == REG_MULTI_SZ) {
+            for (const auto& clsid : clsids) {
+                encoded.append(clsid);
+                encoded.push_back(L'\0');
+            }
+            encoded.push_back(L'\0');
+        } else {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"端点 EFX 值类型不受支持，拒绝改写。";
+            }
+            return false;
+        }
+        valueIt->data.resize(encoded.size() * sizeof(wchar_t));
+        std::memcpy(valueIt->data.data(), encoded.data(), valueIt->data.size());
+        ++valueIt;
+    }
+
+    for (const auto& value : cleaned.values) {
+        if (!IsRelevantValueName(value.name)) continue;
+        std::vector<std::wstring> clsids;
+        if (!ParseRelevantValue(value, &clsids) ||
+            std::any_of(clsids.begin(), clsids.end(), isProductClsid)) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"清理快照仍含本产品 APO 引用或无效效果值。";
+            }
+            return false;
+        }
+    }
+
+    *withoutProductReferences = std::move(cleaned);
+    return true;
+}
+
 bool ExtractApoEndpointEfxChain(const ApoEndpointFxSnapshot& snapshot,
     std::vector<std::wstring>* clsids) {
     if (clsids == nullptr || !snapshot.keyExists ||

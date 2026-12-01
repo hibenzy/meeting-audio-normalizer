@@ -526,6 +526,98 @@ int RunTests() {
         ValidateApoInstallJournal(migrationRestore, &error),
         "the migration journal can restore the exact pre-migration ClassicGlobal EFX value");
 
+    constexpr wchar_t kComponentizedProductApo[] =
+        L"{5942E524-E2ED-4EAB-A5B7-9B2587240838}";
+    constexpr wchar_t kClassicGlobalProductApo[] =
+        L"{7BFB47E5-40C2-4798-9DB5-A8CAB8BD746B}";
+    constexpr wchar_t kEqualizerApo[] =
+        L"{EC1CC9CE-FAED-4822-828A-82A81A6F018F}";
+    auto cleanupCurrentFx = installFx;
+    cleanupCurrentFx.values.clear();
+    const auto productAndOtherEfX = MakeMultiStringListValue(
+        meeting_audio::kCompositeEfxEndpointEffectValueName,
+        {kFirstExistingEfx, kComponentizedProductApo, kSecondExistingEfx});
+    const auto equalizerLegacyFx = MakeStringRegistryValue(
+        meeting_audio::kLegacyEfxEndpointEffectValueName, kEqualizerApo);
+    const auto unrelatedCleanupValue = MakeValue(
+        L"{22222222-3333-4444-5555-666666666666},0", {0x11, 0x22, 0x33});
+    cleanupCurrentFx.values = {
+        productAndOtherEfX, equalizerLegacyFx, unrelatedCleanupValue};
+    ApoInstallJournal cleanupJournal;
+    const bool cleanupBuilt =
+        meeting_audio::BuildApoProductReferenceRemovalJournalForEndpoint(
+            MakeDeviceSnapshot(cleanupCurrentFx),
+            L"{ABACABAF-1111-2222-3333-444444444444}",
+            L"{ABACABB1-1111-2222-3333-444444444444}",
+            &cleanupJournal, &error);
+    const auto productAndOtherEfXExpected = MakeMultiStringListValue(
+        meeting_audio::kCompositeEfxEndpointEffectValueName,
+        {kFirstExistingEfx, kComponentizedProductApo, kSecondExistingEfx});
+    const auto productAndOtherEfXCleaned = MakeMultiStringListValue(
+        meeting_audio::kCompositeEfxEndpointEffectValueName,
+        {kFirstExistingEfx, kSecondExistingEfx});
+    failures += !Expect(cleanupBuilt &&
+        cleanupJournal.phase == ApoInstallJournalPhase::RestorePending &&
+        cleanupJournal.relatedTransactionId ==
+            L"{ABACABAF-1111-2222-3333-444444444444}" &&
+        cleanupJournal.originalFx.values.size() == cleanupCurrentFx.values.size() &&
+        cleanupJournal.operations.size() == 1 &&
+        cleanupJournal.operations.front().kind ==
+            meeting_audio::ApoInstallJournalOperationKind::SetFxValue &&
+        cleanupJournal.operations.front().valueName ==
+            meeting_audio::kCompositeEfxEndpointEffectValueName &&
+        SameValue(cleanupJournal.operations.front().expectedCurrent,
+            productAndOtherEfXExpected) &&
+        SameValue(cleanupJournal.operations.front().desiredValue,
+            productAndOtherEfXCleaned) &&
+        SameValue(FindValue(cleanupJournal.originalFx,
+            meeting_audio::kLegacyEfxEndpointEffectValueName), equalizerLegacyFx) &&
+        SameValue(FindValue(cleanupJournal.originalFx,
+            unrelatedCleanupValue.name), unrelatedCleanupValue) &&
+        ValidateApoInstallJournal(cleanupJournal, &error),
+        "product-reference cleanup journals only the product CLSID removal and preserves Equalizer APO and unrelated FxProperties");
+
+    auto legacyProductFx = installFx;
+    legacyProductFx.values.clear();
+    const auto legacyClassicGlobal = MakeStringRegistryValue(
+        meeting_audio::kLegacyEfxEndpointEffectValueName,
+        kClassicGlobalProductApo);
+    legacyProductFx.values.push_back(legacyClassicGlobal);
+    legacyProductFx.values.push_back(unrelatedCleanupValue);
+    ApoInstallJournal legacyProductRemoval;
+    const bool legacyProductRemovalBuilt =
+        meeting_audio::BuildApoProductReferenceRemovalJournalForEndpoint(
+            MakeDeviceSnapshot(legacyProductFx),
+            L"{ABACABAF-1111-2222-3333-444444444444}",
+            L"{ABACABB2-1111-2222-3333-444444444444}",
+            &legacyProductRemoval, &error);
+    failures += !Expect(legacyProductRemovalBuilt &&
+        legacyProductRemoval.operations.size() == 1 &&
+        legacyProductRemoval.operations.front().kind ==
+            meeting_audio::ApoInstallJournalOperationKind::DeleteFxValue &&
+        legacyProductRemoval.operations.front().valueName ==
+            meeting_audio::kLegacyEfxEndpointEffectValueName &&
+        SameValue(legacyProductRemoval.operations.front().expectedCurrent,
+            legacyClassicGlobal) &&
+        !legacyProductRemoval.operations.front().desiredValue.has_value() &&
+        SameValue(FindValue(legacyProductRemoval.originalFx,
+            unrelatedCleanupValue.name), unrelatedCleanupValue) &&
+        ValidateApoInstallJournal(legacyProductRemoval, &error),
+        "product-reference cleanup can remove a lone ClassicGlobal EFX value while preserving other endpoint values");
+
+    auto nonEndpointProductFx = cleanupCurrentFx;
+    const auto productInStreamFx = MakeStringRegistryValue(
+        L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},5",
+        kComponentizedProductApo);
+    nonEndpointProductFx.values.push_back(productInStreamFx);
+    ApoInstallJournal rejectedNonEndpointCleanup;
+    failures += !Expect(!meeting_audio::BuildApoProductReferenceRemovalJournalForEndpoint(
+            MakeDeviceSnapshot(nonEndpointProductFx),
+            L"{ABACABAF-1111-2222-3333-444444444444}",
+            L"{ABACABB3-1111-2222-3333-444444444444}",
+            &rejectedNonEndpointCleanup, &error),
+        "product-reference cleanup refuses to change a product CLSID in a non-endpoint effect slot");
+
     auto duplicateClassicGlobalFx = classicGlobalFx;
     duplicateClassicGlobalFx.values.push_back(MakeStringRegistryValue(
         L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7",

@@ -2531,6 +2531,91 @@ ManagerResult RunComponentRestoreRequestForEndpoint(
     return ExecuteRestoreJournal(restorePath, &restoreJournal);
 }
 
+ManagerResult RunProductReferenceRemovalRequestForEndpoint(
+    const std::wstring& endpointGuid) {
+    std::wstring error;
+    std::filesystem::path storageDirectory;
+    if (!GetExistingProtectedStorageDirectory(&storageDirectory, &error)) {
+        return {kExitBlocked,
+            L"没有可安全写入的受保护 APO 事务目录。\n\n" + error};
+    }
+
+    ApoInstallJournal relatedInstallation;
+    bool alreadyRestored = false;
+    bool noInstallationFound = false;
+    if (!FindCompletedInstallationForEndpoint(storageDirectory, endpointGuid,
+            &relatedInstallation, &alreadyRestored, &error,
+            &noInstallationFound) || noInstallationFound ||
+        relatedInstallation.transactionId.empty()) {
+        return {kExitBlocked,
+            L"无法找到与所选端点关联的产品安装事务；没有修改设备。\n\n" +
+                (error.empty() ? L"没有可用的安装日志。" : error)};
+    }
+    (void)alreadyRestored;
+
+    std::vector<AudioEndpointInfo> endpoints;
+    if (!EnumerateRequestedEndpoints(std::span<const std::wstring>(&endpointGuid, 1),
+            &endpoints, &error) || endpoints.size() != 1) {
+        return {kExitBlocked,
+            L"无法唯一定位所选的活动播放端点；没有修改设备。\n\n" + error};
+    }
+
+    Win32ApoInstallJournalDeviceStore deviceStore(endpoints.front().id);
+    ApoInstallJournalDeviceSnapshot current;
+    if (!deviceStore.Capture(&current, &error)) {
+        return {kExitBlocked,
+            L"无法取得稳定的端点 FxProperties 快照；没有修改设备。\n\n" + error};
+    }
+
+    std::wstring transactionId;
+    if (!CreateGuid(&transactionId)) {
+        return {kExitBlocked, L"无法创建产品引用清理事务 GUID；没有修改设备。"};
+    }
+    ApoInstallJournal removalJournal;
+    if (!BuildApoProductReferenceRemovalJournalForEndpoint(current,
+            relatedInstallation.transactionId, transactionId,
+            &removalJournal, &error)) {
+        return {kExitBlocked,
+            L"当前效果链无法通过产品引用清理预检；没有修改设备。\n\n" + error};
+    }
+
+    const std::wstring confirmation =
+        L"将为以下播放端点创建新的受保护恢复日志，并从端点 EFX 槽位移除本产品已知 CLSID：\n\n" +
+        endpoints.front().friendlyName + L"\n\n" +
+        L"Realtek、Equalizer APO、第三方 APO 及其他 FxProperties 值会按当前内容和顺序保留。" +
+        L"此步骤只清理端点引用；软件组件、Driver Store 包和测试证书会保留，供后续逐项核验。继续吗？";
+    if (!Confirm(confirmation, L"Meeting Audio Normalizer APO 产品引用清理")) {
+        return {kExitCancelled, L"用户取消了产品 APO 引用清理；没有修改设备。"};
+    }
+
+    const std::filesystem::path removalPath = storageDirectory /
+        (L"restore-" + removalJournal.transactionId + L".apo-journal");
+    std::error_code pathError;
+    if (std::filesystem::exists(removalPath, pathError) || pathError) {
+        return {kExitBlocked,
+            L"产品引用清理日志路径已存在或无法检查；没有修改设备。"};
+    }
+    if (!SaveApoInstallJournal(removalPath.wstring(), removalJournal, &error)) {
+        return {kExitBlocked,
+            L"无法先行保存产品引用清理写前日志；没有修改设备。\n\n" + error};
+    }
+
+    const auto result = ExecuteRestoreJournal(removalPath, &removalJournal);
+    return {result.exitCode,
+        L"产品 APO 引用清理事务：" + transactionId + L"\n\n" + result.message,
+        {}, result.recoveryTransactionIds};
+}
+
+ManagerResult RunProductReferenceRemovalRequest(
+    const ApoInstallManagerRequest& request) {
+    if (request.endpointGuids.size() != 1) {
+        return {kExitUsage,
+            L"产品 APO 引用清理请求必须包含一个播放端点 GUID。"};
+    }
+    return RunProductReferenceRemovalRequestForEndpoint(
+        request.endpointGuids.front());
+}
+
 ManagerResult RunRestoreRequestForEndpoint(
     const std::wstring& endpointGuid) {
     std::wstring error;
@@ -2686,6 +2771,9 @@ ManagerResult RunRequest(const ApoInstallManagerRequest& request) {
     if (request.action == ApoInstallManagerAction::ResumeTransaction) {
         return RunResumeRequest(request);
     }
+    if (request.action == ApoInstallManagerAction::RemoveProductReference) {
+        return RunProductReferenceRemovalRequest(request);
+    }
     if (request.action == ApoInstallManagerAction::RestoreSelectedEndpoints) {
         return RunRestoreRequest(request);
     }
@@ -2721,7 +2809,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     std::wstring error;
     if (!ParseApoInstallManagerRequest(arguments, &request, &error)) {
         MessageBoxW(nullptr,
-            (error + L"\n\n支持的请求：--install {endpoint-guid} [...]、--migrate-global {endpoint-guid}、--reapply {endpoint-guid}、--install-global {endpoint-guid} [--allow-unprotected-audio]、--resume {transaction-guid}、--restore {endpoint-guid} 或 --resume-restore {restore-guid}；GUI 可附加 --result-id {request-guid} --result-user-sid {user-sid}")
+            (error + L"\n\n支持的请求：--install {endpoint-guid} [...]、--migrate-global {endpoint-guid}、--reapply {endpoint-guid}、--install-global {endpoint-guid} [--allow-unprotected-audio]、--resume {transaction-guid}、--remove-product-reference {endpoint-guid}、--restore {endpoint-guid} 或 --resume-restore {restore-guid}；GUI 可附加 --result-id {request-guid} --result-user-sid {user-sid}")
                 .c_str(),
             L"APO 安装管理器请求无效",
             MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
