@@ -1303,3 +1303,15 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 **自动验证。** 为请求解析、正常移除与保留其它 EFX 成员、ClassicGlobal 单值清理、非端点槽拒绝增加回归覆盖。Visual Studio 18 2026 x64 Debug 与 Release 均构建成功；Debug / Release CTest 各 **22/22**，Release CLI `self-test` 通过；`git diff --check` 与 `graphify update .` 完成。本机尚未运行新清理事务；当前效果链、PnP、证书和音频服务未因本次代码工作改变。
 
 **现场后续与限制。** 下一步用新 Release 管理器对上述 Realtek GUID 执行一次精确清理，核验新事务回执、日志每个写入步骤及效果链回读；只有确认产品 CLSID 从所有当前端点 EFX 中消失，才逐个复核并卸载本产品组件/扩展包和精确指纹测试证书，最后验证 Realtek 默认播放与 Equalizer APO。此前 AudioDG ETW 未加载本产品 APO DLL，探针也未建立共享映射；因此内置麦克风的测试音前后 dBFS 差异目前不能归因于 APO，增益测量须等回调确实活动后再做，否则应记录为 INCONCLUSIVE。生产签名仍等待真实发行身份及 Microsoft WHCP/HLK 通道；`.14` 和 Win11 实机仍暂缓。
+
+#### C2-53 `.100` 产品引用完整清理与 Equalizer APO 当前链路复核（2026-12-02）
+
+**用户确认与端点恢复。** 用户确认继续产品引用清理。请求 `{BEA48A56-C010-4960-B0F5-89BD9E57CC34}` 的管理器回执文件为 `D:\TEMP\mna_c2_57_journals\receipts\{BEA48A56-C010-4960-B0F5-89BD9E57CC34}.mnar`，SHA-256 `574D0131ED743901C0C369CA61B61169E64467F5BB06E3DB166144D0460E541B`，退出码 0。回执说明原 FxProperties 已恢复；该操作只恢复端点效果链，产品组件和 Driver Store 包需要分别清理。
+
+**PnP 与测试信任清理。** 本轮确认并移除了本产品扩展/组件包 `oem20.inf`、`oem26.inf`、`oem67.inf`、`oem73.inf`、`oem93.inf`，未使用 `/force`；PnPUtil 逐包成功日志保存在 `D:\TEMP\mna_c2_58_remove_*.log`，组件删除记录在 `mna_c2_58_remove_stale_components.log`。三个精确软件组件设备实例均已 `pnputil /remove-device` 成功。之后按精确指纹 `19B10D644AB89D1A57DE9AB607CB08E2E740874C` 从 `LocalMachine\Root`、`LocalMachine\TrustedPublisher`、`CurrentUser\My` 移除 TEST_ONLY 证书；`mna_c2_58_remove_test_cert.log` 记录 `VerifiedAbsent=3`。Realtek 父驱动 `oem74.inf`、Intel/NVIDIA 厂商驱动及 Microsoft `c_swcomponent.inf` 保留。
+
+**清理后只读基线。** 新快照 `D:\TEMP\mna_c2_59_live_baseline.json` 于本机时间 `2026-12-02 01:54:04 +08:00` 生成，SHA-256 `1A3FBB1DCB970668B74298626CF5DB15C37A10BDF8A26AC99CB72A878A9ABA18`；Windows 10 x64 build `19044`，18 个播放端点、13 个录音端点，告警 0。默认播放仍是 Realtek「扬声器/听筒」，当前端点 `{D62D8B23-4605-4842-87D7-D44840227C60}` 活动，父驱动 `oem74.inf` 版本 `6.0.8816.1` 正常启动。该端点 EFX 快照有 180 项、3 个已引用效果；产品 APO 引用为 0，产品软件组件/驱动包均为 0。对当前可枚举的 Render FxProperties 键扫描未发现本产品 APO 或 Equalizer APO 的 CLSID 引用。三处 TEST_ONLY 证书存储精确指纹均缺失，AudioEndpointBuilder 与 Audiosrv 正在运行。旧端点 GUID `{712BCB7A-9299-40E5-A8BC-CD6048F1AC57}` 已因设备重枚举不再对应当前端点。
+
+**Equalizer APO 弹窗与共存结论。** 用户截图中的 Qt platform plugin 错误属于 DeviceSelector 启动环境问题，不是音频 APO 效果冲突；同组截图随后显示 DeviceSelector 已打开。注册表提示只说明 Equalizer APO 检测到其所需值不正确并已更正，提示本身没有列出具体值。只读核验显示 `DisableProtectedAudioDG=1`，且该值在这组截图之前已如此；其写入者和恢复基线仍未查明，本轮没有修改。选择器画面将 Realtek 勾选为“将安装 APO”，所以该截图只能证明待安装选择，不能证明 Equalizer APO 已绑定。当前新 Realtek FxProperties 中，`{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7` 指向 Realtek OEM APO `{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}`，未看到 Equalizer APO CLSID `{EC1CC9CE-FAED-4822-828A-82A81A6F018F}`。因此，现有证据不支持“两个程序已发生冲突”；但联合运行也尚未验收，因为本产品现已卸载，而 Equalizer APO 当前未绑定到重枚举后的 Realtek 端点。联合运行时仍需验证两者 EFX 顺序与实际 AudioDG 回调。
+
+**剩余验收与安全边界。** 本产品移除后不能在当前状态测量 APO 增益。本机内置麦克风之前只验证过采集可用和环境电平，未完成产品回调活动时的 `0 → +6 → 0 dB` 相对 dBFS 试验；也不能据此报告绝对声压 SPL。若继续测量，先通过 Equalizer APO DeviceSelector 恢复其在新 Realtek GUID 的绑定并确认系统策略来源，再签发临时本机 TEST_ONLY 包、安装经验证的新组件并确认 AudioDG 回调，之后测量，最后按事务恢复本产品引用、卸载产品包/临时证书并再次核验 Equalizer APO 播放。生产发行身份与 Microsoft WHCP/HLK 签名渠道仍未具备，正式签名包往返未完成。`.14` 与 Win11 实机均未操作。
