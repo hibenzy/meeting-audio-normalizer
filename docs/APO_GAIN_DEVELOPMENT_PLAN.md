@@ -1285,3 +1285,11 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 **独立现场快照。** 使用 Release 只读工具 `meeting_audio_device_baseline.exe` 生成匿名报告 `D:\TEMP\mna_c2_50_after_cancel.json`。SHA-256 为 `1687AB4B3588C1DE401B37F36D21094531F0F7E5B4574526937475F4D985A8CC`，Windows 10 x64 build `19044`，采集告警为 0。与 C2-49 等待确认快照逐项对比后，P11 Realtek 仍活动且为默认播放端点，FxProperties 仍为 181 项、状态 `PRODUCT_APO_REFERENCE_FOUND`、产品引用一次；父驱动仍为 `oem74.inf`，产品组件仍为 `oem73.inf` `1.0.1.0` 且 Started。C06 Realtek 内置麦克风仍活动并同时为默认录音和默认通信输入。未发现该次安装继续写入的证据；效果链和驱动包维持原状态。
 
 **当前执行状态。** 旧包令 Release GUI 的 APO 补偿保持锁定，因此没有开始 `0 → +6 → 0 dB` 声学采样。当前已验证麦克风采集可用和环境电平读取；尚无测试音下的相对 dBFS 增益证据、AudioDG 新 DLL 加载证据、完整卸载恢复或生产签名。若重新启动 1.0.2.0 安装，必须再次在该轮安装器确认框作出明确继续选择；之后仍须核对 PnP、FxProperties、SetupAPI 与事务日志，再进入增益测量和收尾。`.14` 与 Win11 实机仍暂缓。
+
+#### C2-51 `.100` 1.0.2 TEST_ONLY 预检重启与当前确认门禁（2026-12-01）
+
+在 C2-50 退出码 4 与设备基线未变化后，重新核对固定 r3 包：管理器 SHA-256 `C6DF0BC2CB98EC8AFA10ED073C6F45BCB01574F0C9513C34E61930C63EA5E8D2`；SignTool 对管理器、APO DLL、两份 CAT，以及组件 INF/DLL 和扩展 INF 的目录成员验证均通过。签名者仍为本机 Local Test 证书，时间戳为 None，包状态仍是 `LocalTestSigned`，不属于发行签名。
+
+再次对默认 Realtek `{712BCB7A-9299-40E5-A8BC-CD6048F1AC57}` 执行 `--install` 后，管理器通过只读预检并显示确认安装/关联 APO 的窗口；提示目标只有 Realtek，会创建一个父设备事务，并可能重新安装音频驱动。当前调用会话为 `23882`，管理器进程 PID `16708` 仍运行。窗口提到前台后，CUA 点击“是(Y)”仍未被提升权限窗口接收；确认页保持不变。当前没有观察到安装结果，不能继续声学测试。
+
+**恢复条件。** 当前确认框需要在本机选择“是(Y)”后，才能继续查看本次事务、PnP 和 AudioDG 结果；不需要复制窗口原文。操作成功后再核对 SetupAPI 选中的版本、组件绑定、FxProperties 与结果回执。随后先验证 GUI 补偿解锁及 `+6 dB` 处理，再进行内置麦克风相对 dBFS 测量；完成后恢复设备链并清理产品包与本地测试信任。若窗口再次取消，保持基线并记录退出码，不将其作为安装或回归通过。
