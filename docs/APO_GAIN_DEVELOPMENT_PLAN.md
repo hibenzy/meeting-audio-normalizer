@@ -1323,3 +1323,9 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 紧随界面检查后生成只读快照 `D:\TEMP\mna_c2_60_post_selector.json`，时间 `2026-12-02 02:02:10 +08:00`，SHA-256 与 C2-59 快照相同：`1A3FBB1DCB970668B74298626CF5DB15C37A10BDF8A26AC99CB72A878A9ABA18`。默认 Realtek 仍活动，FxProperties 180 项，产品 APO 引用为 0，`DisableProtectedAudioDG=1`，两个音频服务运行。没有观察到这次只读查看或未生效点按对系统造成状态变化。
 
 **当前门禁。** 实时 GUI 自动化无法改变该 DeviceSelector 勾选项，因此 Equalizer APO 尚未安装到当前重新枚举的 Realtek 端点，共存验收不能开始。要继续时需在 DeviceSelector 中手动勾选播放设备列表里的「扬声器/听筒 (Realtek Audio)」，再按“确定”；如程序提示重启，记录提示并在重启后重新采集设备基线。只有回读确认 Equalizer APO CLSID 已在当前端点效果链中，才重新安装本产品 TEST_ONLY 组件并验证 AudioDG 回调、增益和内置麦克风相对 dBFS。生产签名与校准 SPL 仍是独立未完成项。
+
+#### C2-55 `.100` Equalizer APO 设备绑定经重启核验（2026-12-02）
+
+用户报告 Equalizer APO DeviceSelector 提示需要重启并已完成重启。随后只读设备基线 `D:\TEMP\mna_c2_61_post_reboot.json` 于 `2026-12-02 02:11:13 +08:00` 生成，Windows build `19044`，告警 0；默认播放端点仍是 Realtek `{D62D8B23-4605-4842-87D7-D44840227C60}`，活动且父驱动 `oem74.inf` 正常。针对该端点实时读取 `FxProperties`，确认 `{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7 = {EC1CC9CE-FAED-4822-828A-82A81A6F018F}`；Equalizer APO `Child APOs` 下也出现与当前端点同 GUID 的子键。产品 APO 引用仍为 0，产品驱动包仍未安装。`DisableProtectedAudioDG=1`、AudioEndpointBuilder 与 Audiosrv 运行。
+
+**验收范围。** 标记为 **PASS：Equalizer APO 已在新 Realtek 端点登记并经重启后保留**。这证明设备级注册完成，不证明 APO DLL 已由 AudioDG 实际加载，也不证明本产品与 Equalizer APO 同时运行无冲突。下一步需用有效 TEST_ONLY 产品包在保留当前 Equalizer APO 引用的状态下执行 Realtek 预检/安装，核对 EFX 注册顺序、AudioDG 的两个 APO 加载/回调和会话顶格增益；之后才进行内置麦克风相对 dBFS 采集，并按事务卸载本产品，保留 Equalizer APO。正式签名仍等待发行身份与 Microsoft WHCP/HLK 渠道。
