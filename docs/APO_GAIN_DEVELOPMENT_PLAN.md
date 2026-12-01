@@ -1315,3 +1315,11 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 **Equalizer APO 弹窗与共存结论。** 用户截图中的 Qt platform plugin 错误属于 DeviceSelector 启动环境问题，不是音频 APO 效果冲突；同组截图随后显示 DeviceSelector 已打开。注册表提示只说明 Equalizer APO 检测到其所需值不正确并已更正，提示本身没有列出具体值。只读核验显示 `DisableProtectedAudioDG=1`，且该值在这组截图之前已如此；其写入者和恢复基线仍未查明，本轮没有修改。选择器画面将 Realtek 勾选为“将安装 APO”，所以该截图只能证明待安装选择，不能证明 Equalizer APO 已绑定。当前新 Realtek FxProperties 中，`{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7` 指向 Realtek OEM APO `{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}`，未看到 Equalizer APO CLSID `{EC1CC9CE-FAED-4822-828A-82A81A6F018F}`。因此，现有证据不支持“两个程序已发生冲突”；但联合运行也尚未验收，因为本产品现已卸载，而 Equalizer APO 当前未绑定到重枚举后的 Realtek 端点。联合运行时仍需验证两者 EFX 顺序与实际 AudioDG 回调。
 
 **剩余验收与安全边界。** 本产品移除后不能在当前状态测量 APO 增益。本机内置麦克风之前只验证过采集可用和环境电平，未完成产品回调活动时的 `0 → +6 → 0 dB` 相对 dBFS 试验；也不能据此报告绝对声压 SPL。若继续测量，先通过 Equalizer APO DeviceSelector 恢复其在新 Realtek GUID 的绑定并确认系统策略来源，再签发临时本机 TEST_ONLY 包、安装经验证的新组件并确认 AudioDG 回调，之后测量，最后按事务恢复本产品引用、卸载产品包/临时证书并再次核验 Equalizer APO 播放。生产发行身份与 Microsoft WHCP/HLK 签名渠道仍未具备，正式签名包往返未完成。`.14` 与 Win11 实机均未操作。
+
+#### C2-54 `.100` Equalizer APO 设备选择器实时状态与交互门禁（2026-12-02）
+
+通过 Windows Computer Use 从已安装路径打开 `C:\Program Files\EqualizerAPO\DeviceSelector.exe`。本次启动成功，实时窗口标题为 `Equalizer APO 1.4.2 Device Selector`，没有出现 Qt 插件错误或注册表修复弹窗。与用户先前截图不同，当前窗口的默认 Realtek 播放设备未勾选，状态为“可以安装 APO，默认设备”；“确定”按钮为禁用状态。按新鲜截图坐标点按一次并尝试 Tab 导航后，窗口状态和焦点均未改变；为避免盲目重复，停止输入，未执行 EAPO 安装，也未修改设备链。
+
+紧随界面检查后生成只读快照 `D:\TEMP\mna_c2_60_post_selector.json`，时间 `2026-12-02 02:02:10 +08:00`，SHA-256 与 C2-59 快照相同：`1A3FBB1DCB970668B74298626CF5DB15C37A10BDF8A26AC99CB72A878A9ABA18`。默认 Realtek 仍活动，FxProperties 180 项，产品 APO 引用为 0，`DisableProtectedAudioDG=1`，两个音频服务运行。没有观察到这次只读查看或未生效点按对系统造成状态变化。
+
+**当前门禁。** 实时 GUI 自动化无法改变该 DeviceSelector 勾选项，因此 Equalizer APO 尚未安装到当前重新枚举的 Realtek 端点，共存验收不能开始。要继续时需在 DeviceSelector 中手动勾选播放设备列表里的「扬声器/听筒 (Realtek Audio)」，再按“确定”；如程序提示重启，记录提示并在重启后重新采集设备基线。只有回读确认 Equalizer APO CLSID 已在当前端点效果链中，才重新安装本产品 TEST_ONLY 组件并验证 AudioDG 回调、增益和内置麦克风相对 dBFS。生产签名与校准 SPL 仍是独立未完成项。
