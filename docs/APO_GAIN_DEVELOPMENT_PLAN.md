@@ -1329,3 +1329,15 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 用户报告 Equalizer APO DeviceSelector 提示需要重启并已完成重启。随后只读设备基线 `D:\TEMP\mna_c2_61_post_reboot.json` 于 `2026-12-02 02:11:13 +08:00` 生成，Windows build `19044`，告警 0；默认播放端点仍是 Realtek `{D62D8B23-4605-4842-87D7-D44840227C60}`，活动且父驱动 `oem74.inf` 正常。针对该端点实时读取 `FxProperties`，确认 `{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7 = {EC1CC9CE-FAED-4822-828A-82A81A6F018F}`；Equalizer APO `Child APOs` 下也出现与当前端点同 GUID 的子键。产品 APO 引用仍为 0，产品驱动包仍未安装。`DisableProtectedAudioDG=1`、AudioEndpointBuilder 与 Audiosrv 运行。
 
 **验收范围。** 标记为 **PASS：Equalizer APO 已在新 Realtek 端点登记并经重启后保留**。这证明设备级注册完成，不证明 APO DLL 已由 AudioDG 实际加载，也不证明本产品与 Equalizer APO 同时运行无冲突。下一步需用有效 TEST_ONLY 产品包在保留当前 Equalizer APO 引用的状态下执行 Realtek 预检/安装，核对 EFX 注册顺序、AudioDG 的两个 APO 加载/回调和会话顶格增益；之后才进行内置麦克风相对 dBFS 采集，并按事务卸载本产品，保留 Equalizer APO。正式签名仍等待发行身份与 Microsoft WHCP/HLK 渠道。
+
+#### C2-56 `.100` 1.0.2 APO 运行状态与 Equalizer APO 选择器门禁（2026-12-03）
+
+**点击及重启核验。** 用户报告点击后没有出现 UAC 或重启提示。当前系统启动时间仍为 `2026-12-02 03:29:06 +08:00`，`Audiosrv` 为 Running；因此该次点击没有触发本机重启。临时诊断值 `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio\DisableProtectedAudioDG` 已恢复为原状态（不存在），回滚状态文件记录 `RESTORED absent service=Running`。此前在测试值为 `1` 时，产品 APO 仍未建立共享控制映射；该测试没有证明 Protected AudioDG 是唯一阻断原因。
+
+**当前产品与端点状态。** 默认 Realtek Render 端点现为 `{FB469886-06C9-4FAD-9ED0-3C454E8DDA30}`。其 `FxProperties` 当前有 180 项，`{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},15` 类型为 `REG_MULTI_SZ`，顺序为 Realtek OEM APO `{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}`、本产品 `{5942E524-E2ED-4EAB-A5B7-9B2587240838}`；没有 Equalizer APO `{EC1CC9CE-FAED-4822-828A-82A81A6F018F}`。本产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-47F580A7E729}#SYSTEMGAINAPO&5&D0A51B8&0` 状态 OK，父设备为 Realtek HDAUDIO，绑定 `oem26.inf` 1.0.2.0。Class-relative APO/COM 注册和 Driver Store DLL 路径存在，DLL 验签为本机 Local Test 证书。以上只证明 PnP 与注册表配置，不证明 AudioDG 已激活本产品；运行测试时产品 DLL 未出现在 AudioDG 模块列表，共享控制映射也不存在，GUI 因此报告 APO 控制不可用。真实增益及内置麦克风声学测量尚未通过。
+
+**Equalizer APO 选择器状态。** 已安装 Equalizer APO 1.4.2。此次使用进程级 `QT_QPA_PLATFORM_PLUGIN_PATH=C:\Program Files\EqualizerAPO\qt\platforms` 和 `QT_PLUGIN_PATH=C:\Program Files\EqualizerAPO\qt` 后，Device Selector 能正常显示；这只证明本次启动环境可加载 Qt 平台插件，不能据此确认此前 Qt 错误的唯一原因。当前选择器里默认 Realtek 播放设备未勾选，状态为“可以安装 APO，默认设备”，确认按钮禁用。端点效果链仍无 Equalizer APO CLSID；未完成绑定。
+
+**人工交互门禁。** DeviceSelector 嵌入清单要求 `requireAdministrator`，其进程为高完整性；当前 CUA 控制进程为中完整性。对选择器的鼠标点按和按键都未改变界面，未产生设备或注册表写入；无 UAC 或重启窗口待处理。依 Windows 完整性隔离规则，不再重复无效输入，也不使用其它输入通道绕过隔离。此项记为 `WAITING_FOR_USER`：请在当前 Device Selector 中勾选“扬声器/听筒 — Realtek Audio”，按“确定”，并回报随后界面结果。用户此前已授权本机 Realtek APO 操作，此处不是重新征求授权；在得到实际结果前，不把 Equalizer APO 绑定或共存验收记为通过。
+
+**后续顺序。** 先核验 Equalizer APO 在当前端点的 EFX 子键和值；若提示重启，按实际提示重启并重新读取启动时间、端点 GUID 与 FxProperties。随后在保留 Equalizer APO 的情况下核验本产品 DLL 的 AudioDG 加载、初始化事件、共享控制映射和 +6 dB 处理；运行回调通过后才用本机 Realtek 麦克风完成相对 dBFS 测试。最后按事务恢复效果链，逐个卸载本产品包并清理精确指纹 TEST_ONLY 证书，复核 Equalizer APO 与 Realtek 实际播放。生产签名和绝对 SPL 仍分别等待发行身份/签名渠道与校准器材；`.14` 和 Win11 实机继续暂缓。
