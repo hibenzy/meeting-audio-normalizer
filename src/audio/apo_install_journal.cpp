@@ -108,18 +108,6 @@ ApoFxRegistryValue MakeEfxMultiString(
     return value;
 }
 
-ApoFxRegistryValue MakeComponentizedEfxValue(
-    const std::vector<std::wstring>& existingChain) {
-    std::array<wchar_t, 40> clsidBuffer{};
-    if (StringFromGUID2(CLSID_SystemGainApoComponentized, clsidBuffer.data(),
-            static_cast<int>(clsidBuffer.size())) == 0) {
-        return {};
-    }
-    std::vector<std::wstring> chain = existingChain;
-    chain.emplace_back(clsidBuffer.data());
-    return MakeEfxMultiString(chain);
-}
-
 bool ValidSnapshot(const ApoEndpointFxSnapshot& snapshot) {
     if (!ValidString(snapshot.endpointId, false) ||
         !ValidString(snapshot.endpointGuid, false) ||
@@ -813,6 +801,52 @@ bool BuildApoInstallJournalForEndpoint(
         return false;
     }
 
+    const auto* compositeEfx = FindValue(current.endpointFx,
+        kCompositeEfxEndpointEffectValueName);
+    const auto* legacyEfx = FindValue(current.endpointFx,
+        kLegacyEfxEndpointEffectValueName);
+    const auto appendLegacyEfx = [&]() {
+        if (legacyEfx == nullptr) return true;
+        ApoEndpointFxSnapshot legacySnapshot = current.endpointFx;
+        legacySnapshot.values.assign(1, *legacyEfx);
+        std::vector<std::wstring> legacyChain;
+        if (!ExtractApoEndpointEfxChain(legacySnapshot, &legacyChain)) {
+            return false;
+        }
+
+        std::array<wchar_t, 40> componentizedClsidBuffer{};
+        if (existingProductReference &&
+            StringFromGUID2(CLSID_SystemGainApoComponentized,
+                componentizedClsidBuffer.data(),
+                static_cast<int>(componentizedClsidBuffer.size())) == 0) {
+            return false;
+        }
+        for (const auto& clsid : legacyChain) {
+            const auto alreadyPresent = std::find_if(existingEfxChain.begin(),
+                existingEfxChain.end(), [&clsid](const std::wstring& existing) {
+                    return SameName(existing, clsid);
+                });
+            if (alreadyPresent != existingEfxChain.end()) continue;
+
+            auto insertionPoint = existingEfxChain.end();
+            if (existingProductReference) {
+                insertionPoint = std::find_if(existingEfxChain.begin(),
+                    existingEfxChain.end(), [&componentizedClsidBuffer](
+                        const std::wstring& existing) {
+                        return SameName(existing,
+                            componentizedClsidBuffer.data());
+                    });
+            }
+            existingEfxChain.insert(insertionPoint, clsid);
+        }
+        return true;
+    };
+    if (!appendLegacyEfx()) {
+        SetError(errorMessage,
+            L"无法安全解析并合并旧式 EFX 属性中的 APO 引用");
+        return false;
+    }
+
     ApoInstallJournal prepared;
     prepared.transactionId = std::move(transactionId);
     prepared.endpointId = current.endpointFx.endpointId;
@@ -853,15 +887,42 @@ bool BuildApoInstallJournalForEndpoint(
                 L"现有产品 EFX 引用不是唯一的组件化 APO；拒绝把经典全局 APO 当作已安装组件");
             return false;
         }
+        if (legacyEfx != nullptr) {
+            ApoInstallJournalOperation removeLegacy;
+            removeLegacy.kind = ApoInstallJournalOperationKind::DeleteFxValue;
+            removeLegacy.valueName = kLegacyEfxEndpointEffectValueName;
+            removeLegacy.expectedKeyExists = current.endpointFx.keyExists;
+            removeLegacy.expectedCurrent = *legacyEfx;
+            removeLegacy.desiredKeyExists = true;
+            prepared.operations.push_back(std::move(removeLegacy));
+
+            const auto migratedComposite = MakeEfxMultiString(existingEfxChain);
+            if (!ValidValue(migratedComposite) ||
+                migratedComposite.data.empty()) {
+                SetError(errorMessage,
+                    L"无法构造合并旧式 EFX 属性的 Composite EFX 值");
+                return false;
+            }
+            if (compositeEfx == nullptr ||
+                !SameFxValue(FindOptionalValue(current.endpointFx,
+                    kCompositeEfxEndpointEffectValueName), migratedComposite)) {
+                ApoInstallJournalOperation setComposite;
+                setComposite.kind = ApoInstallJournalOperationKind::SetFxValue;
+                setComposite.valueName = kCompositeEfxEndpointEffectValueName;
+                setComposite.expectedKeyExists = current.endpointFx.keyExists;
+                setComposite.expectedCurrent = FindOptionalValue(
+                    current.endpointFx, setComposite.valueName);
+                setComposite.desiredKeyExists = true;
+                setComposite.desiredValue = migratedComposite;
+                prepared.operations.push_back(std::move(setComposite));
+            }
+        }
         if (!ValidateApoInstallJournal(prepared, errorMessage)) return false;
         *journal = std::move(prepared);
         return true;
     }
 
-    const auto* legacyEfx = FindValue(current.endpointFx,
-        kLegacyEfxEndpointEffectValueName);
-    if (legacyEfx != nullptr && FindValue(current.endpointFx,
-            kCompositeEfxEndpointEffectValueName) == nullptr) {
+    if (legacyEfx != nullptr) {
         ApoInstallJournalOperation removeLegacy;
         removeLegacy.kind = ApoInstallJournalOperationKind::DeleteFxValue;
         removeLegacy.valueName = kLegacyEfxEndpointEffectValueName;
@@ -878,7 +939,15 @@ bool BuildApoInstallJournalForEndpoint(
     setComposite.expectedCurrent = FindOptionalValue(current.endpointFx,
         setComposite.valueName);
     setComposite.desiredKeyExists = true;
-    setComposite.desiredValue = MakeComponentizedEfxValue(existingEfxChain);
+    std::array<wchar_t, 40> componentizedClsidBuffer{};
+    if (StringFromGUID2(CLSID_SystemGainApoComponentized,
+            componentizedClsidBuffer.data(),
+            static_cast<int>(componentizedClsidBuffer.size())) == 0) {
+        SetError(errorMessage, L"无法读取组件化 APO CLSID 身份");
+        return false;
+    }
+    existingEfxChain.emplace_back(componentizedClsidBuffer.data());
+    setComposite.desiredValue = MakeEfxMultiString(existingEfxChain);
     if (!setComposite.desiredValue.has_value() ||
         !ValidValue(*setComposite.desiredValue) ||
         setComposite.desiredValue->data.empty()) {

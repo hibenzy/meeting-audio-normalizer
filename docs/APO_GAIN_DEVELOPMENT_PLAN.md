@@ -1341,3 +1341,17 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 **人工交互门禁。** DeviceSelector 嵌入清单要求 `requireAdministrator`，其进程为高完整性；当前 CUA 控制进程为中完整性。对选择器的鼠标点按和按键都未改变界面，未产生设备或注册表写入；无 UAC 或重启窗口待处理。依 Windows 完整性隔离规则，不再重复无效输入，也不使用其它输入通道绕过隔离。此项记为 `WAITING_FOR_USER`：请在当前 Device Selector 中勾选“扬声器/听筒 — Realtek Audio”，按“确定”，并回报随后界面结果。用户此前已授权本机 Realtek APO 操作，此处不是重新征求授权；在得到实际结果前，不把 Equalizer APO 绑定或共存验收记为通过。
 
 **后续顺序。** 先核验 Equalizer APO 在当前端点的 EFX 子键和值；若提示重启，按实际提示重启并重新读取启动时间、端点 GUID 与 FxProperties。随后在保留 Equalizer APO 的情况下核验本产品 DLL 的 AudioDG 加载、初始化事件、共享控制映射和 +6 dB 处理；运行回调通过后才用本机 Realtek 麦克风完成相对 dBFS 测试。最后按事务恢复效果链，逐个卸载本产品包并清理精确指纹 TEST_ONLY 证书，复核 Equalizer APO 与 Realtek 实际播放。生产签名和绝对 SPL 仍分别等待发行身份/签名渠道与校准器材；`.14` 和 Win11 实机继续暂缓。
+
+#### C2-57 `.100` Equalizer APO 设备测试、legacy EFX 冲突与合并修复（2026-12-03）
+
+**Equalizer APO 设备测试。** 用户提交的 DeviceSelector 测试窗口显示当前扬声器/听筒（Realtek Audio）的“预混合”和“混合后”两列均为绿色，日志显示音频服务重新启动后“检查完成，未发现任何问题”。判定为 **PASS：Equalizer APO 自身的端点安装/测试检查通过**。该图不能证明 Meeting Audio Normalizer APO 已由 AudioDG 加载或回调，也不能单独证明两个 APO 同时生效。
+
+**当前端点回读。** 本机 Windows 10 build 19044 的默认 Realtek Render 端点为 `{FB469886-06C9-4FAD-9ED0-3C454E8DDA30}`，状态 OK，Audiosrv 为 Running。只读读取其 FxProperties：`{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7` 是 `REG_SZ`，值为 Equalizer APO CLSID `{EC1CC9CE-FAED-4822-828A-82A81A6F018F}`；`,15` 是 `REG_MULTI_SZ`，顺序为 Realtek OEM APO `{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}`、本产品 `{5942E524-E2ED-4EAB-A5B7-9B2587240838}`。因此当前 EAPO 与产品引用位于不同 EFX 属性槽。产品仍只证明注册存在；AudioDG 加载、回调和有效增益没有通过。
+
+**旧恢复事务拒绝原因。** 对该端点尝试原 `--restore` 时，管理器返回“当前 FxProperties 与可恢复的安装状态不匹配；没有修改设备 / A value changed after this product's write; no restore values may be applied”。这与安装事务日志的精确后写状态门禁一致：Equalizer APO 的 EFX 改动发生在该产品写入之后，不能用旧写前快照覆盖。此结果是 **PASS：冲突保护拒绝覆盖第三方变化**；不是恢复完成。只读复核确认端点仍活动、音频服务运行、两条 EFX 值仍在当前状态。
+
+**代码修复与自动化验证。** 本分支修改 `BuildApoInstallJournalForEndpoint`：当 legacy EFX 与 Composite EFX 同时存在时，解析 legacy 链，将缺失的 CLSID 按顺序合并到 Composite 链、放在已存在的产品 CLSID 之前，并以受保护事务删除旧 legacy 槽；原 FxProperties 快照仍完整记录，失败可逐项回滚。产品引用已存在的重新应用场景同样执行合并。更新测试覆盖双槽合并、现有产品重新应用以及两个原值的精确回滚。Visual Studio x64 Debug 与 Release 构建通过；两种配置的 CTest 各 **22/22**，Release CLI `self-test` 通过。此修复尚未应用到当前端点。
+
+**安全清理门禁与等待项。** 已通过 staged manager 启动 `--remove-product-reference {FB469886-06C9-4FAD-9ED0-3C454E8DDA30}`。它显示新事务确认，明确只删除本产品 CLSID、保留 Realtek、Equalizer APO、其他 APO 和其余 FxProperties，并为当前状态建立新的受保护恢复日志。确认框属于提升权限窗口；本轮计算机控制接口可以读取界面，但鼠标/键盘动作未送达。到记录时确认仍待用户点击“是(Y)”，该清理事务尚未执行，未对设备做新写入。
+
+**后续可执行步骤。** 用户确认后立即回读本端点并核对产品 CLSID 已移除、Equalizer APO 与 Realtek 值未变；若结果不一致则停止。然后用此分支的新管理器和与 Driver Store 完全同哈希的已安装包，以 `--install` 生成新基线并实测 legacy 到 Composite 的迁移，避免复用已被 EAPO 改动的旧恢复快照。先看 AudioDG 模块加载与初始化事件，再用共享映射及回调探针确认处理器运行；通过后再做会话顶格增益和用户指定的机内麦克风相对 dBFS 对照。最后按新安装事务卸载本产品端点引用和专属软件组件/包，保留 Equalizer APO、Realtek OEM 包与其他设备绑定，逐项复核声音播放及证书。声学绝对 SPL、正式签名及正式包往返仍未完成；`.14` 与 Win11 实机继续暂缓。

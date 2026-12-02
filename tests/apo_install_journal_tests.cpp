@@ -422,21 +422,28 @@ int RunTests() {
         std::wstring(64, L'F'), &preserveParallelLegacy, &error);
     const auto parallelCompositeWithProduct = MakeMultiStringListValue(
         meeting_audio::kCompositeEfxEndpointEffectValueName,
-        {kFirstExistingEfx, kSecondExistingEfx, kComponentizedApo});
+        {kFirstExistingEfx, kSecondExistingEfx,
+            L"{EC1CC9CE-FAED-4822-828A-82A81A6F018F}", kComponentizedApo});
     failures += !Expect(preserveParallelBuilt &&
-        preserveParallelLegacy.operations.size() == 1 &&
+        preserveParallelLegacy.operations.size() == 2 &&
         preserveParallelLegacy.operations[0].kind ==
-            meeting_audio::ApoInstallJournalOperationKind::SetFxValue &&
+            meeting_audio::ApoInstallJournalOperationKind::DeleteFxValue &&
         preserveParallelLegacy.operations[0].valueName ==
-            meeting_audio::kCompositeEfxEndpointEffectValueName &&
+            meeting_audio::kLegacyEfxEndpointEffectValueName &&
         SameValue(preserveParallelLegacy.operations[0].expectedCurrent,
+            parallelLegacy) &&
+        preserveParallelLegacy.operations[1].kind ==
+            meeting_audio::ApoInstallJournalOperationKind::SetFxValue &&
+        preserveParallelLegacy.operations[1].valueName ==
+            meeting_audio::kCompositeEfxEndpointEffectValueName &&
+        SameValue(preserveParallelLegacy.operations[1].expectedCurrent,
             parallelComposite) &&
-        SameValue(preserveParallelLegacy.operations[0].desiredValue,
+        SameValue(preserveParallelLegacy.operations[1].desiredValue,
             parallelCompositeWithProduct) &&
         SameValue(FindValue(preserveParallelLegacy.originalFx,
             meeting_audio::kLegacyEfxEndpointEffectValueName), parallelLegacy) &&
         ValidateApoInstallJournal(preserveParallelLegacy, &error),
-        "when both EFX properties exist, install appends only to Composite EFX and preserves legacy EFX byte-for-byte");
+        "when both EFX properties exist, install merges legacy EFX into Composite EFX and journals removal of the duplicate legacy slot");
 
     auto existingProductFx = installFx;
     const auto existingProductComposite = MakeMultiStringListValue(
@@ -458,6 +465,32 @@ int RunTests() {
             existingProductComposite) &&
         ValidateApoInstallJournal(refreshExistingComponent, &error),
         "an existing unique componentized EFX reference creates a package-refresh journal without rewriting the effect chain");
+
+    auto existingProductWithLegacyFx = existingProductFx;
+    existingProductWithLegacyFx.values.push_back(parallelLegacy);
+    ApoInstallJournal migrateExistingProductLegacy;
+    const auto migrateExistingProductLegacyBuilt =
+        BuildApoInstallJournalForEndpoint(
+            MakeDeviceSnapshot(existingProductWithLegacyFx),
+            L"{ABADABAD-1111-2222-3333-444444444445}",
+            std::wstring(64, L'E'), std::wstring(64, L'F'),
+            &migrateExistingProductLegacy, &error);
+    const auto existingProductCompositeWithLegacy = MakeMultiStringListValue(
+        meeting_audio::kCompositeEfxEndpointEffectValueName,
+        {kFirstExistingEfx, L"{EC1CC9CE-FAED-4822-828A-82A81A6F018F}",
+            kComponentizedApo});
+    failures += !Expect(migrateExistingProductLegacyBuilt &&
+        migrateExistingProductLegacy.operations.size() == 2 &&
+        migrateExistingProductLegacy.operations[0].kind ==
+            meeting_audio::ApoInstallJournalOperationKind::DeleteFxValue &&
+        migrateExistingProductLegacy.operations[0].valueName ==
+            meeting_audio::kLegacyEfxEndpointEffectValueName &&
+        migrateExistingProductLegacy.operations[1].kind ==
+            meeting_audio::ApoInstallJournalOperationKind::SetFxValue &&
+        SameValue(migrateExistingProductLegacy.operations[1].desiredValue,
+            existingProductCompositeWithLegacy) &&
+        ValidateApoInstallJournal(migrateExistingProductLegacy, &error),
+        "reapply promotes a legacy EFX reference into the composite chain before the existing product APO");
 
     auto existingLegacyProductFx = installFx;
     const auto legacyProductComposite = MakeMultiStringListValue(
@@ -639,6 +672,12 @@ int RunTests() {
         if (compositeValue != installedParallelFx.values.end()) {
             *compositeValue = parallelCompositeWithProduct;
         }
+        installedParallelFx.values.erase(std::remove_if(
+            installedParallelFx.values.begin(), installedParallelFx.values.end(),
+            [](const auto& value) {
+                return value.name ==
+                    meeting_audio::kLegacyEfxEndpointEffectValueName;
+            }), installedParallelFx.values.end());
         preserveParallelLegacy.phase =
             meeting_audio::ApoInstallJournalPhase::AppliedPendingValidation;
         for (auto& operation : preserveParallelLegacy.operations) {
@@ -650,18 +689,33 @@ int RunTests() {
             preserveParallelLegacy, MakeDeviceSnapshot(installedParallelFx),
             L"{ABADABAD-1111-2222-3333-444444444444}", &restoreParallel,
             &error);
+        const auto restoredParallelComposite = std::find_if(
+            restoreParallel.operations.begin(), restoreParallel.operations.end(),
+            [](const auto& operation) {
+                return operation.valueName ==
+                    meeting_audio::kCompositeEfxEndpointEffectValueName;
+            });
+        const auto restoredParallelLegacy = std::find_if(
+            restoreParallel.operations.begin(), restoreParallel.operations.end(),
+            [](const auto& operation) {
+                return operation.valueName ==
+                    meeting_audio::kLegacyEfxEndpointEffectValueName;
+            });
         failures += !Expect(restoreParallelBuilt &&
-            restoreParallel.operations.size() == 1 &&
-            restoreParallel.operations[0].kind ==
+            restoreParallel.operations.size() == 2 &&
+            restoredParallelComposite != restoreParallel.operations.end() &&
+            restoredParallelComposite->kind ==
                 meeting_audio::ApoInstallJournalOperationKind::SetFxValue &&
-            restoreParallel.operations[0].valueName ==
-                meeting_audio::kCompositeEfxEndpointEffectValueName &&
-            SameValue(restoreParallel.operations[0].desiredValue,
+            SameValue(restoredParallelComposite->desiredValue,
                 parallelComposite) &&
-            SameValue(FindValue(restoreParallel.originalFx,
+            restoredParallelLegacy != restoreParallel.operations.end() &&
+            restoredParallelLegacy->kind ==
+                meeting_audio::ApoInstallJournalOperationKind::SetFxValue &&
+            SameValue(restoredParallelLegacy->desiredValue, parallelLegacy) &&
+            SameValue(FindValue(preserveParallelLegacy.originalFx,
                 meeting_audio::kLegacyEfxEndpointEffectValueName),
                 parallelLegacy),
-            "rollback removes the appended product and leaves the original legacy EFX property intact");
+            "rollback restores both Composite EFX and the exact original legacy EFX property");
     }
 
     constexpr wchar_t kLegacyEfxName[] =
