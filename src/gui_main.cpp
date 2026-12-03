@@ -4884,6 +4884,9 @@ void GuiApp::WorkerMain(
             if (liveSettings.apoCompensationEnabled) {
                 if (!apoControlReady) {
                     apoStatus = L"APO 控制不可用，保持 0 dB";
+                    if (!apoControlError.empty()) {
+                        apoStatus += L"（" + apoControlError + L"）";
+                    }
                 } else if (!apoTelemetryFresh) {
                     apoStatus = L"未检测到该设备的新 APO 回调/测量，保持 0 dB";
                 } else if (!apoMeasurementAdvanced) {

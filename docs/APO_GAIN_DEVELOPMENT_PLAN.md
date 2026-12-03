@@ -1363,3 +1363,17 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 **新安装包预检。** `D:\TEMP\MNA-APO-CompositeEfxFix-20261203-r1\apo-packages` 内 5 个 INF/CAT/DLL 分别与当前 Driver Store 源文件 SHA-256 全部匹配（扩展 INF/CAT，组件 INF/CAT/DLL）。使用本分支构建的管理器对上述 Realtek GUID 启动新 `--install`，只读预检识别 1 个父设备事务、当前精确组件已安装并启动，计划只追加端点 EFX、不重装父驱动。提升权限确认窗标题为“Meeting Audio Normalizer APO 安装”。
 
 **当前门禁。** 该新安装确认仍打开；计算机控制输入对提升权限窗口没有生效，至本记录时尚未点击“是(Y)”并且没有新安装写入。状态为 `WAITING_FOR_USER`。待确认并收到本次安装结果后，先回读产品/Equalizer APO/Realtek EFX 顺序与事务回执，再检查 AudioDG 实际 DLL 加载、处理器回调和有效增益。随后才进行内置麦克风相对 dBFS 对照、事务卸载和完整清理。生产签名、绝对 SPL、`.14` 与 Win11 实机仍未完成或暂缓。
+
+#### C2-59 `.100` APO 映射权限诊断及运行时失败（2026-12-03）
+
+**安装配置回读。** 默认 Realtek Render 端点 `{FB469886-06C9-4FAD-9ED0-3C454E8DDA30}` 仍为活动设备，`Audiosrv` 正在运行。其 Composite EFX `REG_MULTI_SZ` 顺序为 Realtek OEM `{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}`、Equalizer APO `{EC1CC9CE-FAED-4822-828A-82A81A6F018F}`、本产品 `{5942E524-E2ED-4EAB-A5B7-9B2587240838}`；旧 legacy 槽已合并移除。产品 SoftwareComponent 为 `oem26.inf` / `1.0.2.0`、状态 `OK`，类内 APO 与 COM 注册、Driver Store DLL 均存在；DLL 映射名为 `Global\MeetingAudioNormalizer.SystemGain.v9`。这些是已安装配置证据，不代表 AudioDG 已激活 APO。
+
+**真实音频复测。** 使用 Release 测试音 `440 Hz / 0.02`，目标会话起始音量 `50%`。启动补偿后，GUI 将会话推到 `100%`，显示 `APO 控制不可用，保持 0 dB（CreateFileMappingW failed with Win32 error 5）`；未证实任何 APO 增益。停止后界面显示原始会话音量已恢复，音量回到 `50%`。本轮判定：**PASS：停止恢复；FAIL：APO 增益运行时控制**。随后测试音进程已退出。
+
+**错误根因与适用边界。** GUI 在 Windows Session 1（PID `15376`），测试音期间的 `audiodg.exe` 在 Session 0（PID `21012`）。当前普通 GUI token 为 Medium integrity，`whoami /priv` 未列出 `SeCreateGlobalPrivilege`。GUI 先打开 `Global\...v9` 映射；对象不存在时再尝试自行创建，系统返回 Win32 5。微软文档说明，从非 Session 0 创建 `Global\` 文件映射需要启用 `SeCreateGlobalPrivilege`；跨会话映射仍是这里必要的设计，不能改成仅 Session-local，也不应给普通用户添加该特权。[Kernel object namespaces](https://learn.microsoft.com/windows/win32/termserv/kernel-object-namespaces)。正常情况下应由 AudioDG 中的 APO 初始化创建该全局映射，再由 GUI 打开。因而本次 Win32 5 是“AudioDG 尚未提供映射”时 GUI 的次级失败；它不能单独区分 APO 未加载、发现模式初始化或 APO 初始化失败，激活根因仍待事件证据定位。
+
+**此前证据修正。** C2-42 使用的忽略型 `mic_apo_probe.exe` 将旧端点 `{712BCB7A-9299-40E5-A8BC-CD6048F1AC57}` 硬编码在探针中；本轮活动端点已是 `{FB469886-06C9-4FAD-9ED0-3C454E8DDA30}`。因此旧探针的 `OpenFileMappingW` 错误 2 不再作为当前端点结论。用户提供的 Equalizer APO 预混合/混合后绿色测试只证明 Equalizer APO 自身检查通过；它不证明本产品 APO 被实例化或两者已联合生效。
+
+**软件诊断改进与自动验证。** GUI 在 `apoControlReady` 为 false 时现在附加已有的 `apoControlError`，不再隐藏具体 Win32 失败原因。Visual Studio 18 x64 Debug 与 Release 全量构建通过，CTest 两种配置各 **22/22**，Release CLI `self-test` 通过；`graphify update .` 已完成。当前分支修改只有该 GUI 诊断和本记录，`graphify-out/` 保持未跟踪，不纳入提交。
+
+**仍需的根因跟踪。** 在 Medium integrity 命令行尝试启动 `MeetingAudioNormalizer.SystemGainApo` TraceLogging ETW 时被系统拒绝（`logman` Access Denied）；Windows Audio Operational / Code Integrity 最近 12 小时无匹配 APO 事件。下一步须在提升权限的 ETW 会话中捕获 `GetRegistrationProperties`、`Initialize`（特别是 `ControlChannelReady` 的映射/端点字段）、格式协商和 `LockForProcess` 阶段；按结果分别修正组件激活/注册、初始化上下文或格式契约，再部署新包复测。测试没有改动设备注册、签名信任、`DisableProtectedAudioDG`、驱动包或音频服务；Equalizer APO 与 Realtek 配置保持原样。生产签名、有效内置麦克风相对测量和完整卸载恢复仍未完成，`.14` 继续暂缓。
