@@ -116,11 +116,15 @@ bool ParseApoInstallManagerRequest(
             parsed.endpointGuids.push_back(std::move(canonical));
         }
     } else if (SameName(arguments.front(), L"--reapply")) {
-        if (arguments.size() != 2) {
-            SetError(errorMessage, L"--reapply 只接受一个播放端点 GUID");
+        if ((arguments.size() != 2 && arguments.size() != 3) ||
+            (arguments.size() == 3 &&
+                !SameName(arguments[2], L"--confirm-reapply"))) {
+            SetError(errorMessage,
+                L"--reapply 需要一个播放端点 GUID，可选 --confirm-reapply");
             return false;
         }
         parsed.action = ApoInstallManagerAction::ReapplySelectedEndpoint;
+        parsed.confirmReapply = arguments.size() == 3;
         if (!ParseCanonicalGuid(arguments[1], &parsed.endpointGuids.emplace_back())) {
             parsed.endpointGuids.clear();
             SetError(errorMessage, L"--reapply 参数必须是带大括号的端点 GUID");

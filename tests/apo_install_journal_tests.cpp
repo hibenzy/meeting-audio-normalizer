@@ -119,6 +119,14 @@ meeting_audio::ApoInstallJournalDeviceSnapshot MakeDeviceSnapshot(
     const meeting_audio::ApoEndpointFxSnapshot& fx) {
     meeting_audio::ApoInstallJournalDeviceSnapshot current;
     current.endpointFx = fx;
+    current.audioInterfaceFx.available = true;
+    current.audioInterfaceFx.interfaceId =
+        L"\\\\?\\hdaudio#func_01&ven_10ec&dev_0662#test#{6994ad04-93ef-11d0-a3cc-00a0c9223196}\\singlelineouttopo";
+    current.audioInterfaceFx.pinCategoryGuid =
+        L"{DFF21CE1-F70F-11D0-B917-00A0C9223196}";
+    current.audioInterfaceFx.keyExists = true;
+    current.audioInterfaceFx.values.push_back(MakeStringRegistryValue(
+        L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},0", L"{00000000-0000-0000-0000-000000000000}"));
     current.endpointInstanceId = L"SWD\\MMDEVAPI\\{01234567-89AB-CDEF-0123-456789ABCDEF}";
     current.parentInstanceId = L"HDAUDIO\\FUNC_01&VEN_10EC&DEV_0662";
     current.componentInstanceId = L"SWD\\SYSTEMGAINAPO\\0000";
@@ -127,6 +135,21 @@ meeting_audio::ApoInstallJournalDeviceSnapshot MakeDeviceSnapshot(
     current.driverVersion = meeting_audio::kSystemGainApoComponentDriverVersion;
     current.osBuild = 19044;
     return current;
+}
+
+const meeting_audio::ApoInstallJournalOperation* FindOperation(
+    const meeting_audio::ApoInstallJournal& journal,
+    meeting_audio::ApoInstallJournalStoreKind storeKind,
+    std::wstring_view valueName) {
+    const auto found = std::find_if(journal.operations.begin(),
+        journal.operations.end(), [storeKind, valueName](const auto& operation) {
+            return operation.storeKind == storeKind &&
+                CompareStringOrdinal(operation.valueName.data(),
+                    static_cast<int>(operation.valueName.size()),
+                    valueName.data(), static_cast<int>(valueName.size()), TRUE) ==
+                CSTR_EQUAL;
+        });
+    return found == journal.operations.end() ? nullptr : &*found;
 }
 
 std::optional<meeting_audio::ApoFxRegistryValue> FindValue(
@@ -190,20 +213,39 @@ public:
                 meeting_audio::LoadApoInstallJournal(durableIntentPath,
                     &durable, &loadError) &&
                 !durable.operations.empty() &&
-                durable.operations[0].state ==
-                    meeting_audio::ApoInstallJournalOperationState::IntentDurable;
+                std::any_of(durable.operations.begin(), durable.operations.end(),
+                    [&operation](const auto& pending) {
+                        return pending.storeKind == operation.storeKind &&
+                            pending.valueName == operation.valueName &&
+                            pending.state ==
+                                meeting_audio::ApoInstallJournalOperationState::IntentDurable;
+                    });
         }
         if (!SameDevice(expected)) {
             if (errorMessage != nullptr) *errorMessage = L"device identity changed";
             return false;
         }
-        auto& fx = current_.endpointFx;
-        if (fx.keyExists != operation.expectedKeyExists) {
+        const bool interfaceStore = operation.storeKind ==
+            meeting_audio::ApoInstallJournalStoreKind::AudioInterfaceFx;
+        auto& values = interfaceStore ? current_.audioInterfaceFx.values
+                                      : current_.endpointFx.values;
+        bool& keyExists = interfaceStore ? current_.audioInterfaceFx.keyExists
+                                         : current_.endpointFx.keyExists;
+        if (keyExists != operation.expectedKeyExists) {
             if (errorMessage != nullptr) *errorMessage = L"FxProperties key changed";
             return false;
         }
-        const auto existing = operation.valueName.empty()
-            ? std::nullopt : FindValue(fx, operation.valueName);
+        const auto findExisting = [&]() -> std::optional<meeting_audio::ApoFxRegistryValue> {
+            const auto found = std::find_if(values.begin(), values.end(),
+                [&operation](const meeting_audio::ApoFxRegistryValue& value) {
+                    return CompareStringOrdinal(value.name.data(),
+                        static_cast<int>(value.name.size()), operation.valueName.data(),
+                        static_cast<int>(operation.valueName.size()), TRUE) == CSTR_EQUAL;
+                });
+            return found == values.end() ? std::nullopt
+                                         : std::optional<meeting_audio::ApoFxRegistryValue>(*found);
+        };
+        const auto existing = operation.valueName.empty() ? std::nullopt : findExisting();
         if (operation.kind == meeting_audio::ApoInstallJournalOperationKind::SetFxValue ||
             operation.kind == meeting_audio::ApoInstallJournalOperationKind::DeleteFxValue) {
             if (!SameValue(existing, operation.expectedCurrent)) {
@@ -212,10 +254,10 @@ public:
             }
         } else if (operation.kind ==
                 meeting_audio::ApoInstallJournalOperationKind::EnsureFxPropertiesKey) {
-            if (fx.keyExists || !fx.values.empty()) return false;
+            if (keyExists || !values.empty()) return false;
         } else if (operation.kind ==
                 meeting_audio::ApoInstallJournalOperationKind::RemoveFxPropertiesKeyIfEmpty) {
-            if (!fx.keyExists || !fx.values.empty()) return false;
+            if (!keyExists || !values.empty()) return false;
         }
         if (!allowApply) {
             if (errorMessage != nullptr) *errorMessage = L"fake write failure";
@@ -224,33 +266,33 @@ public:
 
         switch (operation.kind) {
         case meeting_audio::ApoInstallJournalOperationKind::EnsureFxPropertiesKey:
-            fx.keyExists = true;
+            keyExists = true;
             break;
         case meeting_audio::ApoInstallJournalOperationKind::SetFxValue: {
-            const auto found = std::find_if(fx.values.begin(), fx.values.end(),
+            const auto found = std::find_if(values.begin(), values.end(),
                 [&operation](const meeting_audio::ApoFxRegistryValue& value) {
                     return CompareStringOrdinal(value.name.data(),
                         static_cast<int>(value.name.size()),
                         operation.valueName.data(),
                         static_cast<int>(operation.valueName.size()), TRUE) == CSTR_EQUAL;
                 });
-            if (found == fx.values.end()) fx.values.push_back(*operation.desiredValue);
+            if (found == values.end()) values.push_back(*operation.desiredValue);
             else *found = *operation.desiredValue;
             break;
         }
         case meeting_audio::ApoInstallJournalOperationKind::DeleteFxValue: {
-            const auto found = std::find_if(fx.values.begin(), fx.values.end(),
+            const auto found = std::find_if(values.begin(), values.end(),
                 [&operation](const meeting_audio::ApoFxRegistryValue& value) {
                     return CompareStringOrdinal(value.name.data(),
                         static_cast<int>(value.name.size()),
                         operation.valueName.data(),
                         static_cast<int>(operation.valueName.size()), TRUE) == CSTR_EQUAL;
                 });
-            if (found != fx.values.end()) fx.values.erase(found);
+            if (found != values.end()) values.erase(found);
             break;
         }
         case meeting_audio::ApoInstallJournalOperationKind::RemoveFxPropertiesKeyIfEmpty:
-            fx.keyExists = false;
+            keyExists = false;
             break;
         }
         return true;
@@ -357,18 +399,85 @@ int RunTests() {
     const auto expectedCompositeValue = MakeMultiStringValue(
         meeting_audio::kCompositeEfxEndpointEffectValueName,
         L"{5942E524-E2ED-4EAB-A5B7-9B2587240838}");
+    const auto* installEndpointWrite = FindOperation(preparedInstall,
+        meeting_audio::ApoInstallJournalStoreKind::EndpointFx,
+        meeting_audio::kCompositeEfxEndpointEffectValueName);
+    const auto* installInterfaceWrite = FindOperation(preparedInstall,
+        meeting_audio::ApoInstallJournalStoreKind::AudioInterfaceFx,
+        meeting_audio::kCompositeEfxEndpointEffectValueName);
     failures += !Expect(installBuilt &&
         preparedInstall.phase == ApoInstallJournalPhase::Prepared &&
-        preparedInstall.operations.size() == 1 &&
-        preparedInstall.operations[0].kind ==
+        preparedInstall.operations.size() == 2 &&
+        installEndpointWrite != nullptr && installInterfaceWrite != nullptr &&
+        preparedInstall.operations[0].storeKind ==
+            meeting_audio::ApoInstallJournalStoreKind::AudioInterfaceFx &&
+        installEndpointWrite->kind ==
             meeting_audio::ApoInstallJournalOperationKind::SetFxValue &&
-        preparedInstall.operations[0].expectedKeyExists &&
-        !preparedInstall.operations[0].expectedCurrent.has_value() &&
-        preparedInstall.operations[0].desiredValue.has_value() &&
-        SameValue(preparedInstall.operations[0].desiredValue,
-            expectedCompositeValue) &&
+        installEndpointWrite->expectedKeyExists &&
+        !installEndpointWrite->expectedCurrent.has_value() &&
+        SameValue(installEndpointWrite->desiredValue, expectedCompositeValue) &&
+        installInterfaceWrite->storeKind ==
+            meeting_audio::ApoInstallJournalStoreKind::AudioInterfaceFx &&
+        SameValue(installInterfaceWrite->desiredValue, expectedCompositeValue) &&
         ValidateApoInstallJournal(preparedInstall, &error),
-        "an eligible endpoint produces one prepared componentized Composite EFX write");
+        "an eligible endpoint journals the componentized Composite EFX on its exact audio interface and endpoint");
+    auto unmappedInstallDevice = installDevice;
+    unmappedInstallDevice.audioInterfaceFx = {};
+    ApoInstallJournal rejectedUnmappedInstall;
+    failures += !Expect(!BuildApoInstallJournalForEndpoint(unmappedInstallDevice,
+            L"{CCCCCCCC-1111-2222-3333-444444444445}", std::wstring(64, L'A'),
+            std::wstring(64, L'B'), &rejectedUnmappedInstall, &error),
+        "an endpoint with no unique audio-interface FX store is rejected before creating an install journal");
+
+    if (installBuilt) {
+        auto twoStoreJournal = preparedInstall;
+        auto twoStoreCurrent = installDevice;
+        const bool interfaceIntent = BeginApoInstallJournalOperation(
+            &twoStoreJournal, 0, twoStoreCurrent, &error);
+        if (interfaceIntent && twoStoreJournal.operations[0].desiredValue.has_value()) {
+            twoStoreCurrent.audioInterfaceFx.values.push_back(
+                *twoStoreJournal.operations[0].desiredValue);
+        }
+        const bool interfaceCompleted = interfaceIntent &&
+            CompleteApoInstallJournalOperation(&twoStoreJournal, 0,
+                twoStoreCurrent, &error);
+        const bool endpointReady = interfaceCompleted &&
+            PlanApoInstallJournalRecovery(twoStoreJournal, 1,
+                twoStoreCurrent).action == ApoInstallJournalRecoveryAction::Execute;
+        const bool endpointIntent = endpointReady &&
+            BeginApoInstallJournalOperation(&twoStoreJournal, 1,
+                twoStoreCurrent, &error);
+        if (endpointIntent && twoStoreJournal.operations[1].desiredValue.has_value()) {
+            twoStoreCurrent.endpointFx.values.push_back(
+                *twoStoreJournal.operations[1].desiredValue);
+        }
+        const bool endpointCompleted = endpointIntent &&
+            CompleteApoInstallJournalOperation(&twoStoreJournal, 1,
+                twoStoreCurrent, &error);
+        ApoInstallJournal twoStoreRestore;
+        const bool twoStoreRestoreBuilt = endpointCompleted &&
+            BuildApoInstallRestoreJournal(twoStoreJournal, twoStoreCurrent,
+                L"{CCCCCCCC-1111-2222-3333-444444444446}",
+                &twoStoreRestore, &error);
+        failures += !Expect(interfaceCompleted && endpointReady &&
+                endpointCompleted && twoStoreRestoreBuilt &&
+                twoStoreRestore.operations.size() == 2 &&
+                std::any_of(twoStoreRestore.operations.begin(),
+                    twoStoreRestore.operations.end(), [](const auto& operation) {
+                        return operation.storeKind ==
+                                meeting_audio::ApoInstallJournalStoreKind::AudioInterfaceFx &&
+                            operation.kind ==
+                                meeting_audio::ApoInstallJournalOperationKind::DeleteFxValue;
+                    }) &&
+                std::any_of(twoStoreRestore.operations.begin(),
+                    twoStoreRestore.operations.end(), [](const auto& operation) {
+                        return operation.storeKind ==
+                                meeting_audio::ApoInstallJournalStoreKind::EndpointFx &&
+                            operation.kind ==
+                                meeting_audio::ApoInstallJournalOperationKind::DeleteFxValue;
+                    }) && ValidateApoInstallJournal(twoStoreRestore, &error),
+            "the interface-level write and endpoint write both advance durably and both roll back from one linked journal");
+    }
 
     constexpr wchar_t kFirstExistingEfx[] =
         L"{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}";
@@ -393,11 +502,14 @@ int RunTests() {
     const auto appendedComposite = MakeMultiStringListValue(
         meeting_audio::kCompositeEfxEndpointEffectValueName,
         {kFirstExistingEfx, kSecondExistingEfx, kComponentizedApo});
+    const auto* appendedEndpointWrite = FindOperation(appendComposite,
+        meeting_audio::ApoInstallJournalStoreKind::EndpointFx,
+        meeting_audio::kCompositeEfxEndpointEffectValueName);
     failures += !Expect(appendCompositeBuilt &&
-        appendComposite.operations.size() == 1 &&
-        SameValue(appendComposite.operations[0].expectedCurrent,
+        appendComposite.operations.size() == 2 && appendedEndpointWrite != nullptr &&
+        SameValue(appendedEndpointWrite->expectedCurrent,
             existingComposite) &&
-        SameValue(appendComposite.operations[0].desiredValue,
+        SameValue(appendedEndpointWrite->desiredValue,
             appendedComposite) && appendComposite.operations[0].valueName ==
             meeting_audio::kCompositeEfxEndpointEffectValueName &&
         std::any_of(appendComposite.originalFx.values.begin(),
@@ -424,21 +536,29 @@ int RunTests() {
         meeting_audio::kCompositeEfxEndpointEffectValueName,
         {kFirstExistingEfx, kSecondExistingEfx,
             L"{EC1CC9CE-FAED-4822-828A-82A81A6F018F}", kComponentizedApo});
+    const auto* parallelEndpointCompositeWrite = FindOperation(
+        preserveParallelLegacy,
+        meeting_audio::ApoInstallJournalStoreKind::EndpointFx,
+        meeting_audio::kCompositeEfxEndpointEffectValueName);
+    const auto* parallelEndpointLegacyDelete = FindOperation(
+        preserveParallelLegacy,
+        meeting_audio::ApoInstallJournalStoreKind::EndpointFx,
+        meeting_audio::kLegacyEfxEndpointEffectValueName);
     failures += !Expect(preserveParallelBuilt &&
-        preserveParallelLegacy.operations.size() == 2 &&
-        preserveParallelLegacy.operations[0].kind ==
+        preserveParallelLegacy.operations.size() == 3 &&
+        preserveParallelLegacy.operations[0].storeKind ==
+            meeting_audio::ApoInstallJournalStoreKind::AudioInterfaceFx &&
+        parallelEndpointLegacyDelete != nullptr &&
+        parallelEndpointLegacyDelete->kind ==
             meeting_audio::ApoInstallJournalOperationKind::DeleteFxValue &&
-        preserveParallelLegacy.operations[0].valueName ==
-            meeting_audio::kLegacyEfxEndpointEffectValueName &&
-        SameValue(preserveParallelLegacy.operations[0].expectedCurrent,
+        SameValue(parallelEndpointLegacyDelete->expectedCurrent,
             parallelLegacy) &&
-        preserveParallelLegacy.operations[1].kind ==
+        parallelEndpointCompositeWrite != nullptr &&
+        parallelEndpointCompositeWrite->kind ==
             meeting_audio::ApoInstallJournalOperationKind::SetFxValue &&
-        preserveParallelLegacy.operations[1].valueName ==
-            meeting_audio::kCompositeEfxEndpointEffectValueName &&
-        SameValue(preserveParallelLegacy.operations[1].expectedCurrent,
+        SameValue(parallelEndpointCompositeWrite->expectedCurrent,
             parallelComposite) &&
-        SameValue(preserveParallelLegacy.operations[1].desiredValue,
+        SameValue(parallelEndpointCompositeWrite->desiredValue,
             parallelCompositeWithProduct) &&
         SameValue(FindValue(preserveParallelLegacy.originalFx,
             meeting_audio::kLegacyEfxEndpointEffectValueName), parallelLegacy) &&
@@ -456,7 +576,11 @@ int RunTests() {
         L"{ABACABAD-1111-2222-3333-444444444444}", std::wstring(64, L'E'),
         std::wstring(64, L'F'), &refreshExistingComponent, &error);
     failures += !Expect(refreshExistingComponentBuilt &&
-        refreshExistingComponent.operations.empty() &&
+        refreshExistingComponent.operations.size() == 1 &&
+        refreshExistingComponent.operations[0].storeKind ==
+            meeting_audio::ApoInstallJournalStoreKind::AudioInterfaceFx &&
+        SameValue(refreshExistingComponent.operations[0].desiredValue,
+            existingProductComposite) &&
         refreshExistingComponent.phase == ApoInstallJournalPhase::Prepared &&
         refreshExistingComponent.originalFx.values.size() ==
             existingProductFx.values.size() &&
@@ -479,15 +603,25 @@ int RunTests() {
         meeting_audio::kCompositeEfxEndpointEffectValueName,
         {kFirstExistingEfx, L"{EC1CC9CE-FAED-4822-828A-82A81A6F018F}",
             kComponentizedApo});
+    const auto* existingProductEndpointCompositeWrite = FindOperation(
+        migrateExistingProductLegacy,
+        meeting_audio::ApoInstallJournalStoreKind::EndpointFx,
+        meeting_audio::kCompositeEfxEndpointEffectValueName);
+    const auto* existingProductLegacyDelete = FindOperation(
+        migrateExistingProductLegacy,
+        meeting_audio::ApoInstallJournalStoreKind::EndpointFx,
+        meeting_audio::kLegacyEfxEndpointEffectValueName);
     failures += !Expect(migrateExistingProductLegacyBuilt &&
-        migrateExistingProductLegacy.operations.size() == 2 &&
-        migrateExistingProductLegacy.operations[0].kind ==
+        migrateExistingProductLegacy.operations.size() == 3 &&
+        migrateExistingProductLegacy.operations[0].storeKind ==
+            meeting_audio::ApoInstallJournalStoreKind::AudioInterfaceFx &&
+        existingProductLegacyDelete != nullptr &&
+        existingProductLegacyDelete->kind ==
             meeting_audio::ApoInstallJournalOperationKind::DeleteFxValue &&
-        migrateExistingProductLegacy.operations[0].valueName ==
-            meeting_audio::kLegacyEfxEndpointEffectValueName &&
-        migrateExistingProductLegacy.operations[1].kind ==
+        existingProductEndpointCompositeWrite != nullptr &&
+        existingProductEndpointCompositeWrite->kind ==
             meeting_audio::ApoInstallJournalOperationKind::SetFxValue &&
-        SameValue(migrateExistingProductLegacy.operations[1].desiredValue,
+        SameValue(existingProductEndpointCompositeWrite->desiredValue,
             existingProductCompositeWithLegacy) &&
         ValidateApoInstallJournal(migrateExistingProductLegacy, &error),
         "reapply promotes a legacy EFX reference into the composite chain before the existing product APO");
@@ -522,39 +656,56 @@ int RunTests() {
     const auto migratedComposite = MakeMultiStringListValue(
         meeting_audio::kCompositeEfxEndpointEffectValueName,
         {kFirstExistingEfx, kComponentizedApo, kSecondExistingEfx});
+    const auto* migrationEndpointWrite = FindOperation(migrationJournal,
+        meeting_audio::ApoInstallJournalStoreKind::EndpointFx,
+        meeting_audio::kCompositeEfxEndpointEffectValueName);
+    const auto* migrationInterfaceWrite = FindOperation(migrationJournal,
+        meeting_audio::ApoInstallJournalStoreKind::AudioInterfaceFx,
+        meeting_audio::kCompositeEfxEndpointEffectValueName);
     failures += !Expect(migrationBuilt &&
         migrationJournal.phase == ApoInstallJournalPhase::Prepared &&
-        migrationJournal.operations.size() == 1 &&
+        migrationJournal.operations.size() == 2 &&
+        migrationInterfaceWrite != nullptr && migrationEndpointWrite != nullptr &&
         migrationJournal.originalFx.values.size() == classicGlobalFx.values.size() &&
         SameValue(migrationJournal.originalFx.values.back(),
             classicGlobalComposite) &&
-        migrationJournal.operations[0].kind ==
+        migrationInterfaceWrite->storeKind ==
+            meeting_audio::ApoInstallJournalStoreKind::AudioInterfaceFx &&
+        SameValue(migrationInterfaceWrite->desiredValue, migratedComposite) &&
+        migrationEndpointWrite->kind ==
             meeting_audio::ApoInstallJournalOperationKind::SetFxValue &&
-        SameValue(migrationJournal.operations[0].expectedCurrent,
+        SameValue(migrationEndpointWrite->expectedCurrent,
             classicGlobalComposite) &&
-        SameValue(migrationJournal.operations[0].desiredValue,
+        SameValue(migrationEndpointWrite->desiredValue,
             migratedComposite) &&
         ValidateApoInstallJournal(migrationJournal, &error),
         "ClassicGlobal migration journals one in-place Composite EFX replacement and preserves the exact original snapshot");
 
     bool migrationRestoreBuilt = false;
     ApoInstallJournal migrationRestore;
-    if (migrationBuilt && migrationJournal.operations.size() == 1) {
+    if (migrationBuilt && migrationJournal.operations.size() == 2) {
         auto migratedFx = classicGlobalFx;
         migratedFx.values.back() = migratedComposite;
+        auto migratedDevice = MakeDeviceSnapshot(migratedFx);
+        migratedDevice.audioInterfaceFx.values.push_back(migratedComposite);
         auto appliedMigration = migrationJournal;
         appliedMigration.phase = ApoInstallJournalPhase::AppliedPendingValidation;
-        appliedMigration.operations[0].state =
-            meeting_audio::ApoInstallJournalOperationState::Applied;
+        for (auto& operation : appliedMigration.operations) {
+            operation.state = meeting_audio::ApoInstallJournalOperationState::Applied;
+        }
         migrationRestoreBuilt = BuildApoInstallRestoreJournal(
-            appliedMigration, MakeDeviceSnapshot(migratedFx),
+            appliedMigration, migratedDevice,
             L"{ABACABB0-1111-2222-3333-444444444444}",
             &migrationRestore, &error);
     }
     failures += !Expect(migrationRestoreBuilt &&
         migrationRestore.phase == ApoInstallJournalPhase::RestorePending &&
-        !migrationRestore.operations.empty() &&
-        SameValue(migrationRestore.operations.front().desiredValue,
+        FindOperation(migrationRestore,
+            meeting_audio::ApoInstallJournalStoreKind::EndpointFx,
+            meeting_audio::kCompositeEfxEndpointEffectValueName) != nullptr &&
+        SameValue(FindOperation(migrationRestore,
+            meeting_audio::ApoInstallJournalStoreKind::EndpointFx,
+            meeting_audio::kCompositeEfxEndpointEffectValueName)->desiredValue,
             classicGlobalComposite) &&
         ValidateApoInstallJournal(migrationRestore, &error),
         "the migration journal can restore the exact pre-migration ClassicGlobal EFX value");
@@ -742,14 +893,21 @@ int RunTests() {
     const auto convertedLegacyChain = MakeMultiStringListValue(
         meeting_audio::kCompositeEfxEndpointEffectValueName,
         {kFirstExistingEfx, kComponentizedApo});
-    failures += !Expect(convertLegacyBuilt && convertLegacy.operations.size() == 2 &&
-        convertLegacy.operations[0].kind ==
+    const auto* convertedLegacyDelete = FindOperation(convertLegacy,
+        meeting_audio::ApoInstallJournalStoreKind::EndpointFx, kLegacyEfxName);
+    const auto* convertedLegacyEndpointWrite = FindOperation(convertLegacy,
+        meeting_audio::ApoInstallJournalStoreKind::EndpointFx,
+        meeting_audio::kCompositeEfxEndpointEffectValueName);
+    failures += !Expect(convertLegacyBuilt && convertLegacy.operations.size() == 3 &&
+        convertLegacy.operations[0].storeKind ==
+            meeting_audio::ApoInstallJournalStoreKind::AudioInterfaceFx &&
+        convertedLegacyDelete != nullptr && convertedLegacyEndpointWrite != nullptr &&
+        convertedLegacyDelete->kind ==
             meeting_audio::ApoInstallJournalOperationKind::DeleteFxValue &&
-        convertLegacy.operations[0].valueName == kLegacyEfxName &&
-        SameValue(convertLegacy.operations[0].expectedCurrent, existingLegacy) &&
-        convertLegacy.operations[1].kind ==
+        SameValue(convertedLegacyDelete->expectedCurrent, existingLegacy) &&
+        convertedLegacyEndpointWrite->kind ==
             meeting_audio::ApoInstallJournalOperationKind::SetFxValue &&
-        SameValue(convertLegacy.operations[1].desiredValue,
+        SameValue(convertedLegacyEndpointWrite->desiredValue,
             convertedLegacyChain) &&
         convertLegacy.originalFx.values.size() == 3 &&
         std::any_of(convertLegacy.originalFx.values.begin(),
@@ -811,9 +969,13 @@ int RunTests() {
         MakeDeviceSnapshot(emptyCompositeFx),
         L"{EEEEEEEE-1111-2222-3333-444444444444}", std::wstring(64, L'C'),
         std::wstring(64, L'D'), &replaceEmptyComposite, &error);
+    const auto* emptyCompositeWrite = FindOperation(replaceEmptyComposite,
+        meeting_audio::ApoInstallJournalStoreKind::EndpointFx,
+        meeting_audio::kCompositeEfxEndpointEffectValueName);
     failures += !Expect(emptyCompositeBuilt &&
-        replaceEmptyComposite.operations.size() == 1 &&
-        SameValue(replaceEmptyComposite.operations[0].expectedCurrent,
+        replaceEmptyComposite.operations.size() == 2 &&
+        emptyCompositeWrite != nullptr &&
+        SameValue(emptyCompositeWrite->expectedCurrent,
             emptyComposite),
         "the install journal records the exact empty Composite EFX value as its compare-before-write precondition");
 
@@ -878,6 +1040,21 @@ int RunTests() {
         "journal values and revision survive a file round trip");
     failures += !Expect(!SaveApoInstallJournal(files.Path(), journal, &error),
         "an equal or older revision cannot overwrite the durable journal");
+
+    auto legacySchemaJournal = MakeJournal();
+    legacySchemaJournal.schemaVersion = 1;
+    JournalFiles legacySchemaFiles;
+    ApoInstallJournal loadedLegacySchema;
+    const bool legacySchemaCompatible =
+        SaveApoInstallJournal(legacySchemaFiles.Path(), legacySchemaJournal, &error) &&
+        LoadApoInstallJournal(legacySchemaFiles.Path(), &loadedLegacySchema, &error) &&
+        loadedLegacySchema.schemaVersion == 1 &&
+        loadedLegacySchema.operations.size() == 1 &&
+        loadedLegacySchema.operations[0].storeKind ==
+            meeting_audio::ApoInstallJournalStoreKind::EndpointFx &&
+        ValidateApoInstallJournal(loadedLegacySchema, &error);
+    failures += !Expect(legacySchemaCompatible,
+        "schema 1 endpoint-only recovery journals remain readable after adding interface-store operations");
 
     const auto unchangedAfterCrash = loadedOk
         ? PlanApoInstallJournalRecovery(loaded, 0, current)

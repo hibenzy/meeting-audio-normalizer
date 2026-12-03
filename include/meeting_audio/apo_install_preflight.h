@@ -80,6 +80,17 @@ struct ApoEndpointFxSnapshot {
     std::vector<ApoFxRegistryValue> values;
 };
 
+// FX\0 values attached to the exact KSCATEGORY_AUDIO interface connected to
+// the selected render endpoint. The interface identifier is persisted so a
+// recovery can never be redirected to a sibling pin on the same device.
+struct ApoAudioInterfaceFxSnapshot {
+    bool available = false;
+    std::wstring interfaceId;
+    std::wstring pinCategoryGuid;
+    bool keyExists = false;
+    std::vector<ApoFxRegistryValue> values;
+};
+
 enum class ApoEndpointFxRestorePlanStatus {
     Ready,
     NoChanges,

@@ -27,10 +27,13 @@ struct ApoInstallManagerRequest {
     std::wstring resultId;
     std::wstring resultUserSid;
     bool allowUnprotectedAudio = false;
+    bool confirmReapply = false;
 };
 
 // Accepts only endpoint GUIDs or one transaction GUID. The protocol never
 // accepts file paths, package paths, registry paths, or arbitrary commands.
+// --confirm-reapply replaces only the reapply message box; the manager still
+// requires elevation, matching package identity, endpoint preflight, and journals.
 bool ParseApoInstallManagerRequest(
     std::span<const std::wstring_view> arguments,
     ApoInstallManagerRequest* request,

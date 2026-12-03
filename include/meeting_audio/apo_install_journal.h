@@ -28,6 +28,11 @@ enum class ApoInstallJournalOperationKind : std::uint32_t {
     RemoveFxPropertiesKeyIfEmpty = 3,
 };
 
+enum class ApoInstallJournalStoreKind : std::uint32_t {
+    EndpointFx = 0,
+    AudioInterfaceFx = 1,
+};
+
 enum class ApoInstallJournalOperationState : std::uint32_t {
     Planned = 0,
     IntentDurable = 1,
@@ -38,6 +43,8 @@ enum class ApoInstallJournalOperationState : std::uint32_t {
 struct ApoInstallJournalOperation {
     ApoInstallJournalOperationKind kind =
         ApoInstallJournalOperationKind::SetFxValue;
+    ApoInstallJournalStoreKind storeKind =
+        ApoInstallJournalStoreKind::EndpointFx;
     ApoInstallJournalOperationState state =
         ApoInstallJournalOperationState::Planned;
     std::wstring valueName;
@@ -50,7 +57,7 @@ struct ApoInstallJournalOperation {
 // The file contains no secrets. Its parent directory must be created with a
 // machine-only ACL by the future elevated installer.
 struct ApoInstallJournal {
-    std::uint32_t schemaVersion = 1;
+    std::uint32_t schemaVersion = 2;
     std::uint64_t revision = 1;
     std::wstring transactionId;
     std::wstring relatedTransactionId;
@@ -71,12 +78,14 @@ struct ApoInstallJournal {
     std::wstring catalogSha256;
 
     ApoEndpointFxSnapshot originalFx;
+    ApoAudioInterfaceFxSnapshot originalAudioInterfaceFx;
     std::vector<ApoInstallJournalOperation> operations;
     std::wstring lastError;
 };
 
 struct ApoInstallJournalDeviceSnapshot {
     ApoEndpointFxSnapshot endpointFx;
+    ApoAudioInterfaceFxSnapshot audioInterfaceFx;
     std::wstring endpointInstanceId;
     std::wstring parentInstanceId;
     std::wstring componentInstanceId;

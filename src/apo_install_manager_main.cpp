@@ -2308,7 +2308,8 @@ ManagerResult RunReapplyRequest(const ApoInstallManagerRequest& request) {
         endpoints.front().friendlyName + L"\n\n" +
         L"已核验组件、签名包及安装前 FxProperties 基线。不会重新安装父驱动；" +
         L"操作前会保存新的受保护写前日志。完成后仍需单独验证 AudioDG 加载、回调和实际增益。继续吗？";
-    if (!Confirm(confirmation, L"Meeting Audio Normalizer APO 重新应用")) {
+    if (!request.confirmReapply &&
+        !Confirm(confirmation, L"Meeting Audio Normalizer APO 重新应用")) {
         return {kExitCancelled, L"用户取消了 APO 重新应用请求。"};
     }
 
@@ -2327,8 +2328,12 @@ ManagerResult RunReapplyRequest(const ApoInstallManagerRequest& request) {
     }
     const auto result = RunTransaction(storageDirectory, packageDirectory,
         pnpJournal.transactionId);
-    return {result.exitCode, L"重新应用事务：" + pnpJournal.transactionId +
-        L"\n\n" + result.message};
+    std::wstring message = L"重新应用事务：" + pnpJournal.transactionId +
+        L"\n\n" + result.message;
+    if (request.confirmReapply) {
+        message += L"\n\n本次由显式命令行 --confirm-reapply 确认；组件、包签名和端点写前基线预检及恢复日志仍已执行。";
+    }
+    return {result.exitCode, std::move(message)};
 }
 
 ManagerResult RunResumeRequest(const ApoInstallManagerRequest& request) {
@@ -2809,7 +2814,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     std::wstring error;
     if (!ParseApoInstallManagerRequest(arguments, &request, &error)) {
         MessageBoxW(nullptr,
-            (error + L"\n\n支持的请求：--install {endpoint-guid} [...]、--migrate-global {endpoint-guid}、--reapply {endpoint-guid}、--install-global {endpoint-guid} [--allow-unprotected-audio]、--resume {transaction-guid}、--remove-product-reference {endpoint-guid}、--restore {endpoint-guid} 或 --resume-restore {restore-guid}；GUI 可附加 --result-id {request-guid} --result-user-sid {user-sid}")
+            (error + L"\n\n支持的请求：--install {endpoint-guid} [...]、--migrate-global {endpoint-guid}、--reapply {endpoint-guid} [--confirm-reapply]、--install-global {endpoint-guid} [--allow-unprotected-audio]、--resume {transaction-guid}、--remove-product-reference {endpoint-guid}、--restore {endpoint-guid} 或 --resume-restore {restore-guid}；GUI 可附加 --result-id {request-guid} --result-user-sid {user-sid}")
                 .c_str(),
             L"APO 安装管理器请求无效",
             MB_OK | MB_ICONERROR | MB_SETFOREGROUND);

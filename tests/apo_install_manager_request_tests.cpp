@@ -61,14 +61,37 @@ int main() {
             request.action == ApoInstallManagerAction::ReapplySelectedEndpoint &&
             request.endpointGuids.size() == 1 &&
             request.endpointGuids.front() == L"{01234567-89AB-CDEF-0123-456789ABCDEF}" &&
-            request.transactionId.empty(),
+            request.transactionId.empty() && !request.confirmReapply,
         "reapply accepts and canonicalizes exactly one endpoint GUID");
+
+    const std::vector<std::wstring_view> confirmedReapplyArguments{
+        L"--reapply", L"{01234567-89ab-cdef-0123-456789abcdef}",
+        L"--confirm-reapply"};
+    failures += !Expect(ParseApoInstallManagerRequest(
+            confirmedReapplyArguments, &request, &error) &&
+            request.action == ApoInstallManagerAction::ReapplySelectedEndpoint &&
+            request.endpointGuids.size() == 1 && request.confirmReapply,
+        "explicit reapply confirmation is accepted only with the reapply action");
 
     const std::vector<std::wstring_view> extraReapplyArguments{
         L"--reapply", L"{01234567-89AB-CDEF-0123-456789ABCDEF}", L"extra"};
     failures += !Expect(!ParseApoInstallManagerRequest(
             extraReapplyArguments, &request, &error),
         "reapply rejects extra arguments");
+
+    const std::vector<std::wstring_view> misplacedReapplyConfirmationArguments{
+        L"--reapply", L"--confirm-reapply",
+        L"{01234567-89AB-CDEF-0123-456789ABCDEF}"};
+    failures += !Expect(!ParseApoInstallManagerRequest(
+            misplacedReapplyConfirmationArguments, &request, &error),
+        "reapply confirmation cannot replace the required endpoint GUID");
+
+    const std::vector<std::wstring_view> restoreWithReapplyConfirmationArguments{
+        L"--restore", L"{01234567-89AB-CDEF-0123-456789ABCDEF}",
+        L"--confirm-reapply"};
+    failures += !Expect(!ParseApoInstallManagerRequest(
+            restoreWithReapplyConfirmationArguments, &request, &error),
+        "reapply confirmation is rejected for restore requests");
 
     const std::vector<std::wstring_view> invalidReapplyArguments{
         L"--reapply", L"C:\\Windows\\System32"};

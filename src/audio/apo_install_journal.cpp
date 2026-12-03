@@ -23,6 +23,8 @@ constexpr std::size_t kMaxStringLength = 32767;
 constexpr std::size_t kMaxRegistryValueSize = 1024 * 1024;
 constexpr std::size_t kMaxRegistryValues = 4096;
 constexpr std::size_t kMaxOperations = 512;
+constexpr wchar_t kFxAssociationValueName[] =
+    L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},0";
 
 void SetError(std::wstring* errorMessage, const std::wstring& message) {
     if (errorMessage != nullptr) *errorMessage = message;
@@ -108,6 +110,76 @@ ApoFxRegistryValue MakeEfxMultiString(
     return value;
 }
 
+bool ValidAudioInterfaceSnapshot(const ApoAudioInterfaceFxSnapshot& snapshot);
+
+ApoEndpointFxSnapshot AsEndpointFxSnapshot(
+    const ApoEndpointFxSnapshot& endpoint,
+    const ApoAudioInterfaceFxSnapshot& interfaceFx) {
+    ApoEndpointFxSnapshot result;
+    result.endpointId = endpoint.endpointId;
+    result.endpointGuid = endpoint.endpointGuid;
+    result.keyExists = interfaceFx.keyExists;
+    result.values = interfaceFx.values;
+    return result;
+}
+
+bool BuildAudioInterfaceCompositeOperation(
+    const ApoInstallJournalDeviceSnapshot& current,
+    const std::vector<std::wstring>& targetChain,
+    ApoInstallJournalOperation* operation,
+    bool* needed,
+    std::wstring* errorMessage) {
+    if (operation == nullptr || needed == nullptr ||
+        !ValidAudioInterfaceSnapshot(current.audioInterfaceFx) ||
+        !current.audioInterfaceFx.available ||
+        !current.audioInterfaceFx.keyExists) {
+        SetError(errorMessage,
+            L"所选端点未解析到带有效 FX\0 关联属性的音频接口");
+        return false;
+    }
+    const auto interfaceFx = AsEndpointFxSnapshot(current.endpointFx,
+        current.audioInterfaceFx);
+    std::vector<std::wstring> existingChain;
+    if (!ExtractApoEndpointEfxChain(interfaceFx, &existingChain)) {
+        SetError(errorMessage,
+            L"无法安全解析所选音频接口的 EFX 效果顺序");
+        return false;
+    }
+    std::size_t targetIndex = 0;
+    for (const auto& clsid : existingChain) {
+        while (targetIndex < targetChain.size() &&
+            !SameName(targetChain[targetIndex], clsid)) {
+            ++targetIndex;
+        }
+        if (targetIndex == targetChain.size()) {
+            SetError(errorMessage,
+                L"接口级 Composite EFX 含端点效果链以外的 APO；为保留 OEM 顺序拒绝覆盖");
+            return false;
+        }
+        ++targetIndex;
+    }
+    const auto* existingComposite = FindValue(interfaceFx,
+        kCompositeEfxEndpointEffectValueName);
+    const auto desired = MakeEfxMultiString(targetChain);
+    if (!ValidValue(desired) || desired.data.empty()) {
+        SetError(errorMessage, L"无法构造接口级 Composite EFX 值");
+        return false;
+    }
+    *needed = existingComposite == nullptr ||
+        !SameFxValue(std::optional<ApoFxRegistryValue>(*existingComposite), desired);
+    if (!*needed) return true;
+    ApoInstallJournalOperation result;
+    result.kind = ApoInstallJournalOperationKind::SetFxValue;
+    result.storeKind = ApoInstallJournalStoreKind::AudioInterfaceFx;
+    result.valueName = kCompositeEfxEndpointEffectValueName;
+    result.expectedKeyExists = true;
+    if (existingComposite != nullptr) result.expectedCurrent = *existingComposite;
+    result.desiredKeyExists = true;
+    result.desiredValue = desired;
+    *operation = std::move(result);
+    return true;
+}
+
 bool ValidSnapshot(const ApoEndpointFxSnapshot& snapshot) {
     if (!ValidString(snapshot.endpointId, false) ||
         !ValidString(snapshot.endpointGuid, false) ||
@@ -123,6 +195,55 @@ bool ValidSnapshot(const ApoEndpointFxSnapshot& snapshot) {
         }
     }
     return true;
+}
+
+bool ValidAudioInterfaceSnapshot(const ApoAudioInterfaceFxSnapshot& snapshot) {
+    if (!snapshot.available) {
+        return snapshot.interfaceId.empty() && snapshot.pinCategoryGuid.empty() &&
+            !snapshot.keyExists && snapshot.values.empty();
+    }
+    if (!ValidString(snapshot.interfaceId, false) ||
+        !ValidString(snapshot.pinCategoryGuid, false) ||
+        snapshot.values.size() > kMaxRegistryValues ||
+        (!snapshot.keyExists && !snapshot.values.empty())) {
+        return false;
+    }
+    GUID pinCategory{};
+    if (FAILED(CLSIDFromString(snapshot.pinCategoryGuid.c_str(), &pinCategory))) {
+        return false;
+    }
+    for (std::size_t index = 0; index < snapshot.values.size(); ++index) {
+        if (!ValidValue(snapshot.values[index])) return false;
+        for (std::size_t prior = 0; prior < index; ++prior) {
+            if (SameName(snapshot.values[prior].name, snapshot.values[index].name)) {
+                return false;
+            }
+        }
+    }
+    const auto association = std::find_if(snapshot.values.begin(),
+        snapshot.values.end(), [](const ApoFxRegistryValue& value) {
+            return SameName(value.name, kFxAssociationValueName);
+        });
+    if (association == snapshot.values.end() || association->type != REG_SZ ||
+        association->data.size() < sizeof(wchar_t) ||
+        association->data.size() % sizeof(wchar_t) != 0) {
+        return false;
+    }
+    const auto* associationText = reinterpret_cast<const wchar_t*>(
+        association->data.data());
+    const std::size_t associationLength = association->data.size() / sizeof(wchar_t);
+    if (associationText[associationLength - 1] != L'\0' ||
+        std::find(associationText, associationText + associationLength - 1,
+            L'\0') != associationText + associationLength - 1) {
+        return false;
+    }
+    GUID associationGuid{};
+    if (FAILED(CLSIDFromString(associationText, &associationGuid)) ||
+        FAILED(CLSIDFromString(snapshot.pinCategoryGuid.c_str(), &pinCategory))) {
+        return false;
+    }
+    return InlineIsEqualGUID(associationGuid, GUID_NULL) ||
+        InlineIsEqualGUID(associationGuid, pinCategory);
 }
 
 bool MatchesDeviceIdentity(const ApoInstallJournal& journal,
@@ -142,7 +263,36 @@ bool MatchesDeviceIdentity(const ApoInstallJournal& journal,
         SameName(journal.componentInstanceId, current.componentInstanceId) &&
         SameName(journal.componentHardwareId, current.componentHardwareId) &&
         SameName(journal.publishedInfPath, current.publishedInfPath) &&
-        SameName(journal.driverVersion, current.driverVersion);
+        SameName(journal.driverVersion, current.driverVersion) &&
+        (!journal.originalAudioInterfaceFx.available ||
+            (current.audioInterfaceFx.available &&
+                SameName(journal.originalAudioInterfaceFx.interfaceId,
+                    current.audioInterfaceFx.interfaceId) &&
+                SameName(journal.originalAudioInterfaceFx.pinCategoryGuid,
+                    current.audioInterfaceFx.pinCategoryGuid)));
+}
+
+bool MatchesExpected(const ApoInstallJournalOperation& operation,
+    bool keyExists, const std::vector<ApoFxRegistryValue>& values);
+bool MatchesDesired(const ApoInstallJournalOperation& operation,
+    bool keyExists, const std::vector<ApoFxRegistryValue>& values);
+
+bool GetOperationValues(const ApoInstallJournalDeviceSnapshot& snapshot,
+    ApoInstallJournalStoreKind storeKind, bool* keyExists,
+    const std::vector<ApoFxRegistryValue>** values) {
+    if (keyExists == nullptr || values == nullptr) return false;
+    if (storeKind == ApoInstallJournalStoreKind::EndpointFx) {
+        *keyExists = snapshot.endpointFx.keyExists;
+        *values = &snapshot.endpointFx.values;
+        return true;
+    }
+    if (storeKind == ApoInstallJournalStoreKind::AudioInterfaceFx &&
+        snapshot.audioInterfaceFx.available) {
+        *keyExists = snapshot.audioInterfaceFx.keyExists;
+        *values = &snapshot.audioInterfaceFx.values;
+        return true;
+    }
+    return false;
 }
 
 bool IsSha256(std::wstring_view value) {
@@ -209,6 +359,18 @@ public:
         if (!PutString(snapshot.endpointId) || !PutString(snapshot.endpointGuid)) {
             return false;
         }
+        PutU8(snapshot.keyExists ? 1 : 0);
+        PutU32(static_cast<std::uint32_t>(snapshot.values.size()));
+        for (const auto& value : snapshot.values) {
+            if (!PutValue(value)) return false;
+        }
+        return bytes_.size() <= kMaxJournalSize;
+    }
+
+    bool PutAudioInterfaceSnapshot(const ApoAudioInterfaceFxSnapshot& snapshot) {
+        PutU8(snapshot.available ? 1 : 0);
+        if (!PutString(snapshot.interfaceId) ||
+            !PutString(snapshot.pinCategoryGuid)) return false;
         PutU8(snapshot.keyExists ? 1 : 0);
         PutU32(static_cast<std::uint32_t>(snapshot.values.size()));
         for (const auto& value : snapshot.values) {
@@ -332,6 +494,31 @@ public:
         return true;
     }
 
+    bool GetAudioInterfaceSnapshot(ApoAudioInterfaceFxSnapshot* snapshot) {
+        if (snapshot == nullptr) return false;
+        ApoAudioInterfaceFxSnapshot result;
+        std::uint8_t available = 0;
+        std::uint8_t keyExists = 0;
+        std::uint32_t valueCount = 0;
+        if (!GetU8(&available) || available > 1 ||
+            !GetString(&result.interfaceId) ||
+            !GetString(&result.pinCategoryGuid) ||
+            !GetU8(&keyExists) || keyExists > 1 || !GetU32(&valueCount) ||
+            valueCount > kMaxRegistryValues) {
+            return false;
+        }
+        result.available = available != 0;
+        result.keyExists = keyExists != 0;
+        result.values.reserve(valueCount);
+        for (std::uint32_t index = 0; index < valueCount; ++index) {
+            ApoFxRegistryValue value;
+            if (!GetValue(&value)) return false;
+            result.values.push_back(std::move(value));
+        }
+        *snapshot = std::move(result);
+        return true;
+    }
+
     bool AtEnd() const noexcept { return offset_ == size_; }
     std::size_t remaining() const noexcept { return size_ - offset_; }
 
@@ -375,6 +562,8 @@ bool SerializePayload(const ApoInstallJournal& journal,
     writer.PutString(journal.packageSha256);
     writer.PutString(journal.catalogSha256);
     if (!writer.PutSnapshot(journal.originalFx) ||
+        (journal.schemaVersion >= 2 &&
+            !writer.PutAudioInterfaceSnapshot(journal.originalAudioInterfaceFx)) ||
         journal.operations.size() > kMaxOperations) {
         return false;
     }
@@ -382,6 +571,9 @@ bool SerializePayload(const ApoInstallJournal& journal,
     for (const auto& operation : journal.operations) {
         writer.PutU32(static_cast<std::uint32_t>(operation.kind));
         writer.PutU32(static_cast<std::uint32_t>(operation.state));
+        if (journal.schemaVersion >= 2) {
+            writer.PutU32(static_cast<std::uint32_t>(operation.storeKind));
+        }
         if (!writer.PutString(operation.valueName)) return false;
         writer.PutU8(operation.expectedKeyExists ? 1 : 0);
         if (!writer.PutOptionalValue(operation.expectedCurrent)) return false;
@@ -421,6 +613,8 @@ bool DeserializePayload(const std::uint8_t* data, std::size_t size,
         !reader.GetString(&decoded.packageSha256) ||
         !reader.GetString(&decoded.catalogSha256) ||
         !reader.GetSnapshot(&decoded.originalFx) ||
+        (decoded.schemaVersion >= 2 &&
+            !reader.GetAudioInterfaceSnapshot(&decoded.originalAudioInterfaceFx)) ||
         !reader.GetU32(&operationCount) || operationCount > kMaxOperations) {
         return false;
     }
@@ -430,9 +624,11 @@ bool DeserializePayload(const std::uint8_t* data, std::size_t size,
         ApoInstallJournalOperation operation;
         std::uint32_t kind = 0;
         std::uint32_t state = 0;
+        std::uint32_t storeKind = 0;
         std::uint8_t expectedKeyExists = 0;
         std::uint8_t desiredKeyExists = 0;
         if (!reader.GetU32(&kind) || !reader.GetU32(&state) ||
+            (decoded.schemaVersion >= 2 && !reader.GetU32(&storeKind)) ||
             !reader.GetString(&operation.valueName) ||
             !reader.GetU8(&expectedKeyExists) || expectedKeyExists > 1 ||
             !reader.GetOptionalValue(&operation.expectedCurrent) ||
@@ -441,6 +637,7 @@ bool DeserializePayload(const std::uint8_t* data, std::size_t size,
             return false;
         }
         operation.kind = static_cast<ApoInstallJournalOperationKind>(kind);
+        operation.storeKind = static_cast<ApoInstallJournalStoreKind>(storeKind);
         operation.state = static_cast<ApoInstallJournalOperationState>(state);
         operation.expectedKeyExists = expectedKeyExists != 0;
         operation.desiredKeyExists = desiredKeyExists != 0;
@@ -451,40 +648,51 @@ bool DeserializePayload(const std::uint8_t* data, std::size_t size,
     return true;
 }
 
-bool IsOptionalValueEqual(const ApoEndpointFxSnapshot& snapshot,
+bool IsOptionalValueEqual(const std::vector<ApoFxRegistryValue>& values,
     std::wstring_view name, const std::optional<ApoFxRegistryValue>& expected) {
-    return SameFxValue(FindOptionalValue(snapshot, name), expected);
+    const auto found = std::find_if(values.begin(), values.end(),
+        [name](const ApoFxRegistryValue& value) {
+            return SameName(value.name, name);
+        });
+    return SameFxValue(found == values.end()
+            ? std::optional<ApoFxRegistryValue>{}
+            : std::optional<ApoFxRegistryValue>{*found}, expected);
 }
 
 bool MatchesExpected(const ApoInstallJournalOperation& operation,
-    const ApoEndpointFxSnapshot& current) {
-    if (current.keyExists != operation.expectedKeyExists) return false;
+    bool keyExists, const std::vector<ApoFxRegistryValue>& values) {
+    if (keyExists != operation.expectedKeyExists) return false;
     switch (operation.kind) {
     case ApoInstallJournalOperationKind::EnsureFxPropertiesKey:
-        return !current.keyExists && current.values.empty();
+        return !keyExists && values.empty();
     case ApoInstallJournalOperationKind::SetFxValue:
     case ApoInstallJournalOperationKind::DeleteFxValue:
-        return current.keyExists && IsOptionalValueEqual(current,
+        return keyExists && IsOptionalValueEqual(values,
             operation.valueName, operation.expectedCurrent);
     case ApoInstallJournalOperationKind::RemoveFxPropertiesKeyIfEmpty:
-        return current.keyExists && current.values.empty();
+        return keyExists && values.empty();
     }
     return false;
 }
 
 bool MatchesDesired(const ApoInstallJournalOperation& operation,
-    const ApoEndpointFxSnapshot& current) {
-    if (current.keyExists != operation.desiredKeyExists) return false;
+    bool keyExists, const std::vector<ApoFxRegistryValue>& values) {
+    if (keyExists != operation.desiredKeyExists) return false;
     switch (operation.kind) {
     case ApoInstallJournalOperationKind::EnsureFxPropertiesKey:
-        return current.keyExists;
+        return keyExists;
     case ApoInstallJournalOperationKind::SetFxValue:
-        return current.keyExists && IsOptionalValueEqual(current,
+        return keyExists && IsOptionalValueEqual(values,
             operation.valueName, operation.desiredValue);
-    case ApoInstallJournalOperationKind::DeleteFxValue:
-        return current.keyExists && FindValue(current, operation.valueName) == nullptr;
+    case ApoInstallJournalOperationKind::DeleteFxValue: {
+        const auto found = std::find_if(values.begin(), values.end(),
+            [&operation](const ApoFxRegistryValue& value) {
+                return SameName(value.name, operation.valueName);
+            });
+        return keyExists && found == values.end();
+    }
     case ApoInstallJournalOperationKind::RemoveFxPropertiesKeyIfEmpty:
-        return !current.keyExists && current.values.empty();
+        return !keyExists && values.empty();
     }
     return false;
 }
@@ -533,8 +741,11 @@ bool AdvanceOperation(ApoInstallJournal* journal, std::size_t operationIndex,
             : L"只有已持久化意图的操作才能标记完成");
         return false;
     }
-    if (!MatchesDesired(operation, current.endpointFx)) {
-        SetError(errorMessage, L"当前端点值尚未达到日志记录的目标状态");
+    bool keyExists = false;
+    const std::vector<ApoFxRegistryValue>* values = nullptr;
+    if (!GetOperationValues(current, operation.storeKind, &keyExists, &values) ||
+        !MatchesDesired(operation, keyExists, *values)) {
+        SetError(errorMessage, L"当前效果存储尚未达到日志记录的目标状态");
         return false;
     }
     operation.state = ApoInstallJournalOperationState::Applied;
@@ -608,7 +819,8 @@ bool ValidateApoInstallJournal(const ApoInstallJournal& journal,
         SetError(errorMessage, message);
         return false;
     };
-    if (journal.schemaVersion != 1 || journal.revision == 0 ||
+    if ((journal.schemaVersion != 1 && journal.schemaVersion != 2) ||
+        journal.revision == 0 ||
         !ValidString(journal.transactionId, false) ||
         !ValidString(journal.relatedTransactionId) ||
         !ValidString(journal.endpointId, false) ||
@@ -624,7 +836,14 @@ bool ValidateApoInstallJournal(const ApoInstallJournal& journal,
         !ValidString(journal.catalogSha256) ||
         !ValidString(journal.lastError) ||
         !IsSha256(journal.packageSha256) || !IsSha256(journal.catalogSha256) ||
-        !ValidSnapshot(journal.originalFx) || journal.osBuild < 19041 ||
+        !ValidSnapshot(journal.originalFx) ||
+        (journal.schemaVersion == 1 &&
+            (journal.originalAudioInterfaceFx.available ||
+                !journal.originalAudioInterfaceFx.interfaceId.empty() ||
+                !journal.originalAudioInterfaceFx.values.empty())) ||
+        (journal.schemaVersion >= 2 &&
+            !ValidAudioInterfaceSnapshot(journal.originalAudioInterfaceFx)) ||
+        journal.osBuild < 19041 ||
         journal.operations.size() > kMaxOperations) {
         return fail(L"事务日志身份、版本、摘要或快照字段无效");
     }
@@ -633,14 +852,31 @@ bool ValidateApoInstallJournal(const ApoInstallJournal& journal,
         return fail(L"原始 FxProperties 快照与事务端点身份不一致");
     }
 
-    bool keyExists = journal.originalFx.keyExists;
-    std::vector<ApoFxRegistryValue> simulatedValues = journal.originalFx.values;
+    struct SimulatedStore {
+        bool keyExists = false;
+        std::vector<ApoFxRegistryValue> values;
+    } endpointStore{journal.originalFx.keyExists, journal.originalFx.values},
+      interfaceStore{journal.originalAudioInterfaceFx.keyExists,
+          journal.originalAudioInterfaceFx.values};
     std::size_t intentCount = 0;
     bool sawUnapplied = false;
     bool sawConflict = false;
     for (std::size_t index = 0; index < journal.operations.size(); ++index) {
         const auto& operation = journal.operations[index];
-        if (operation.expectedKeyExists != keyExists) {
+        if (operation.storeKind > ApoInstallJournalStoreKind::AudioInterfaceFx ||
+            (journal.schemaVersion == 1 &&
+                operation.storeKind != ApoInstallJournalStoreKind::EndpointFx) ||
+            (operation.storeKind == ApoInstallJournalStoreKind::AudioInterfaceFx &&
+                (!journal.originalAudioInterfaceFx.available ||
+                    (!SameName(operation.valueName,
+                            kCompositeEfxEndpointEffectValueName) &&
+                        !SameName(operation.valueName,
+                            kLegacyEfxEndpointEffectValueName))))) {
+            return fail(L"操作目标效果存储无效或未包含在原始快照中");
+        }
+        auto& store = operation.storeKind == ApoInstallJournalStoreKind::EndpointFx
+            ? endpointStore : interfaceStore;
+        if (operation.expectedKeyExists != store.keyExists) {
             return fail(L"操作序列中的 FxProperties 键状态不连续");
         }
         if (operation.state == ApoInstallJournalOperationState::IntentDurable) {
@@ -661,14 +897,14 @@ bool ValidateApoInstallJournal(const ApoInstallJournal& journal,
         case ApoInstallJournalOperationKind::EnsureFxPropertiesKey:
             if (operation.expectedKeyExists || operation.desiredKeyExists != true ||
                 !operation.valueName.empty() || operation.expectedCurrent.has_value() ||
-                operation.desiredValue.has_value() || keyExists ||
-                !simulatedValues.empty()) {
+                operation.desiredValue.has_value() || store.keyExists ||
+                !store.values.empty()) {
                 return fail(L"创建 FxProperties 键的操作字段无效");
             }
-            keyExists = true;
+            store.keyExists = true;
             break;
         case ApoInstallJournalOperationKind::SetFxValue: {
-            if (!keyExists || !operation.desiredKeyExists ||
+            if (!store.keyExists || !operation.desiredKeyExists ||
                 !ValidString(operation.valueName, false) ||
                 !operation.desiredValue.has_value() ||
                 !ValidValue(*operation.desiredValue) ||
@@ -680,24 +916,24 @@ bool ValidateApoInstallJournal(const ApoInstallJournal& journal,
                 SameFxValue(operation.expectedCurrent, operation.desiredValue)) {
                 return fail(L"设置 FxProperties 值的操作字段无效");
             }
-            const auto current = std::find_if(simulatedValues.begin(), simulatedValues.end(),
+            const auto current = std::find_if(store.values.begin(), store.values.end(),
                 [&operation](const ApoFxRegistryValue& value) {
                     return SameName(value.name, operation.valueName);
                 });
             std::optional<ApoFxRegistryValue> currentValue;
-            if (current != simulatedValues.end()) currentValue = *current;
+            if (current != store.values.end()) currentValue = *current;
             if (!SameFxValue(currentValue, operation.expectedCurrent)) {
                 return fail(L"设置 FxProperties 值的前置值与原始快照不一致");
             }
-            if (current == simulatedValues.end()) {
-                simulatedValues.push_back(*operation.desiredValue);
+            if (current == store.values.end()) {
+                store.values.push_back(*operation.desiredValue);
             } else {
                 *current = *operation.desiredValue;
             }
             break;
         }
         case ApoInstallJournalOperationKind::DeleteFxValue: {
-            if (!keyExists || !operation.desiredKeyExists ||
+            if (!store.keyExists || !operation.desiredKeyExists ||
                 !ValidString(operation.valueName, false) ||
                 !operation.expectedCurrent.has_value() ||
                 !ValidValue(*operation.expectedCurrent) ||
@@ -705,26 +941,29 @@ bool ValidateApoInstallJournal(const ApoInstallJournal& journal,
                 operation.desiredValue.has_value()) {
                 return fail(L"删除 FxProperties 值的操作字段无效");
             }
-            const auto current = std::find_if(simulatedValues.begin(), simulatedValues.end(),
+            const auto current = std::find_if(store.values.begin(), store.values.end(),
                 [&operation](const ApoFxRegistryValue& value) {
                     return SameName(value.name, operation.valueName);
                 });
-            if (current == simulatedValues.end() ||
+            if (current == store.values.end() ||
                 !SameFxValue(std::optional<ApoFxRegistryValue>(*current),
                     operation.expectedCurrent)) {
                 return fail(L"删除 FxProperties 值的前置值与原始快照不一致");
             }
-            simulatedValues.erase(current);
+            store.values.erase(current);
             break;
         }
         case ApoInstallJournalOperationKind::RemoveFxPropertiesKeyIfEmpty:
-            if (!keyExists || operation.desiredKeyExists ||
+            if (!store.keyExists || operation.desiredKeyExists ||
                 !operation.valueName.empty() || operation.expectedCurrent.has_value() ||
-                operation.desiredValue.has_value() || !simulatedValues.empty() ||
-                index + 1 != journal.operations.size()) {
+                operation.desiredValue.has_value() || !store.values.empty() ||
+                std::any_of(journal.operations.begin() + index + 1,
+                    journal.operations.end(), [&operation](const auto& later) {
+                        return later.storeKind == operation.storeKind;
+                    })) {
                 return fail(L"删除空 FxProperties 键的操作字段或位置无效");
             }
-            keyExists = false;
+            store.keyExists = false;
             break;
         default:
             return fail(L"事务日志包含未知的操作类型");
@@ -771,6 +1010,8 @@ bool BuildApoInstallJournalForEndpoint(
         !ValidString(packageSha256, false) || !IsSha256(packageSha256) ||
         !ValidString(catalogSha256, false) || !IsSha256(catalogSha256) ||
         !ValidSnapshot(current.endpointFx) ||
+        !ValidAudioInterfaceSnapshot(current.audioInterfaceFx) ||
+        !current.audioInterfaceFx.available ||
         !HasValidEndpointGuidIdentity(current.endpointFx) ||
         !ValidString(current.endpointInstanceId, false) ||
         !ValidString(current.parentInstanceId, false) ||
@@ -862,6 +1103,7 @@ bool BuildApoInstallJournalForEndpoint(
     prepared.packageSha256 = std::move(packageSha256);
     prepared.catalogSha256 = std::move(catalogSha256);
     prepared.originalFx = current.endpointFx;
+    prepared.originalAudioInterfaceFx = current.audioInterfaceFx;
 
     if (existingProductReference) {
         std::array<wchar_t, 40> componentizedClsidBuffer{};
@@ -917,6 +1159,16 @@ bool BuildApoInstallJournalForEndpoint(
                 prepared.operations.push_back(std::move(setComposite));
             }
         }
+        ApoInstallJournalOperation interfaceComposite;
+        bool addInterfaceComposite = false;
+        if (!BuildAudioInterfaceCompositeOperation(current, existingEfxChain,
+                &interfaceComposite, &addInterfaceComposite, errorMessage)) {
+            return false;
+        }
+        if (addInterfaceComposite) {
+            prepared.operations.insert(prepared.operations.begin(),
+                std::move(interfaceComposite));
+        }
         if (!ValidateApoInstallJournal(prepared, errorMessage)) return false;
         *journal = std::move(prepared);
         return true;
@@ -955,6 +1207,16 @@ bool BuildApoInstallJournalForEndpoint(
         return false;
     }
     prepared.operations.push_back(std::move(setComposite));
+    ApoInstallJournalOperation interfaceComposite;
+    bool addInterfaceComposite = false;
+    if (!BuildAudioInterfaceCompositeOperation(current, existingEfxChain,
+            &interfaceComposite, &addInterfaceComposite, errorMessage)) {
+        return false;
+    }
+    if (addInterfaceComposite) {
+        prepared.operations.insert(prepared.operations.begin(),
+            std::move(interfaceComposite));
+    }
     if (!ValidateApoInstallJournal(prepared, errorMessage)) return false;
     *journal = std::move(prepared);
     return true;
@@ -982,6 +1244,7 @@ bool BuildApoComponentizedMigrationJournalForEndpoint(
         return false;
     }
     if (!ValidSnapshot(current.endpointFx) ||
+        !ValidAudioInterfaceSnapshot(current.audioInterfaceFx) ||
         !HasValidEndpointGuidIdentity(current.endpointFx)) {
         SetError(errorMessage, L"组件化迁移的端点 FxProperties 快照或 GUID 无效");
         return false;
@@ -1046,7 +1309,17 @@ bool BuildApoComponentizedMigrationJournalForEndpoint(
     prepared.packageSha256 = std::move(packageSha256);
     prepared.catalogSha256 = std::move(catalogSha256);
     prepared.originalFx = current.endpointFx;
+    prepared.originalAudioInterfaceFx = current.audioInterfaceFx;
 
+    ApoInstallJournalOperation interfaceComposite;
+    bool addInterfaceComposite = false;
+    if (!BuildAudioInterfaceCompositeOperation(current, migratedChain,
+            &interfaceComposite, &addInterfaceComposite, errorMessage)) {
+        return false;
+    }
+    if (addInterfaceComposite) {
+        prepared.operations.push_back(std::move(interfaceComposite));
+    }
     ApoInstallJournalOperation replaceComposite;
     replaceComposite.kind = ApoInstallJournalOperationKind::SetFxValue;
     replaceComposite.valueName = kCompositeEfxEndpointEffectValueName;
@@ -1069,6 +1342,8 @@ ApoInstallJournalRecoveryPlan PlanApoInstallJournalRecovery(
         return plan;
     }
     if (!ValidSnapshot(current.endpointFx) ||
+        (journal.originalAudioInterfaceFx.available &&
+            !ValidAudioInterfaceSnapshot(current.audioInterfaceFx)) ||
         !ValidString(current.endpointInstanceId, false) ||
         !ValidString(current.parentInstanceId, false) ||
         !ValidString(current.componentInstanceId) ||
@@ -1107,13 +1382,23 @@ ApoInstallJournalRecoveryPlan PlanApoInstallJournalRecovery(
     }
 
     const auto& operation = journal.operations[operationIndex];
+    bool operationKeyExists = false;
+    const std::vector<ApoFxRegistryValue>* operationValues = nullptr;
+    if (!GetOperationValues(current, operation.storeKind,
+            &operationKeyExists, &operationValues)) {
+        plan.action = ApoInstallJournalRecoveryAction::InvalidSnapshot;
+        plan.reason = L"事务目标效果存储当前不可用";
+        return plan;
+    }
     if (operation.state == ApoInstallJournalOperationState::Conflict) {
         plan.action = ApoInstallJournalRecoveryAction::Conflict;
         plan.reason = L"该事务操作已被标记为冲突，需要人工核对";
         return plan;
     }
-    const bool matchesExpected = MatchesExpected(operation, current.endpointFx);
-    const bool matchesDesired = MatchesDesired(operation, current.endpointFx);
+    const bool matchesExpected = MatchesExpected(operation,
+        operationKeyExists, *operationValues);
+    const bool matchesDesired = MatchesDesired(operation,
+        operationKeyExists, *operationValues);
     if (operation.state == ApoInstallJournalOperationState::Planned && matchesExpected) {
         plan.action = ApoInstallJournalRecoveryAction::Execute;
         plan.reason = L"当前值仍匹配操作前状态；执行前必须先持久化写入意图";
@@ -1154,56 +1439,80 @@ bool BuildApoInstallRestoreJournal(const ApoInstallJournal& installation,
         return false;
     }
 
-    ApoEndpointFxSnapshot installed = installation.originalFx;
+    ApoEndpointFxSnapshot installedEndpoint = installation.originalFx;
+    ApoAudioInterfaceFxSnapshot installedInterface =
+        installation.originalAudioInterfaceFx;
     for (const auto& operation : installation.operations) {
+        bool* keyExists = operation.storeKind == ApoInstallJournalStoreKind::EndpointFx
+            ? &installedEndpoint.keyExists : &installedInterface.keyExists;
+        auto* values = operation.storeKind == ApoInstallJournalStoreKind::EndpointFx
+            ? &installedEndpoint.values : &installedInterface.values;
         switch (operation.kind) {
         case ApoInstallJournalOperationKind::EnsureFxPropertiesKey:
-            installed.keyExists = true;
+            *keyExists = true;
             break;
         case ApoInstallJournalOperationKind::SetFxValue: {
-            const auto found = std::find_if(installed.values.begin(), installed.values.end(),
+            const auto found = std::find_if(values->begin(), values->end(),
                 [&operation](const ApoFxRegistryValue& value) {
                     return SameName(value.name, operation.valueName);
                 });
-            if (found == installed.values.end()) {
-                installed.values.push_back(*operation.desiredValue);
+            if (found == values->end()) {
+                values->push_back(*operation.desiredValue);
             } else {
                 *found = *operation.desiredValue;
             }
             break;
         }
         case ApoInstallJournalOperationKind::DeleteFxValue: {
-            const auto found = std::find_if(installed.values.begin(), installed.values.end(),
+            const auto found = std::find_if(values->begin(), values->end(),
                 [&operation](const ApoFxRegistryValue& value) {
                     return SameName(value.name, operation.valueName);
                 });
-            if (found != installed.values.end()) installed.values.erase(found);
+            if (found != values->end()) values->erase(found);
             break;
         }
         case ApoInstallJournalOperationKind::RemoveFxPropertiesKeyIfEmpty:
-            if (!installed.values.empty()) {
+            if (!values->empty()) {
                 SetError(errorMessage, L"安装日志中的空键删除操作无法按记录重放");
                 return false;
             }
-            installed.keyExists = false;
+            *keyExists = false;
             break;
         }
     }
 
     const auto restorePlan = PlanApoEndpointFxRestore(
-        installation.originalFx, installed, current.endpointFx);
+        installation.originalFx, installedEndpoint, current.endpointFx);
     if (restorePlan.status != ApoEndpointFxRestorePlanStatus::Ready &&
         restorePlan.status != ApoEndpointFxRestorePlanStatus::NoChanges) {
         SetError(errorMessage, restorePlan.reason);
         return false;
     }
+    ApoEndpointFxRestorePlan interfaceRestorePlan;
+    if (installation.originalAudioInterfaceFx.available) {
+        const auto originalInterface = AsEndpointFxSnapshot(
+            current.endpointFx, installation.originalAudioInterfaceFx);
+        const auto installedInterfaceFx = AsEndpointFxSnapshot(
+            current.endpointFx, installedInterface);
+        const auto currentInterfaceFx = AsEndpointFxSnapshot(
+            current.endpointFx, current.audioInterfaceFx);
+        interfaceRestorePlan = PlanApoEndpointFxRestore(originalInterface,
+            installedInterfaceFx, currentInterfaceFx);
+        if (interfaceRestorePlan.status != ApoEndpointFxRestorePlanStatus::Ready &&
+            interfaceRestorePlan.status != ApoEndpointFxRestorePlanStatus::NoChanges) {
+            SetError(errorMessage, interfaceRestorePlan.reason);
+            return false;
+        }
+    }
+    const bool hasRestoreOperations =
+        restorePlan.status == ApoEndpointFxRestorePlanStatus::Ready ||
+        interfaceRestorePlan.status == ApoEndpointFxRestorePlanStatus::Ready;
 
     ApoInstallJournal restore;
     restore.transactionId = std::move(restoreTransactionId);
     restore.relatedTransactionId = installation.transactionId;
-    restore.phase = restorePlan.status == ApoEndpointFxRestorePlanStatus::NoChanges
-        ? ApoInstallJournalPhase::Restored
-        : ApoInstallJournalPhase::RestorePending;
+    restore.phase = hasRestoreOperations ? ApoInstallJournalPhase::RestorePending
+        : ApoInstallJournalPhase::Restored;
     restore.endpointId = installation.endpointId;
     restore.endpointGuid = installation.endpointGuid;
     restore.endpointInstanceId = installation.endpointInstanceId;
@@ -1217,47 +1526,60 @@ bool BuildApoInstallRestoreJournal(const ApoInstallJournal& installation,
     restore.packageSha256 = installation.packageSha256;
     restore.catalogSha256 = installation.catalogSha256;
     restore.originalFx = current.endpointFx;
+    restore.originalAudioInterfaceFx = current.audioInterfaceFx;
 
-    for (const auto& valueRestore : restorePlan.values) {
-        ApoInstallJournalOperation operation;
-        operation.valueName = valueRestore.name;
-        operation.expectedKeyExists = true;
-        operation.expectedCurrent = valueRestore.expectedCurrent;
-        operation.desiredKeyExists = true;
-        if (valueRestore.restoreTo.has_value()) {
-            operation.kind = ApoInstallJournalOperationKind::SetFxValue;
-            operation.desiredValue = valueRestore.restoreTo;
-        } else {
-            operation.kind = ApoInstallJournalOperationKind::DeleteFxValue;
-        }
-        restore.operations.push_back(std::move(operation));
-    }
-
-    if (restorePlan.removeKeyIfEmpty) {
-        auto finalValues = current.endpointFx.values;
-        for (const auto& valueRestore : restorePlan.values) {
-            const auto found = std::find_if(finalValues.begin(), finalValues.end(),
-                [&valueRestore](const ApoFxRegistryValue& value) {
-                    return SameName(value.name, valueRestore.name);
-                });
-            if (valueRestore.restoreTo.has_value()) {
-                if (found == finalValues.end()) {
-                    finalValues.push_back(*valueRestore.restoreTo);
-                } else {
-                    *found = *valueRestore.restoreTo;
-                }
-            } else if (found != finalValues.end()) {
-                finalValues.erase(found);
-            }
-        }
-        if (finalValues.empty()) {
+    const auto appendRestoreOperations = [&restore](
+            const ApoEndpointFxRestorePlan& plan,
+            ApoInstallJournalStoreKind storeKind,
+            const std::vector<ApoFxRegistryValue>& currentValues) {
+        for (const auto& valueRestore : plan.values) {
             ApoInstallJournalOperation operation;
-            operation.kind = ApoInstallJournalOperationKind::RemoveFxPropertiesKeyIfEmpty;
-            operation.expectedKeyExists = true;
-            operation.desiredKeyExists = false;
+            operation.storeKind = storeKind;
+            operation.valueName = valueRestore.name;
+            operation.expectedKeyExists = plan.expectedKeyExists;
+            operation.expectedCurrent = valueRestore.expectedCurrent;
+            operation.desiredKeyExists = plan.restoreKeyExists;
+            if (valueRestore.restoreTo.has_value()) {
+                operation.kind = ApoInstallJournalOperationKind::SetFxValue;
+                operation.desiredValue = valueRestore.restoreTo;
+            } else {
+                operation.kind = ApoInstallJournalOperationKind::DeleteFxValue;
+            }
             restore.operations.push_back(std::move(operation));
         }
-    }
+
+        if (plan.removeKeyIfEmpty) {
+            auto finalValues = currentValues;
+            for (const auto& valueRestore : plan.values) {
+                const auto found = std::find_if(finalValues.begin(), finalValues.end(),
+                    [&valueRestore](const ApoFxRegistryValue& value) {
+                        return SameName(value.name, valueRestore.name);
+                    });
+                if (valueRestore.restoreTo.has_value()) {
+                    if (found == finalValues.end()) {
+                        finalValues.push_back(*valueRestore.restoreTo);
+                    } else {
+                        *found = *valueRestore.restoreTo;
+                    }
+                } else if (found != finalValues.end()) {
+                    finalValues.erase(found);
+                }
+            }
+            if (finalValues.empty()) {
+                ApoInstallJournalOperation operation;
+                operation.kind = ApoInstallJournalOperationKind::RemoveFxPropertiesKeyIfEmpty;
+                operation.storeKind = storeKind;
+                operation.expectedKeyExists = plan.expectedKeyExists;
+                operation.desiredKeyExists = plan.restoreKeyExists;
+                restore.operations.push_back(std::move(operation));
+            }
+        }
+    };
+    appendRestoreOperations(restorePlan, ApoInstallJournalStoreKind::EndpointFx,
+        current.endpointFx.values);
+    appendRestoreOperations(interfaceRestorePlan,
+        ApoInstallJournalStoreKind::AudioInterfaceFx,
+        current.audioInterfaceFx.values);
     if (!ValidateApoInstallJournal(restore, errorMessage)) return false;
     *restoreJournal = std::move(restore);
     return true;
@@ -1296,6 +1618,38 @@ bool BuildApoProductReferenceRemovalJournalForEndpoint(
         SetError(errorMessage, restorePlan.reason);
         return false;
     }
+    ApoEndpointFxRestorePlan interfaceRestorePlan;
+    if (current.audioInterfaceFx.available) {
+        const auto interfaceFx = AsEndpointFxSnapshot(current.endpointFx,
+            current.audioInterfaceFx);
+        const auto interfaceStatus =
+            ClassifyApoEndpointFxSnapshot(interfaceFx).status;
+        if (interfaceStatus == ApoInstallPreflightStatus::ProductApoReferenceFound) {
+            ApoEndpointFxSnapshot cleanedInterfaceFx;
+            if (!RemoveApoProductReferencesFromEndpointFxSnapshot(
+                    interfaceFx, &cleanedInterfaceFx, errorMessage)) {
+                return false;
+            }
+            interfaceRestorePlan = PlanApoEndpointFxRestore(
+                cleanedInterfaceFx, interfaceFx, interfaceFx);
+            if (interfaceRestorePlan.status != ApoEndpointFxRestorePlanStatus::Ready &&
+                interfaceRestorePlan.status != ApoEndpointFxRestorePlanStatus::NoChanges) {
+                SetError(errorMessage, interfaceRestorePlan.reason);
+                return false;
+            }
+        } else if (!IsApoProductReferenceDefinitelyAbsent(interfaceStatus)) {
+            SetError(errorMessage,
+                L"音频接口效果链无法判断是否包含产品 APO，拒绝继续清理");
+            return false;
+        } else {
+            interfaceRestorePlan.status = ApoEndpointFxRestorePlanStatus::NoChanges;
+        }
+    } else if (ClassifyApoEndpointFxSnapshot(current.endpointFx).status ==
+            ApoInstallPreflightStatus::ProductApoReferenceFound) {
+        SetError(errorMessage,
+            L"无法核验所选端点对应的音频接口，拒绝只清理端点层 APO 引用");
+        return false;
+    }
 
     ApoInstallJournal removal;
     removal.transactionId = std::move(removalTransactionId);
@@ -1311,47 +1665,62 @@ bool BuildApoProductReferenceRemovalJournalForEndpoint(
     removal.publishedInfPath = current.publishedInfPath;
     removal.driverVersion = current.driverVersion;
     removal.originalFx = current.endpointFx;
+    removal.originalAudioInterfaceFx = current.audioInterfaceFx;
 
-    for (const auto& valueRestore : restorePlan.values) {
-        ApoInstallJournalOperation operation;
-        operation.valueName = valueRestore.name;
-        operation.expectedKeyExists = true;
-        operation.expectedCurrent = valueRestore.expectedCurrent;
-        operation.desiredKeyExists = true;
-        if (valueRestore.restoreTo.has_value()) {
-            operation.kind = ApoInstallJournalOperationKind::SetFxValue;
-            operation.desiredValue = valueRestore.restoreTo;
-        } else {
-            operation.kind = ApoInstallJournalOperationKind::DeleteFxValue;
-        }
-        removal.operations.push_back(std::move(operation));
-    }
-
-    if (restorePlan.removeKeyIfEmpty) {
-        auto finalValues = current.endpointFx.values;
-        for (const auto& valueRestore : restorePlan.values) {
-            const auto found = std::find_if(finalValues.begin(), finalValues.end(),
-                [&valueRestore](const ApoFxRegistryValue& value) {
-                    return SameName(value.name, valueRestore.name);
-                });
-            if (valueRestore.restoreTo.has_value()) {
-                if (found == finalValues.end()) {
-                    finalValues.push_back(*valueRestore.restoreTo);
-                } else {
-                    *found = *valueRestore.restoreTo;
-                }
-            } else if (found != finalValues.end()) {
-                finalValues.erase(found);
-            }
-        }
-        if (finalValues.empty()) {
+    const auto appendRemovalOperations = [&removal](
+            const ApoEndpointFxRestorePlan& plan,
+            ApoInstallJournalStoreKind storeKind,
+            const std::vector<ApoFxRegistryValue>& currentValues) {
+        for (const auto& valueRestore : plan.values) {
             ApoInstallJournalOperation operation;
-            operation.kind =
-                ApoInstallJournalOperationKind::RemoveFxPropertiesKeyIfEmpty;
-            operation.expectedKeyExists = true;
-            operation.desiredKeyExists = false;
+            operation.storeKind = storeKind;
+            operation.valueName = valueRestore.name;
+            operation.expectedKeyExists = plan.expectedKeyExists;
+            operation.expectedCurrent = valueRestore.expectedCurrent;
+            operation.desiredKeyExists = plan.restoreKeyExists;
+            if (valueRestore.restoreTo.has_value()) {
+                operation.kind = ApoInstallJournalOperationKind::SetFxValue;
+                operation.desiredValue = valueRestore.restoreTo;
+            } else {
+                operation.kind = ApoInstallJournalOperationKind::DeleteFxValue;
+            }
             removal.operations.push_back(std::move(operation));
         }
+
+        if (plan.removeKeyIfEmpty) {
+            auto finalValues = currentValues;
+            for (const auto& valueRestore : plan.values) {
+                const auto found = std::find_if(finalValues.begin(), finalValues.end(),
+                    [&valueRestore](const ApoFxRegistryValue& value) {
+                        return SameName(value.name, valueRestore.name);
+                    });
+                if (valueRestore.restoreTo.has_value()) {
+                    if (found == finalValues.end()) {
+                        finalValues.push_back(*valueRestore.restoreTo);
+                    } else {
+                        *found = *valueRestore.restoreTo;
+                    }
+                } else if (found != finalValues.end()) {
+                    finalValues.erase(found);
+                }
+            }
+            if (finalValues.empty()) {
+                ApoInstallJournalOperation operation;
+                operation.kind =
+                    ApoInstallJournalOperationKind::RemoveFxPropertiesKeyIfEmpty;
+                operation.storeKind = storeKind;
+                operation.expectedKeyExists = plan.expectedKeyExists;
+                operation.desiredKeyExists = plan.restoreKeyExists;
+                removal.operations.push_back(std::move(operation));
+            }
+        }
+    };
+    appendRemovalOperations(restorePlan,
+        ApoInstallJournalStoreKind::EndpointFx, current.endpointFx.values);
+    if (current.audioInterfaceFx.available) {
+        appendRemovalOperations(interfaceRestorePlan,
+            ApoInstallJournalStoreKind::AudioInterfaceFx,
+            current.audioInterfaceFx.values);
     }
 
     if (!ValidateApoInstallJournal(removal, errorMessage)) return false;

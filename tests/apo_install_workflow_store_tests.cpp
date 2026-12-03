@@ -113,6 +113,23 @@ ApoInstallJournalDeviceSnapshot MakeEndpointSnapshot(
     snapshot.endpointFx.endpointId = target.endpointId;
     snapshot.endpointFx.endpointGuid = target.endpointGuid;
     snapshot.endpointFx.keyExists = true;
+    snapshot.audioInterfaceFx.available = true;
+    snapshot.audioInterfaceFx.interfaceId =
+        L"\\\\?\\HDAUDIO#WORKFLOW#" + std::wstring(target.endpointGuid) +
+        L"\\SingleLineOutTopo";
+    snapshot.audioInterfaceFx.pinCategoryGuid =
+        L"{DFF21CE1-F70F-11D0-B917-00A0C9223196}";
+    snapshot.audioInterfaceFx.keyExists = true;
+    ApoFxRegistryValue association;
+    association.name = L"{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},0";
+    association.type = REG_SZ;
+    const std::wstring associationText =
+        L"{00000000-0000-0000-0000-000000000000}";
+    association.data.assign(
+        reinterpret_cast<const std::uint8_t*>(associationText.c_str()),
+        reinterpret_cast<const std::uint8_t*>(associationText.c_str()) +
+            (associationText.size() + 1) * sizeof(wchar_t));
+    snapshot.audioInterfaceFx.values.push_back(std::move(association));
     snapshot.endpointInstanceId = target.endpointInstanceId;
     snapshot.parentInstanceId = target.parentInstanceId;
     snapshot.componentInstanceId = L"SWD\\SYSTEMGAINAPO\\0000";
@@ -207,17 +224,28 @@ bool SaveReadyEndpointInstallation(TempDirectory& directory,
             return false;
         }
         const auto& operation = installation->operations[index];
-        current.endpointFx.keyExists = operation.desiredKeyExists;
+        const bool interfaceStore = operation.storeKind ==
+            ApoInstallJournalStoreKind::AudioInterfaceFx;
+        auto& keyExists = interfaceStore
+            ? current.audioInterfaceFx.keyExists : current.endpointFx.keyExists;
+        auto& values = interfaceStore
+            ? current.audioInterfaceFx.values : current.endpointFx.values;
+        keyExists = operation.desiredKeyExists;
         if (operation.desiredValue.has_value()) {
-            const auto existing = std::find_if(current.endpointFx.values.begin(),
-                current.endpointFx.values.end(), [&operation](const auto& value) {
+            const auto existing = std::find_if(values.begin(), values.end(),
+                [&operation](const auto& value) {
                     return value.name == operation.valueName;
                 });
-            if (existing == current.endpointFx.values.end()) {
-                current.endpointFx.values.push_back(*operation.desiredValue);
+            if (existing == values.end()) {
+                values.push_back(*operation.desiredValue);
             } else {
                 *existing = *operation.desiredValue;
             }
+        } else if (operation.kind == ApoInstallJournalOperationKind::DeleteFxValue) {
+            values.erase(std::remove_if(values.begin(), values.end(),
+                [&operation](const auto& value) {
+                    return value.name == operation.valueName;
+                }), values.end());
         }
         if (!CompleteApoInstallJournalOperation(installation, index, current,
                 &error)) return false;
@@ -238,11 +266,36 @@ bool SaveCompletedRestore(TempDirectory& directory,
     if (!BuildApoInstallRestoreJournal(installation, appliedSnapshot,
             restoreTransactionId, &restoreJournal, &error)) return false;
     auto restoredSnapshot = appliedSnapshot;
-    if (!BeginApoInstallJournalOperation(&restoreJournal, 0,
-            restoredSnapshot, &error)) return false;
-    restoredSnapshot.endpointFx = installation.originalFx;
-    if (!CompleteApoInstallJournalOperation(&restoreJournal, 0,
-            restoredSnapshot, &error)) return false;
+    for (std::size_t index = 0; index < restoreJournal.operations.size(); ++index) {
+        if (!BeginApoInstallJournalOperation(&restoreJournal, index,
+                restoredSnapshot, &error)) return false;
+        const auto& operation = restoreJournal.operations[index];
+        const bool interfaceStore = operation.storeKind ==
+            ApoInstallJournalStoreKind::AudioInterfaceFx;
+        bool& keyExists = interfaceStore
+            ? restoredSnapshot.audioInterfaceFx.keyExists
+            : restoredSnapshot.endpointFx.keyExists;
+        auto& values = interfaceStore
+            ? restoredSnapshot.audioInterfaceFx.values
+            : restoredSnapshot.endpointFx.values;
+        keyExists = operation.desiredKeyExists;
+        const auto found = std::find_if(values.begin(), values.end(),
+            [&operation](const ApoFxRegistryValue& value) {
+                return value.name == operation.valueName;
+            });
+        if (operation.desiredValue.has_value()) {
+            if (found == values.end()) {
+                values.push_back(*operation.desiredValue);
+            } else {
+                *found = *operation.desiredValue;
+            }
+        } else if (operation.kind == ApoInstallJournalOperationKind::DeleteFxValue &&
+            found != values.end()) {
+            values.erase(found);
+        }
+        if (!CompleteApoInstallJournalOperation(&restoreJournal, index,
+                restoredSnapshot, &error)) return false;
+    }
     const auto restorePath = directory.Path() /
         (L"restore-" + restoreJournal.transactionId + L".apo-journal");
     if (!SaveApoInstallJournal(restorePath.wstring(), restoreJournal, &error)) {
@@ -313,9 +366,12 @@ public:
         durableIntentPresent = !journalPath_.empty() &&
             LoadApoInstallJournal(journalPath_, &durable, &loadError) &&
             durable.transactionId == journal.transactionId &&
-            !durable.operations.empty() &&
-            durable.operations.front().state ==
-                ApoInstallJournalOperationState::IntentDurable &&
+            std::any_of(durable.operations.begin(), durable.operations.end(),
+                [&operation](const ApoInstallJournalOperation& pending) {
+                    return pending.storeKind == operation.storeKind &&
+                        pending.valueName == operation.valueName &&
+                        pending.state == ApoInstallJournalOperationState::IntentDurable;
+                }) &&
             operation.state == ApoInstallJournalOperationState::IntentDurable;
         if (!durableIntentPresent ||
             expected.endpointFx.endpointId != snapshot_.endpointFx.endpointId ||
@@ -325,7 +381,29 @@ public:
             if (errorMessage != nullptr) *errorMessage = L"identity or durable intent mismatch";
             return false;
         }
-        snapshot_.endpointFx.values.push_back(*operation.desiredValue);
+        const bool interfaceStore = operation.storeKind ==
+            ApoInstallJournalStoreKind::AudioInterfaceFx;
+        bool& keyExists = interfaceStore
+            ? snapshot_.audioInterfaceFx.keyExists : snapshot_.endpointFx.keyExists;
+        auto& values = interfaceStore
+            ? snapshot_.audioInterfaceFx.values : snapshot_.endpointFx.values;
+        keyExists = operation.desiredKeyExists;
+        if (operation.desiredValue.has_value()) {
+            const auto found = std::find_if(values.begin(), values.end(),
+                [&operation](const ApoFxRegistryValue& value) {
+                    return value.name == operation.valueName;
+                });
+            if (found == values.end()) {
+                values.push_back(*operation.desiredValue);
+            } else {
+                *found = *operation.desiredValue;
+            }
+        } else if (operation.kind == ApoInstallJournalOperationKind::DeleteFxValue) {
+            values.erase(std::remove_if(values.begin(), values.end(),
+                [&operation](const ApoFxRegistryValue& value) {
+                    return value.name == operation.valueName;
+                }), values.end());
+        }
         return true;
     }
 
@@ -532,11 +610,16 @@ bool TestLoadedJournalSetAdvancesThroughExecutor() {
     endpointStore.SetJournalPath(endpointPath.wstring());
     const ApoInstallWorkflowEndpointStoreBinding binding{
         target.endpointGuid, &endpointStore};
-    const auto applied = ExecuteNextApoInstallWorkflowJournalSetStep(
+    const auto interfaceApplied = ExecuteNextApoInstallWorkflowJournalSetStep(
         &set, pnpStore, std::span(&binding, 1));
-    if (!Expect(applied.status == ApoInstallWorkflowStatus::EndpointOperationApplied &&
+    if (!Expect(interfaceApplied.status == ApoInstallWorkflowStatus::EndpointOperationApplied &&
             endpointStore.applyCalls == 1 && endpointStore.durableIntentPresent,
-            "loaded session uses the existing durable endpoint executor")) return false;
+            "loaded session persists and applies the interface-store operation")) return false;
+    const auto endpointApplied = ExecuteNextApoInstallWorkflowJournalSetStep(
+        &set, pnpStore, std::span(&binding, 1));
+    if (!Expect(endpointApplied.status == ApoInstallWorkflowStatus::EndpointOperationApplied &&
+            endpointStore.applyCalls == 2 && endpointStore.durableIntentPresent,
+            "loaded session then applies the endpoint-store operation")) return false;
 
     ApoInstallWorkflowJournalSet resumed;
     if (!Expect(LoadApoInstallWorkflowJournalSet(directory.Path(),

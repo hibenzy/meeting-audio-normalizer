@@ -19,10 +19,18 @@ for all eight active endpoints and identified the default XinYi A2DP profile.
 Both new profiles remain experimental package matches: the Realtek and XinYi
 endpoints each have an existing effect chain with unverified third-party APOs,
 so neither is install-ready or runtime-validated.
-The extension installs the APO component under a matching audio parent but
-does not attach it to the parent's shared effect interfaces. The selected
-playback endpoint is associated later through its own MMDevice `FxProperties`
-transaction, so sibling render/capture endpoints are not implicitly selected.
+The extension installs the APO component under a matching audio parent. The
+current experimental manager resolves the selected MMDevice through Core Audio
+topology and SetupAPI to one exact connected `KSCATEGORY_AUDIO` interface, then
+uses one write-ahead journal to update both that interface's `FX\0` Composite
+EFX property and the selected MMDevice endpoint's `FxProperties`. The interface
+snapshot records its path, pin category, association value, and original effect
+values; an ambiguous or unavailable interface is rejected. The endpoint chain
+still controls which selected endpoint references the product APO. This
+runtime registration path is not yet verified on hardware and must be checked
+for shared-interface sibling endpoints before the package is considered
+install-ready. The driver INF does not statically add an interface to every
+device under a shared parent.
 Only the observed XinYi A2DP VID/PID is included. Other Bluetooth A2DP devices
 must provide their own baseline and exact profile before they become install
 candidates. Generic USB audio, Bluetooth HFP, virtual audio devices, and

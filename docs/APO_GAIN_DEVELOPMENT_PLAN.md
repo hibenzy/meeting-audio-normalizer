@@ -1403,3 +1403,64 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 **包来源与哈希核验。** 已有候选包位于 `D:\TEMP\MNA-APO-CompositeEfxFix-20261203-r1\apo-packages`。其中 Extension INF/CAT 与当前 Driver Store `audiodeviceextension.inf` 对应文件的 SHA-256 相同；组件 INF/CAT/DLL 与当前 `meetingaudionormalizersystemgainapo.inf` Driver Store 文件的 SHA-256 也全部相同。将这 5 个已逐文件核验的文件复制到 `build-vs-verify\Release\apo-packages`；复制后再核对的 5 个 SHA-256 均与来源相同。这只是本地 Release 测试目录的文件准备，没有修改设备、端点注册或驱动包。
 
 **当前状态与门禁。** 使用同一 Release 管理器重新预检后，管理器显示已核验组件、签名包及写前 FxProperties，并打开“重新应用”确认框；文字明确表示只向已恢复的 Realtek 播放端点追加产品 APO、不重新安装父驱动、写入新的恢复日志，后续仍须验收 AudioDG、回调和增益。普通权限 Computer Use 的点击和 `Alt+Y` 未被高完整性确认框接收；因此本次 `--reapply` 尚未确认，也没有产生设备写入。当前要继续 ETW/麦克风测量，需在本机点击该窗口的“是(Y)”；确认结果后先查新事务回执与实时 FxProperties，再启动 ETW。若取消，保持当前已恢复基线并暂停依赖步骤。
+
+#### C2-63 `.100` 恢复结果核验与重新应用确认自动化（2026-12-03）
+
+**两窗口结果与实时基线。** 用户上传的结果图中，清理事务 `{0AA60DB0-89C6-44D6-9492-A37C68391C57}` 报告已恢复端点安装前的 FxProperties，并明确 APO 软件组件及 Driver Store 包仍保留；同批另一窗口针对 Realtek 端点 `{FB469886-06C9-4FAD-9ED0-3C454E8DDA30}` 报告当前值与另一笔事务的恢复快照不一致，因此拒绝写入恢复值。独立实时读取确认该端点仍处于安装前效果链：Composite EFX `,15` 为单项 `REG_MULTI_SZ [{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}]`（Realtek OEM），Equalizer APO `{EC1CC9CE-FAED-4822-828A-82A81A6F018F}` 在 legacy EFX `,7`，产品 CLSID `{5942E524-E2ED-4EAB-A5B7-9B2587240838}` 不存在。端点 PnP 为 `OK`，`AudioSrv` 与 `AudioEndpointBuilder` 均为 `Running`。所以当前基线可判定为 PASS；第二窗口是旧恢复快照的冲突保护，不应再让它覆盖当前链。普通权限不能读取受保护事务目录，本记录不声称重新验证了那两笔日志的最终 phase。
+
+**重新应用确认入口修复。** 高完整性确认框未接收普通权限桌面输入，导致测试在只读预检后停住。管理器新增单端点语法 `--reapply {endpoint-guid} --confirm-reapply`，用显式命令确认替代这一条重新应用消息框；不改变提升权限检查，也不跳过驱动包身份/签名、端点基线、PnP 预检或新写前恢复日志。该选项不能用于安装、恢复或其它操作，位置错误和额外参数均被拒绝。结果信息会注明使用了该显式选项。用户此前对 `.100` 本机 APO 验收及相关窗口操作的授权覆盖此项重应用。
+
+**验证结果。** 修改涉及请求结构、CLI 解析器、重新应用执行路径及解析器测试。独立目录 `build-vs-apo-confirm` 的 Visual Studio 18 2026 x64 Release 配置与构建通过，CTest **22/22**，Release CLI `self-test` 通过，`graphify update .` 与 `git diff --check` 通过。原 `build-vs-verify\Release` 中 GUI 和管理器仍在运行，直接链接失败是文件占用；未终止用户进程，改用独立构建目录完成验证。
+
+**继续顺序。** 当前仍未重新应用产品 APO，且未取得本轮 AudioDG/回调、实际增益或内置麦克风相对 dBFS 证据。下一步把五个已验哈希的候选 INF/CAT/DLL 配套文件复制到 `build-vs-apo-confirm\Release\apo-packages`，复核 SHA-256 后，以 `--reapply ... --confirm-reapply` 从管理员进程运行；随后核对新事务、实时 EFX 顺序、PnP 和 AudioDG ETW。只有 APO 已加载且回调推进，才开始固定系统音量和麦克风增益的测试音采集。测量后按新事务恢复效果链、清理仅属于产品的 PnP 包与测试证书，再验证 Realtek 默认播放及 Equalizer APO 保留。生产签名和绝对声压 SPL 仍需外部发行身份/渠道与校准声级计；本机麦克风只可用于相对 dBFS，不能替代声压计。`.14` 与 Win11 实机继续暂缓。
+#### C2-64 .100 产品 APO 未进入 AudioDG：激活路径取证（2026-12-03）
+
+**本轮范围。** 只对当前 .100 状态做只读诊断，没有执行安装器重试、注册表写入或端点恢复。Windows 为 Windows 10 Enterprise LTSC 21H2 build 19044；目标 Realtek 播放端点 {FB469886-06C9-4FAD-9ED0-3C454E8DDA30}，组件 {58CA9A72-4A5A-4A5A-AF0E-47F580A7E729}，PnP 状态 OK，驱动 oem26.inf 版本 1.0.2.0，父设备为 Realtek HDAUDIO。
+
+**安装状态已核实。** 端点 FxProperties 的 Composite EFX REG_MULTI_SZ 当前依次含 Realtek {A29EB043-6CE2-4EE2-B38C-F58719E0D88F}、Equalizer APO {EC1CC9CE-FAED-4822-828A-82A81A6F018F}、产品 {5942E524-E2ED-4EAB-A5B7-9B2587240838}。组件 INF 对应的设备相对 Classes\CLSID 和 AudioEngine\AudioProcessingObjects 均存在，InProcServer32 指向 Driver Store 内实际 DLL，接口为 IAudioProcessingObject。软件组件与 Realtek 父设备的关系也已被 PnP 读取到。由此可判定管理器写链及 PnP 安装已完成，不能据此判定 APO 已运行。
+
+**运行验证失败。** 使用共享模式 440 Hz / 0.03 测试音触发目标端点。AudioDG PID 25832 的模块列表只有 EqualizerAPO.dll；没有 MeetingAudioNormalizerSystemGainAPO.dll。另外对产品 TraceLogging provider {E591D539-47D8-4C8B-AF72-0E743711A2C4} 的独立 ETW 采集只有 provider metadata，没有产品 DLL 的 DllGetClassObject、Initialize 或处理回调事件。DisableProtectedAudioDG=1，且 GetProcessInformation(ProcessProtectionLevelInfo) 返回 0xFFFFFFFE（PROTECTION_LEVEL_NONE），所以本次不支持“AudioDG 保护级别阻止了测试 DLL”这一解释。440 Hz 探针只用于激活路径，不是增益或声压测量；内置麦克风尚未启动。
+
+**日志解释修正。** Microsoft-Windows-Audio ETW Event 50 的模板明确为“System effect initialized”。前次仅凭 Event 50 未出现产品 CLSID，不能推断该事件枚举了所有第三方 APO。本轮的产品模块列表和产品自有 TraceLogging provider 才是针对本 DLL 的直接运行证据。
+
+**较可能的实现缺口，尚待受控验证。** Realtek 的 KSCATEGORY_AUDIO 设备接口下存在多个 Device Parameters\FX\0 属性存储，包含接口级 PKEY_FX_Association 及 Realtek 的 FX CLSID。当前 AudioDeviceExtension.inf 只通过 AddComponent 创建 APO 软件组件，没有像 [Microsoft SYSVAD extension INF 示例](https://github.com/microsoft/Windows-driver-samples/blob/main/audio/sysvad/TabletAudioSample/ComponentizedAudioSampleExtension.inx) 那样为音频接口声明 APO AddInterface / FX 属性。现有管理器把组件化 CLSID 写进 MMDevices 端点 FxProperties；Equalizer APO 的全局 COM 类可加载，但产品使用的是 HKR 设备相对 COM 类且未被 AudioDG 激活。微软文档说明 APO 在音频设备接口属性存储中注册，并按匹配的接口效果属性存储来构图；组件化 APO 还必须是音频设备的 PnP 子项。[APO 注册和属性存储匹配规则](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/implementing-audio-processing-objects) · [Composite EFX 属性](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/pkey-compositefx-endpointeffectclsid)
+
+以上事实使“组件化 CLSID 没有关联到目标 KSCATEGORY_AUDIO 接口属性存储”成为当前优先验证假设，但尚未通过修改和重装证明，不能写成已确认根因。
+
+**下一步实施顺序。**
+
+1. 为所选 MMDevice 端点解析其真实的 KSCATEGORY_AUDIO 接口和 PnP 父设备；不能仅凭友好名称或同一 HDAUDIO 父设备猜接口。覆盖共享父设备上的多个播放端点、USB / HDMI / 蓝牙端点、拔除设备及默认端点切换。
+2. 为匹配到的接口级 FX\0 Composite EFX 值建立事务化快照、目标值和恢复日志。只追加产品 CLSID，保留 Realtek、Equalizer APO 及其它第三方效果的原顺序；预检、安装、恢复和冲突保护均使用同一接口路径。不得手工直接修改现场注册表，也不以全局 COM 注册作为组件化 APO 的最终绕过方案。
+3. 先写可注入测试覆盖接口映射多结果、无关联、设备消失、并发变化、现有 EFX 链合并和事务恢复；Debug/Release 构建与全套 CTest 通过后，生成新的 TEST_ONLY 包。
+4. 在 .100 用受管事务恢复本轮 {1D1C7850-F1E2-48F0-A042-E3EC76023686} 的端点效果链到写前状态，然后按修订后的安装器重新安装。通过产品 DLL 模块加载、产品自有 ETW 初始化及回调、会话达到 100% 后的数值增益验证，才进行内置麦克风相对 dBFS 对照测量。
+5. 验收后用安装事务恢复端点/接口属性存储，再移除仅属于产品的组件、扩展包和测试证书，回读 Realtek、Equalizer APO、默认播放端点及其它绑定。当前现场仍处于“TEST_ONLY 包已绑定、产品 EFX CLSID 已写入、但 DLL 未加载”的失败验收态；不开始麦克风测量或完整卸载，直至接口关联修复通过。
+
+**尚未完成。** 本轮没有提交软件修复；没有 APO 实时增益、麦克风相对电平、完整卸载恢复或生产签名证据。.14 和 Win11 实机仍按既定边界暂缓。
+
+#### C2-65 `.100` APO 接口级效果注册事务实现与自动化回归（2026-12-03）
+
+**用户提供的结果窗。** 安装管理器截图显示清理事务 `{0AA60DB0-89C6-44D6-9492-A37C68391C57}` 已恢复所选端点安装前的 `FxProperties`，并明确说明 APO 软件组件及 Driver Store 包仍保留；另一窗口针对 Realtek `{FB469886-06C9-4FAD-9ED0-3C454E8DDA30}` 报告较早事务的当前值与恢复快照冲突，并且没有修改设备。截图证明该次端点引用清理已完成及旧事务按冲突策略拒写；它不证明组件/驱动包已卸载，也不单独说明之后是否又有新事务写入。下一次设备写入前必须重新读取当前端点值和最新事务。
+
+**根因假设的范围。** C2-64 已确认本产品 DLL 未出现在目标 `AudioDG` 模块列表，产品自有初始化 ETW 也没有激活事件；endpoint `FxProperties` 与 PnP 子组件都存在。优先假设仍是组件 APO 未通过目标音频接口的效果属性存储进入构图。这一假设尚未由本轮真实设备运行验证证明。微软文档说明 APO 可在安装 INF 或运行时向 `KSCATEGORY_AUDIO` 接口注册效果属性，并按接口/端点属性存储匹配构图；`PKEY_CompositeFX_EndpointEffectClsid` 是 `REG_MULTI_SZ` 形式的端点效果列表。[Implementing APOs](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/implementing-audio-processing-objects) · [Composite EFX property](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/pkey-compositefx-endpointeffectclsid)
+
+**本轮代码实现。** `Win32ApoInstallJournalDeviceStore::Capture` 现在通过 `IMMDevice` / `IDeviceTopology` 解析所选端点，使用 SetupAPI 将连接器标识精确对应到一个 `KSCATEGORY_AUDIO` 接口及 PnP 父设备，并通过 `SetupDiOpenDeviceInterfaceRegKey` 读取该接口的 `FX\0`。零个或多个匹配、接口消失或读值失败都不会猜测写目标。schema 2 日志新增接口路径、pin category、`PKEY_FX_Association` 和完整原始值；操作标明写入 Endpoint Fx 或 Audio Interface Fx。安装/迁移先持久化接口级 Composite EFX 操作，再持久化 endpoint 操作；恢复和产品引用清理按同一日志、同一精确接口逐步回放，任何第三方值偏离原值/目标值时仍进入冲突保护。schema 1 端点日志保持可读且仍可按旧单存储恢复。
+
+**自动验证。** 新增用例覆盖双存储安装步骤与回滚、接口不可映射时拒绝生成新安装事务，以及 schema 1 恢复日志兼容。工作流存储测试现覆盖先接口、后 endpoint 的两次持久化执行。Visual Studio 18 2026 x64 Release 与 Debug 全量构建通过；每种配置的 CTest 为 **22/22**；Release CLI `self-test` 通过；`graphify update .` 与 `git diff --check` 通过。此处是代码和模拟设备存储证据，不能替代 SetupAPI 现场映射或 AudioDG 实测。
+
+**当前仍待完成的实机步骤。** 尚未在 `.100` 用新管理器实际运行 `Capture` 读出接口映射，也尚未向设备写接口级属性。先只读核对当前 Realtek `FxProperties`、组件包哈希、接口匹配结果和此前冲突事务；确认截图中的旧事务不是当前待恢复事务后，才用原 TEST_ONLY 包启动本次双存储写前日志。首轮成功判据为：接口和 endpoint 两层值均符合本次日志，AudioDG 模块加载产品 DLL，产品 TraceLogging 显示 `Initialize` / `ControlChannelReady` / `LockForProcessCompleted`，且 Equalizer APO、Realtek 顺序不变。若匹配到接口同时服务其它活动端点，先核实 endpoint-only 引用是否保证未选端点不激活本产品；未证实前停止。
+
+运行时通过后再做固定输入、固定系统音量的测试音增益及用户指定的内置麦克风 `0 → +6 → 0 dB` 相对 dBFS 测量；内置麦克风不能提供校准的绝对 SPL。最后通过新安装事务恢复 endpoint 与接口效果属性、逐包核查并移除仅属于产品的组件/扩展包及 TEST_ONLY 证书，验证 Realtek 与 Equalizer APO 播放。生产签名仍需发行身份和 Microsoft 签名渠道；`.14` 与 Win11 实机继续暂缓。
+
+#### C2-66 最新现场状态、接口存储限制与恢复阻塞（2026-12-03）
+
+**截图与现场状态分开记录。** 用户提供的恢复结果窗中，事务 `{0AA60DB0-89C6-44D6-9492-A37C68391C57}` 报告其目标端点已恢复写前 FxProperties，并明确 APO 软件组件和 Driver Store 包仍保留；另一个恢复事务针对端点 `{FB469886-06C9-4FAD-9ED0-3C454E8DDA30}` 报告写入后值发生变化，拒绝应用恢复值。截图未显示前一事务的 endpoint ID，不能据此认定两个窗口针对同一端点。
+
+**本机实时只读回读（22:44 +08:00）。** `{FB469886-06C9-4FAD-9ED0-3C454E8DDA30}` 的 Composite EFX `,15` 仍包含 Realtek `{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}`、Equalizer APO `{EC1CC9CE-FAED-4822-828A-82A81A6F018F}` 和产品 `{5942E524-E2ED-4EAB-A5B7-9B2587240838}`。产品 SoftwareComponent `oem26.inf`、版本 `1.0.2.0` 状态为 OK。测试证书指纹 `19B10D644AB89D1A57DE9AB607CB08E2E740874C` 仍在 LocalMachine Root 与 TrustedPublisher。完整卸载因此尚未完成；前一条 C2-65 的恢复结论是更早时点的状态，不能代替本次回读。
+
+**恢复证据限制。** 当前进程是 Medium 完整性；受保护目录 `C:\ProgramData\MeetingAudioNormalizerApoTransactions` 返回 Access Denied。桌面上仍有由管理员启动的安装管理器窗口，Computer Use 辅助进程读不到其内容。没有再次提交安装、恢复或卸载请求，也没有对这些窗口盲目点击。当前不能核验最新事务日志最终阶段或确认旧窗口是否仍待处理。
+
+**接口实现审查。** 新代码只在唯一映射到的 `KSCATEGORY_AUDIO` 接口已有 `FX\0` 且含有效 `PKEY_FX_Association` 时构造接口级 Composite EFX 写入；未解析或不匹配时拒绝新事务。当前 `SetupDiOpenDeviceInterfaceRegKey` 打开既有接口参数键，随后只读打开 `FX\0`；它没有创建缺失的效果子键或补充 Association。Microsoft 文档说明接口可以没有效果属性存储，且 `SetupDiOpenDeviceInterfaceRegKey` 用于打开既有键（[APO 注册模型](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/implementing-audio-processing-objects)、[设备接口存储访问规则](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/accessing-the-properties-of-installed-device-interface-classes)、[SetupDiOpenDeviceInterfaceRegKey](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupdiopendeviceinterfaceregkey)）。因此这是一项明确的兼容边界：没有有效接口效果存储的设备目前会被安全拒绝，不能宣称通用设备覆盖已完成。需要在 `.100` 的只读映射证据确认目标 Realtek 是否属于支持范围后，再决定是否实现带事务回滚的子键创建。
+
+**软件验证与待办。** 当前分支新增的两层写前日志、回滚和 schema 1 兼容测试已在 Debug/Release 通过 22/22，Release CLI `self-test` 通过；这些是模拟存储和构建证据，仍不是实机接口映射或 AudioDG 运行证据。下一步先处理管理员窗口/事务证据门槛，再对同一 Realtek 做接口映射只读检查；确认有效映射后才运行一次受控安装，采集 AudioDG DLL 加载、ETW 初始化与 `LockForProcess`、Equalizer APO 共存及未选端点影响。运行路径通过后才用内置麦克风做固定位置相对 dBFS `0 → +6 → 0` 测量，随后完整恢复和清包/清证书。
+
+**签名边界。** 当前本机只读证据未发现可用于生产发布的签名私钥；本机测试证书信任项仍存在。正式发行签名与 Microsoft WHCP/Partner Center 提交需要发行身份和外部提交通道，无法由本地生成一张测试证书替代。`.14` 和 Win11 实机继续暂缓。
