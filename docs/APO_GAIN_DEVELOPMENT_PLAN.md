@@ -1378,15 +1378,17 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 
 **仍需的根因跟踪。** 在 Medium integrity 命令行尝试启动 `MeetingAudioNormalizer.SystemGainApo` TraceLogging ETW 时被系统拒绝（`logman` Access Denied）；Windows Audio Operational / Code Integrity 最近 12 小时无匹配 APO 事件。下一步须在提升权限的 ETW 会话中捕获 `GetRegistrationProperties`、`Initialize`（特别是 `ControlChannelReady` 的映射/端点字段）、格式协商和 `LockForProcess` 阶段；按结果分别修正组件激活/注册、初始化上下文或格式契约，再部署新包复测。测试没有改动设备注册、签名信任、`DisableProtectedAudioDG`、驱动包或音频服务；Equalizer APO 与 Realtek 配置保持原样。生产签名、有效内置麦克风相对测量和完整卸载恢复仍未完成，`.14` 继续暂缓。
 
-#### C2-60 `.100` 两笔 APO 恢复事务辨析与最新端点恢复待确认（2026-12-03）
+#### C2-60 `.100` 两笔 APO 恢复事务辨析与端点恢复完成（2026-12-03）
 
 **两个结果窗属于不同事务。** 对受保护日志的只读审计确认：清理成功事务 `{0AA60DB0-89C6-44D6-9492-A37C68391C57}` 关联旧安装 `{BF10FDEF-476B-4AC8-92DC-FDE2DB31506A}`，事务阶段为 `Restored`。它只把当时的 Composite EFX 从 Realtek OEM + 产品 APO 恢复为 Realtek OEM，按提示保留产品组件和 Driver Store 包。截图中的 FxProperties 不匹配错误来自另一笔恢复尝试，不能覆盖或否定该清理成功结果。
 
 **当前活动安装事务与设备值。** 随后写入的最新端点事务 `{A3001414-E5F7-416A-BAC5-1E7556F008D6}` 关联父 PnP 事务 `{094A2D6A-B7BB-42AD-A7DC-4A3F5EF44C81}`，阶段 `AppliedPendingValidation`，组件包为 `oem26.inf 1.0.2.0`。事务将 legacy EFX 槽 `{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7` 迁移并写入 Composite 槽 `,15`。当前活动 Realtek `,15` 的精确顺序为 Realtek OEM、Equalizer APO、本产品，且与该最新事务的目标值一致。AudioEndpoint 状态仍为 `OK`。这不支持“两个 APO 已发生运行时冲突”的结论；实际 AudioDG 加载、回调及有效增益仍未验收。
 
-**最新恢复预检与现场门禁。** 使用本分支 Release 管理器再次执行该 Realtek 端点 `--restore` 后，管理器通过安装快照冲突预检并显示“恢复到组件化 APO 安装前状态”的确认框；这是新的恢复尝试，与截图中旧的冲突结果不同。高完整性窗口中的自动鼠标点击和 `Alt+Y` 均未被接收。最新只读复核确认管理器进程 PID `1856` 仍在等待、当前 EFX 仍为 Realtek OEM → Equalizer APO → 产品 APO、尚无该活动安装事务的新恢复日志；此次尝试没有写入设备。状态为 **WAITING_FOR_USER**，需要在本机该确认框点击“是(Y)”后，方可核对恢复日志、legacy/Composite 槽写前值和产品 APO 引用。
+**恢复结果与当前实时基线。** 用户在 `.100` 确认恢复后，管理器先显示旧事务 `{0AA60DB0-89C6-44D6-9492-A37C68391C57}` 清理完成，随后显示端点 `{FB469886-06C9-4FAD-9ED0-3C454E8DDA30}` 已恢复安装前的 FxProperties。两张结果窗对应不同事务；旧的 FxProperties 冲突窗属于先前失败尝试，不能覆盖这次成功结果。恢复后独立读取当前注册表，确认 Composite EFX 槽 `,15` 只含 Realtek OEM `{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}`，Equalizer APO `{EC1CC9CE-FAED-4822-828A-82A81A6F018F}` 回到 legacy 槽 `,7`，产品 CLSID `{5942E524-E2ED-4EAB-A5B7-9B2587240838}` 已不在端点效果链。AudioEndpoint 仍为 `OK`，AudioSrv 与 AudioEndpointBuilder 均为 `Running`。这与最新安装事务 `{A3001414-E5F7-416A-BAC5-1E7556F008D6}` 写前布局相符。普通权限进程读取受保护事务目录时收到 Access Denied；所以本次独立证据是管理器成功结果窗加实时 FxProperties/服务回读，尚未重新核对恢复日志文件的最终阶段。
 
-**后续顺序。** 收到确认结果后先通过受保护事务日志与实时 FxProperties 独立验证是否恢复；异常就停止并记录，不再盲目重试。只有确认当前端点已恢复、Equalizer APO 和 Realtek 写前效果链保留，才逐个复核并移除产品专属 SoftwareComponent/Extension 包和测试证书。随后验收默认 Realtek 播放、Equalizer APO 加载及其他端点。APO 回调未通过前不做增益归因测试；生产签名、内置麦克风相对 dBFS 测量和完整卸载仍未完成，`.14` 继续暂缓。
+**恢复范围边界。** 当前只确认端点效果链已回到写前布局；管理器结果明确说明 APO 软件组件与 Driver Store 包仍保留。产品 SoftwareComponent、Extension/组件驱动包和 Local Test 证书尚未清理，不能称为完整卸载。前次 18:44 生成的事务审计报告早于这次恢复，只能说明恢复前的安装事务与目标值，不能用作恢复后的日志证据。
+
+**下一步顺序。** 先在 `.100` 用已验证的 Release 管理器对同一端点执行受控 `--reapply`，只恢复测试 APO 效果链；开启提升权限的 `MeetingAudioNormalizer.SystemGainApo` ETW，按 `Initialize/ControlChannelReady`、格式协商和 `LockForProcessCompleted` 定位映射或激活故障。只有 APO 回调与实际增益路径明确后，才用内置麦克风做固定位置、固定麦克风增益的相对 dBFS 测量，并将自动增益/噪声处理作为有效性检查。软件结果回执与图标映射已在当前分支实现；本次 Release 构建成功，CTest `22/22` 通过。取证和测量后再按最新事务执行最终 `--restore`，逐一核对、移除产品专属 SoftwareComponent/Extension 包及精确指纹测试证书，并验证默认 Realtek 播放、Equalizer APO 加载和其它端点。生产签名仍需发行签名身份/Partner Center 渠道；`.14` 继续暂缓。
 
 #### C2-61 APO 控制映射缺失时的运行语义与诊断门禁（2026-12-03）
 
