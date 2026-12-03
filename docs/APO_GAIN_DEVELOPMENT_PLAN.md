@@ -1466,3 +1466,24 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 **旧内置麦克风录音复核。** `build-vs-verify/mic_acoustic_20261201` 中的两份 WAV 已按 5 秒窗重新读取：有效后续窗约为 `-62.3` 至 `-62.8 dBFS`，没有显示 `0 → +6 → 0 dB` 增量；首窗为启动瞬态，不能纳入计算。同目录 ETW 的 `eventLines=0`，运行诊断因 `tracerpt` 找不到文件而失败，控制映射记录 `OpenFileMappingW` Win32 错误 2，AudioDG 模块清单没有产品 APO DLL。因此这批录音记为 **INCONCLUSIVE**，不是本轮安装效果的测量结果，也不作为通过证据。
 
 **签名边界。** 三个源 INF 的 `InfVerif /w /v` 与 `/h /v` 均通过；隔离到 `D:\TEMP` 的 Win10 包 `Inf2Cat /os:10_VB_X64` 无错误、无警告；包源清单检查通过。这些只证明 INF/包可通过静态签名资格检查。当前候选 CAT 的 `signtool verify /kp /v` 明确失败，原因是本地测试证书不链到 Microsoft Root；没有受生产信任的驱动包签名。本机只读证据未发现可用于生产发布的签名私钥，测试证书信任项仍存在。正式发行签名与 Microsoft WHCP/Partner Center 提交需要发行身份和外部提交通道，无法由本地生成一张测试证书替代。`.14` 和 Win11 实机继续暂缓。
+
+#### C2-67 `.100` 重应用结果、控制映射诊断与桌面控制恢复（2026-12-04）
+
+**用户提供的四个管理器窗口。** 第一窗报告重应用预检未通过且未修改设备，失败点是打开驱动包目录时 Win32 error 3；第二窗是针对 Realtek 播放端点的重应用确认；第三窗中事务 `{C0F385CB-FEB4-47BD-80D4-278E04FE1A89}` 因当前值、操作前状态和目标状态不匹配而暂停，没有自动覆盖；第四窗报告事务 `{1D1C7850-F1E2-48F0-A042-E3EC76023686}` 已完成。第四窗同时把 AudioDG 加载、回调和实际增益列为后续验证项。不同事务的暂停与完成结果分别保留，不能把第三窗当作第四窗失败，也不能把第四窗当作运行时增益通过。
+
+**桌面控制恢复。** 本轮重新初始化 `mcp__cua_repl` 后，`cua.getState()` 成功返回本机桌面应用和浏览器清单，证明当前 Computer Use 桥接能够读取普通桌面状态。现场没有残留 APO 管理器窗口或 UAC 提示。此检查不证明桥接可以向更高完整性窗口注入输入；管理员窗口仍受 Windows UIPI/安全桌面边界限制。后续若需要管理员确认，应通过受控管理器流程完成，不能把普通桌面可读等同于 UAC 可自动点击。
+
+**当前只读设备状态。** 默认 Realtek Render 端点 `{FB469886-06C9-4FAD-9ED0-3C454E8DDA30}` 的 Composite EFX 当前仍按 Realtek OEM `{A29EB043-6CE2-4EE2-B38C-F58719E0D88F}`、Equalizer APO `{EC1CC9CE-FAED-4822-828A-82A81A6F018F}`、本产品 `{5942E524-E2ED-4EAB-A5B7-9B2587240838}` 的顺序保留。产品 SoftwareComponent `oem26.inf` / `1.0.2.0` 状态为 OK；`AudioSrv` 和 `AudioEndpointBuilder` 正在运行。当前 PowerShell 会话为 Session 1，普通用户完整性。
+
+**控制映射错误的源码诊断。** 控制对象名为 `Global\MeetingAudioNormalizer.SystemGain.v9`。GUI 与 APO 初始化当前都调用 `SystemGainControl::Open(..., createIfMissing=true)`；当 GUI 的 `OpenFileMappingW` 找不到对象时，会继续尝试 `CreateFileMappingW`。当前 GUI 位于 Session 1，而微软说明从非零会话创建 Global 文件映射需要 `SeCreateGlobalPrivilege`；因此既有 `CreateFileMappingW failed with Win32 error 5` 与 GUI 无法创建该全局对象相符。这个错误说明映射此前不存在或不可打开，不足以证明 APO 初始化成功或失败。微软还说明 `Local\` 对象属于各自会话的命名空间；本轮探测到活动 `audiodg.exe` 的 SessionId 为 0，而 GUI 为 Session 1，因此不能简单把映射改成 `Local\`，否则两端可能看不到同一个对象。[Kernel object namespaces](https://learn.microsoft.com/windows/win32/termserv/kernel-object-namespaces)
+
+**新运行探针结论。** 为触发音频图，仅播放了 8 秒、440 Hz、幅度 0.001 的低幅测试音，没有改系统/会话音量、设备注册表或安装包。AudioDG PID 1436 在 Session 0 可见，两个音频服务保持 Running；普通完整性 PowerShell 的 `Get-Process.Modules` 返回模块数 0，不能据此判定产品 DLL 是否加载。测试音已结束且进程退出。本次模块检查为 **INCONCLUSIVE**。结合 C2-64 的提升权限模块/ETW 记录（当时未见产品 DLL 或产品初始化事件），实机仍未证明本产品 APO 已进入 AudioDG，也未通过运行时增益。
+
+**内置麦克风测试结果。** 本轮增益尝试前，系统音量固定在 100%、测试会话设为 100%、APO 控制关闭；440 Hz / 振幅 0.05 的基线录音为 48 kHz 单声道、7.988 秒，麦克风采样 RMS `-49.71 dBFS`、峰值 `-34.35 dBFS`。启用补偿后 GUI 报告 `APO 控制不可用，保持 0 dB（CreateFileMappingW failed with Win32 error 5）`，没有形成 `0 → +6 → 0 dB` 对照，因此该录音只能作为基线，声学增益验收为 **INCONCLUSIVE**，控制通道为 **FAIL**。停止后会话音量恢复；测试音与 GUI 已关闭，设置文件已从原始备份恢复且 SHA-256 一致，系统音量保持 100%。内置麦克风只能支持固定摆位下的相对 dBFS 比较，不能替代校准声级计的绝对 SPL。
+
+**下一步开发与验收顺序。**
+
+1. GUI 改为只打开 APO 创建的共享映射（`createIfMissing=false`），将缺失映射显示为“APO 控制通道尚未建立”，不再由普通会话 GUI 创建 `Global\\` 对象。保留 AudioDG 初始化路径的详细错误与产品 TraceLogging 事件。
+2. 在不重写设备效果链的前提下，用当前已完成的重应用状态触发一次短音流；通过提升权限的 AudioDG 模块枚举及产品 ETW 验证 `DllGetClassObject`、`Initialize`、`ControlChannelReady`、格式协商、`LockForProcess` 和端点槽注册。若仍未加载，按日志分别核对接口级/端点级 Composite EFX、INF 服务/COM 注册、CAT/DLL 签名属性与 SetupAPI 选包结果；一次只修复已由证据定位的加载条件。
+3. Debug/Release 构建和 CTest 通过后再生成新 TEST_ONLY 包。只有产品 DLL 和回调证据通过，才重做固定系统音量、固定测试会话的内置麦克风 `0 → +6 → 0 dB` 相对 dBFS 测量。
+4. 通过增益验收后，使用对应事务恢复 Realtek 与 Equalizer APO 的写前效果链，再逐项移除产品组件、扩展包和 TEST_ONLY 证书，回读播放和共存基线。生产签名仍等待发行身份及微软签名通道；`.14` 与 Win11 实机继续暂缓。
