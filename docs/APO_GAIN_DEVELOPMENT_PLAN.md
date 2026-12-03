@@ -1463,4 +1463,6 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 
 **软件验证与待办。** 当前分支新增的两层写前日志、回滚和 schema 1 兼容测试已在 Debug/Release 通过 22/22，Release CLI `self-test` 通过；这些是模拟存储和构建证据，仍不是实机接口映射或 AudioDG 运行证据。下一步先处理管理员窗口/事务证据门槛，再对同一 Realtek 做接口映射只读检查；确认有效映射后才运行一次受控安装，采集 AudioDG DLL 加载、ETW 初始化与 `LockForProcess`、Equalizer APO 共存及未选端点影响。运行路径通过后才用内置麦克风做固定位置相对 dBFS `0 → +6 → 0` 测量，随后完整恢复和清包/清证书。
 
-**签名边界。** 当前本机只读证据未发现可用于生产发布的签名私钥；本机测试证书信任项仍存在。正式发行签名与 Microsoft WHCP/Partner Center 提交需要发行身份和外部提交通道，无法由本地生成一张测试证书替代。`.14` 和 Win11 实机继续暂缓。
+**旧内置麦克风录音复核。** `build-vs-verify/mic_acoustic_20261201` 中的两份 WAV 已按 5 秒窗重新读取：有效后续窗约为 `-62.3` 至 `-62.8 dBFS`，没有显示 `0 → +6 → 0 dB` 增量；首窗为启动瞬态，不能纳入计算。同目录 ETW 的 `eventLines=0`，运行诊断因 `tracerpt` 找不到文件而失败，控制映射记录 `OpenFileMappingW` Win32 错误 2，AudioDG 模块清单没有产品 APO DLL。因此这批录音记为 **INCONCLUSIVE**，不是本轮安装效果的测量结果，也不作为通过证据。
+
+**签名边界。** 三个源 INF 的 `InfVerif /w /v` 与 `/h /v` 均通过；隔离到 `D:\TEMP` 的 Win10 包 `Inf2Cat /os:10_VB_X64` 无错误、无警告；包源清单检查通过。这些只证明 INF/包可通过静态签名资格检查。当前候选 CAT 的 `signtool verify /kp /v` 明确失败，原因是本地测试证书不链到 Microsoft Root；没有受生产信任的驱动包签名。本机只读证据未发现可用于生产发布的签名私钥，测试证书信任项仍存在。正式发行签名与 Microsoft WHCP/Partner Center 提交需要发行身份和外部提交通道，无法由本地生成一张测试证书替代。`.14` 和 Win11 实机继续暂缓。
