@@ -1387,3 +1387,9 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 **最新恢复预检与现场门禁。** 使用本分支 Release 管理器再次执行该 Realtek 端点 `--restore` 后，管理器通过安装快照冲突预检并显示“恢复到组件化 APO 安装前状态”的确认框；这是新的恢复尝试，与截图中旧的冲突结果不同。高完整性窗口中的自动鼠标点击和 `Alt+Y` 均未被接收。最新只读复核确认管理器进程 PID `1856` 仍在等待、当前 EFX 仍为 Realtek OEM → Equalizer APO → 产品 APO、尚无该活动安装事务的新恢复日志；此次尝试没有写入设备。状态为 **WAITING_FOR_USER**，需要在本机该确认框点击“是(Y)”后，方可核对恢复日志、legacy/Composite 槽写前值和产品 APO 引用。
 
 **后续顺序。** 收到确认结果后先通过受保护事务日志与实时 FxProperties 独立验证是否恢复；异常就停止并记录，不再盲目重试。只有确认当前端点已恢复、Equalizer APO 和 Realtek 写前效果链保留，才逐个复核并移除产品专属 SoftwareComponent/Extension 包和测试证书。随后验收默认 Realtek 播放、Equalizer APO 加载及其他端点。APO 回调未通过前不做增益归因测试；生产签名、内置麦克风相对 dBFS 测量和完整卸载仍未完成，`.14` 继续暂缓。
+
+#### C2-61 APO 控制映射缺失时的运行语义与诊断门禁（2026-12-03）
+
+**源码路径核对。** `SystemGainApo::Initialize` 仅在非 Discovery 初始化且 `pDeviceCollection` 可用时调用 `OpenProcessControl`；失败时通过 TraceLogging 的 `ControlChannelReady` 事件记录 `mappingOpened=false`、Win32 错误和细节，但仍设置 `initialized_=true` 并返回 `S_OK`，以避免控制通道故障中断播放。`APOProcess` 在 `control_` 为空、端点槽无效或控制未启用时将目标增益置为 `0 dB`。因此即使 APO 已加载且进入处理回调，也可能保持原始音量；GUI 侧 `CreateFileMappingW` 错误 5 只说明 GUI 不能创建 Global 映射，不能单独判定 APO DLL 是否实例化。
+
+**诊断门禁。** 下一次实时取证要在当前安装状态下，从提升权限的 ETW 会话采集 `MeetingAudioNormalizer.SystemGainApo`，并覆盖 `DllGetClassObject`、`GetRegistrationPropertiesCompleted`、`ApoInitialize/ControlChannelReady`、格式协商和 `LockForProcessCompleted`。锁定成功可证明 Audio Engine 已纳入此 APO；映射可用时再核对共享 `apoProcessCount`。若映射不可用，当前代码没有逐次 `APOProcess` ETW 事件，所以不能从共享计数缺失反推“没有处理回调”。若没有激活事件，再查 AudioDG 模块加载、COM/INF 注册和受保护音频策略；若有 `ControlChannelReady` 失败，则按该事件中的错误修复跨进程映射/ACL。**在这组区分证据前不修改映射作用域、ACL、端点注册或保护音频策略。** 这是源码级诊断结论，不是运行时通过证据；未改源代码、设备配置或驱动，也未运行音频测试。
