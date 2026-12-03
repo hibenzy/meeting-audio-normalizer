@@ -1395,3 +1395,11 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 **源码路径核对。** `SystemGainApo::Initialize` 仅在非 Discovery 初始化且 `pDeviceCollection` 可用时调用 `OpenProcessControl`；失败时通过 TraceLogging 的 `ControlChannelReady` 事件记录 `mappingOpened=false`、Win32 错误和细节，但仍设置 `initialized_=true` 并返回 `S_OK`，以避免控制通道故障中断播放。`APOProcess` 在 `control_` 为空、端点槽无效或控制未启用时将目标增益置为 `0 dB`。因此即使 APO 已加载且进入处理回调，也可能保持原始音量；GUI 侧 `CreateFileMappingW` 错误 5 只说明 GUI 不能创建 Global 映射，不能单独判定 APO DLL 是否实例化。
 
 **诊断门禁。** 下一次实时取证要在当前安装状态下，从提升权限的 ETW 会话采集 `MeetingAudioNormalizer.SystemGainApo`，并覆盖 `DllGetClassObject`、`GetRegistrationPropertiesCompleted`、`ApoInitialize/ControlChannelReady`、格式协商和 `LockForProcessCompleted`。锁定成功可证明 Audio Engine 已纳入此 APO；映射可用时再核对共享 `apoProcessCount`。若映射不可用，当前代码没有逐次 `APOProcess` ETW 事件，所以不能从共享计数缺失反推“没有处理回调”。若没有激活事件，再查 AudioDG 模块加载、COM/INF 注册和受保护音频策略；若有 `ControlChannelReady` 失败，则按该事件中的错误修复跨进程映射/ACL。**在这组区分证据前不修改映射作用域、ACL、端点注册或保护音频策略。** 这是源码级诊断结论，不是运行时通过证据；未改源代码、设备配置或驱动，也未运行音频测试。
+
+#### C2-62 `.100` 测试 APO 重新应用与缺少配套包目录（2026-12-03）
+
+**第一次重新应用失败原因。** 使用 `build-vs-verify\Release\meeting_normalizer_apo_manager.exe --reapply {FB469886-06C9-4FAD-9ED0-3C454E8DDA30}` 时，管理器显示“已安装组件、签名包或端点基线未通过重新应用预检；未修改设备。打开驱动包文件失败：Win32 error 3”。源码中的 `RunReapplyRequest` 将包根目录固定为管理器 EXE 同级的 `apo-packages`；当前 Release 输出未包含该目录，所以失败发生在只读包预检，不表示签名、设备基线或 APO 运行时冲突。实时 FxProperties 仍为恢复基线：Composite `,15` 仅 Realtek OEM，Equalizer APO 在 legacy `,7`，产品 APO 未关联；SoftwareComponent 仍为 `OK`。
+
+**包来源与哈希核验。** 已有候选包位于 `D:\TEMP\MNA-APO-CompositeEfxFix-20261203-r1\apo-packages`。其中 Extension INF/CAT 与当前 Driver Store `audiodeviceextension.inf` 对应文件的 SHA-256 相同；组件 INF/CAT/DLL 与当前 `meetingaudionormalizersystemgainapo.inf` Driver Store 文件的 SHA-256 也全部相同。将这 5 个已逐文件核验的文件复制到 `build-vs-verify\Release\apo-packages`；复制后再核对的 5 个 SHA-256 均与来源相同。这只是本地 Release 测试目录的文件准备，没有修改设备、端点注册或驱动包。
+
+**当前状态与门禁。** 使用同一 Release 管理器重新预检后，管理器显示已核验组件、签名包及写前 FxProperties，并打开“重新应用”确认框；文字明确表示只向已恢复的 Realtek 播放端点追加产品 APO、不重新安装父驱动、写入新的恢复日志，后续仍须验收 AudioDG、回调和增益。普通权限 Computer Use 的点击和 `Alt+Y` 未被高完整性确认框接收；因此本次 `--reapply` 尚未确认，也没有产生设备写入。当前要继续 ETW/麦克风测量，需在本机点击该窗口的“是(Y)”；确认结果后先查新事务回执与实时 FxProperties，再启动 ETW。若取消，保持当前已恢复基线并暂停依赖步骤。
