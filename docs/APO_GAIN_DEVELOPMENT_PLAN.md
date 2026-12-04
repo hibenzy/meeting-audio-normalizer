@@ -1532,4 +1532,4 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 
 **事务文件与 ETL 清理状态。** 诊断运行确认 WPR 未录制、没有活动 `logman` ETW 会话。无效 ETL `D:\TEMP\MNA-APO-audio-runtime-20261205.etl` 的实测长度是 9,313,452,032 字节；单文件精确清理请求被本机执行策略拒绝，文件仍在，不能宣称已释放空间。新的窄带 `logman` 创建尝试同样因当前会话 Access Denied 而未产生采集器或新文件。后续需在管理员诊断会话中只读导出父/端点事务 ID、阶段、目标 endpoint GUID、包身份和各操作状态；核实前不得重试父事务或恢复事务。
 
-**提交与验证。** 前一批诊断/安全对账代码和 C2-69 已提交并推送为 `25a9d86`，GitHub 分支已回读确认。本次针对错误细分的代码通过 Visual Studio BuildTools 18 x64 Debug 与 Release 全量构建；两套 CTest 均 **22/22**，Release CLI `self-test` 通过，差异检查通过。代码与本记录待作为下一提交推送。当前产品增益、AudioDG 控制映射、声学测量与完整卸载均未完成验收；签名与管理员 ETW 仍是后续门槛。
+**提交与验证。** 前一批诊断/安全对账代码和 C2-69 已提交并推送为 `25a9d86`；本次错误细分修复和 C2-70 已提交并推送为 `a4b4811`，GitHub 分支已回读确认。Visual Studio BuildTools 18 x64 Debug 与 Release 全量构建成功；两套 CTest 均 **22/22**，Release CLI `self-test` 通过，差异检查通过。当前产品正增益、AudioDG 控制映射、声学测量与完整卸载均未完成验收；签名与管理员 ETW 仍是后续门槛。
