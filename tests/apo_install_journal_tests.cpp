@@ -384,6 +384,25 @@ int RunTests() {
     using meeting_audio::ValidateApoInstallJournal;
 
     int failures = 0;
+    const std::wstring topologyInterfacePath =
+        LR"(\\?\hdaudio#func_01&ven_10ec&dev_0298&subsys_10280774&rev_1001#4&2e17cfb4&0&0001#{6994ad04-93ef-11d0-a3cc-00a0c9223196}\singlelineouttopo)";
+    failures += !Expect(
+        meeting_audio::ApoAudioTopologyDeviceIdMatchesInterfacePath(
+            topologyInterfacePath, L"{2}." + topologyInterfacePath),
+        "a numeric topology connector prefix still resolves to the exact KSCATEGORY_AUDIO path");
+    failures += !Expect(
+        meeting_audio::ApoAudioTopologyDeviceIdMatchesInterfacePath(
+            topologyInterfacePath, topologyInterfacePath),
+        "an unprefixed topology path matches exactly");
+    failures += !Expect(
+        !meeting_audio::ApoAudioTopologyDeviceIdMatchesInterfacePath(
+            topologyInterfacePath, L"{x}." + topologyInterfacePath),
+        "a nonnumeric topology prefix is not stripped");
+    failures += !Expect(
+        !meeting_audio::ApoAudioTopologyDeviceIdMatchesInterfacePath(
+            LR"(\\?\hdaudio\different)", L"{2}." + topologyInterfacePath),
+        "a different interface path is not selected from its connector prefix");
+
     JournalFiles files;
     auto journal = MakeJournal();
     auto current = MakeDeviceSnapshot(journal.originalFx);

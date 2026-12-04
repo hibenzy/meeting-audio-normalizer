@@ -159,9 +159,47 @@ int wmain(int argc, wchar_t* argv[]) {
 
     const std::wstring mappingName = L"Local\\MeetingAudioNormalizer.Test." +
         std::to_wstring(GetCurrentProcessId());
+    std::wstring error;
+    const std::wstring missingMappingName = L"Local\\MeetingAudioNormalizer.Missing." +
+        std::to_wstring(GetCurrentProcessId());
+    meeting_audio::SystemGainControl missingMapping;
+    DWORD mappingErrorCode = ERROR_SUCCESS;
+    if (missingMapping.Open(missingMappingName, false, &error,
+            &mappingErrorCode) || mappingErrorCode != ERROR_FILE_NOT_FOUND) {
+        std::cerr << "Opening a missing APO mapping should fail without creating it\n";
+        return 1;
+    }
+
+    const std::wstring mismatchedMappingName =
+        L"Local\\MeetingAudioNormalizer.MismatchedAbi." +
+        std::to_wstring(GetCurrentProcessId());
+    HANDLE mismatchedMapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
+        PAGE_READWRITE, 0, 65536, mismatchedMappingName.c_str());
+    if (mismatchedMapping == nullptr) {
+        std::cerr << "Unable to create the ABI mismatch fixture\n";
+        return 1;
+    }
+    auto* mismatchedHeader = static_cast<volatile LONG*>(MapViewOfFile(
+        mismatchedMapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 65536));
+    if (mismatchedHeader == nullptr) {
+        CloseHandle(mismatchedMapping);
+        std::cerr << "Unable to map the ABI mismatch fixture\n";
+        return 1;
+    }
+    InterlockedExchange(&mismatchedHeader[0], 2);
+    InterlockedExchange(&mismatchedHeader[1], 0x7fff);
+    meeting_audio::SystemGainControl mismatchedControl;
+    const bool mismatchedOpened = mismatchedControl.Open(
+        mismatchedMappingName, false, &error, &mappingErrorCode);
+    UnmapViewOfFile(const_cast<LONG*>(mismatchedHeader));
+    CloseHandle(mismatchedMapping);
+    if (mismatchedOpened || mappingErrorCode != ERROR_REVISION_MISMATCH) {
+        std::cerr << "An unsupported APO mapping ABI should be classified as a version mismatch\n";
+        return 1;
+    }
+
     meeting_audio::SystemGainControl controller;
     meeting_audio::SystemGainControl observer;
-    std::wstring error;
     if (!controller.Open(mappingName, true, &error) ||
         !observer.Open(mappingName, false, &error)) {
         std::wcerr << L"Unable to open shared control state: " << error << L'\n';
@@ -291,12 +329,15 @@ int wmain(int argc, wchar_t* argv[]) {
     meeting_audio::SystemGainSnapshot endpointAState;
     meeting_audio::SystemGainSnapshot endpointBState;
     std::wstring competingError;
+    DWORD competingErrorCode = ERROR_SUCCESS;
     if (!endpointObserver.ReadEndpointControl(scopedSlotA, &endpointAState) ||
         !endpointObserver.ReadEndpointControl(scopedSlotB, &endpointBState) ||
         !endpointAState.enabled || endpointBState.enabled ||
         std::abs(endpointAState.targetGainDb - 8.0f) > 0.0001f ||
         competingController.AcquireEndpointControl(
-            L"{RENDER-ENDPOINT-A}", &competingError) || competingError.empty()) {
+            L"{RENDER-ENDPOINT-A}", &competingError,
+            &competingErrorCode) || competingError.empty() ||
+        competingErrorCode != ERROR_BUSY) {
         std::cerr << "Endpoint gain leaked to another device or ownership was not exclusive\n";
         return 1;
     }

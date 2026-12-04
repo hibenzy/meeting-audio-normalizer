@@ -77,6 +77,39 @@ target_link_libraries(meeting_audio_device_baseline PRIVATE
     propsys
 )
 
+add_executable(meeting_apo_runtime_diagnostic
+    src/apo_runtime_diagnostic_main.cpp
+    src/audio/session_manager.cpp
+    src/preset_store.cpp
+)
+
+target_include_directories(meeting_apo_runtime_diagnostic PRIVATE include)
+
+target_compile_definitions(meeting_apo_runtime_diagnostic PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+)
+
+if(MSVC)
+    target_compile_options(meeting_apo_runtime_diagnostic PRIVATE
+        /W4 /permissive- /EHsc /utf-8)
+    target_link_options(meeting_apo_runtime_diagnostic PRIVATE
+        "/MANIFESTUAC:level='asInvoker' uiAccess='false'")
+endif()
+
+target_link_libraries(meeting_apo_runtime_diagnostic PRIVATE
+    meeting_audio_system_gain
+    ole32
+    uuid
+    mmdevapi
+    runtimeobject
+    avrt
+    propsys
+    shell32
+)
+
 target_compile_definitions(meeting_tone_source PRIVATE
     UNICODE
     _UNICODE

@@ -39,6 +39,17 @@ public:
     ~RegistryKey() { if (key_ != nullptr) RegCloseKey(key_); }
     RegistryKey(const RegistryKey&) = delete;
     RegistryKey& operator=(const RegistryKey&) = delete;
+    RegistryKey(RegistryKey&& other) noexcept : key_(other.key_) {
+        other.key_ = nullptr;
+    }
+    RegistryKey& operator=(RegistryKey&& other) noexcept {
+        if (this != &other) {
+            if (key_ != nullptr) RegCloseKey(key_);
+            key_ = other.key_;
+            other.key_ = nullptr;
+        }
+        return *this;
+    }
     HKEY* put() noexcept { return &key_; }
     HKEY get() const noexcept { return key_; }
 
@@ -296,8 +307,10 @@ bool GetDeviceInterfaceDetail(HDEVINFO deviceInfoSet,
 
 bool ResolveConnectedAudioInterface(std::wstring_view endpointId,
     std::wstring_view parentInstanceId, std::wstring* interfaceId,
-    std::wstring* pinCategoryGuid, std::wstring* errorMessage) {
+    std::wstring* pinCategoryGuid, std::wstring* errorMessage,
+    std::vector<std::wstring>* topologyConnectedDeviceIds = nullptr) {
     if (interfaceId == nullptr || pinCategoryGuid == nullptr) return false;
+    if (topologyConnectedDeviceIds != nullptr) topologyConnectedDeviceIds->clear();
     ComApartment apartment;
     if (!apartment.Initialize(errorMessage)) return false;
     Microsoft::WRL::ComPtr<IMMDeviceEnumerator> enumerator;
@@ -348,6 +361,14 @@ bool ResolveConnectedAudioInterface(std::wstring_view endpointId,
         if (FAILED(connector->GetDeviceIdConnectedTo(&connectedDeviceId.value)) ||
             connectedDeviceId.value == nullptr) continue;
         const std::wstring_view connectedId(connectedDeviceId.value);
+        if (topologyConnectedDeviceIds != nullptr &&
+            std::none_of(topologyConnectedDeviceIds->begin(),
+                topologyConnectedDeviceIds->end(),
+                [connectedId](const std::wstring& candidate) {
+                    return SameName(candidate, connectedId);
+                })) {
+            topologyConnectedDeviceIds->emplace_back(connectedId);
+        }
         Microsoft::WRL::ComPtr<IConnector> connectedConnector;
         Microsoft::WRL::ComPtr<IPart> connectedPart;
         GUID pinCategory{};
@@ -358,7 +379,7 @@ bool ResolveConnectedAudioInterface(std::wstring_view endpointId,
         if (StringFromGUID2(pinCategory, pinText.data(),
                 static_cast<int>(pinText.size())) == 0) continue;
         for (const auto& [path, instance] : interfaces) {
-            if (SameName(path, connectedId) &&
+            if (ApoAudioTopologyDeviceIdMatchesInterfacePath(path, connectedId) &&
                 SameName(instance, parentInstanceId)) {
                 matches.emplace_back(path, pinText.data());
             }
@@ -424,6 +445,57 @@ bool OpenAudioInterfaceFxKey(std::wstring_view interfaceId,
                 RegistryErrorText(status));
             return false;
         }
+        return true;
+    }
+    SetError(errorMessage, L"已映射音频接口不再存在或其 PnP 父设备已变化");
+    return false;
+}
+
+bool OpenAudioInterfaceParametersKey(std::wstring_view interfaceId,
+    std::wstring_view parentInstanceId, REGSAM access,
+    RegistryKey* interfaceKey, std::wstring* errorMessage) {
+    if (interfaceKey == nullptr || interfaceId.empty() ||
+        parentInstanceId.empty()) {
+        SetError(errorMessage, L"音频接口设备参数打开参数无效");
+        return false;
+    }
+    HDEVINFO deviceInfoSet = SetupDiGetClassDevsW(&KSCATEGORY_AUDIO, nullptr,
+        nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (deviceInfoSet == INVALID_HANDLE_VALUE) {
+        SetError(errorMessage, L"枚举音频接口失败: " + Win32ErrorText(GetLastError()));
+        return false;
+    }
+    struct DeviceInfoSetGuard final {
+        HDEVINFO value;
+        ~DeviceInfoSetGuard() {
+            if (value != INVALID_HANDLE_VALUE) SetupDiDestroyDeviceInfoList(value);
+        }
+    } deviceInfoGuard{deviceInfoSet};
+
+    for (DWORD index = 0; ; ++index) {
+        SP_DEVICE_INTERFACE_DATA data{};
+        data.cbSize = sizeof(data);
+        if (!SetupDiEnumDeviceInterfaces(deviceInfoSet, nullptr,
+                &KSCATEGORY_AUDIO, index, &data)) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_NO_MORE_ITEMS) break;
+            SetError(errorMessage, L"枚举音频接口失败: " + Win32ErrorText(error));
+            return false;
+        }
+        std::wstring path;
+        std::wstring instance;
+        if (!GetDeviceInterfaceDetail(deviceInfoSet, &data, &path, &instance) ||
+            !SameName(path, interfaceId) || !SameName(instance, parentInstanceId)) {
+            continue;
+        }
+        RegistryKey openedKey(SetupDiOpenDeviceInterfaceRegKey(
+            deviceInfoSet, &data, 0, access | KEY_WOW64_64KEY));
+        if (openedKey.get() == INVALID_HANDLE_VALUE || openedKey.get() == nullptr) {
+            SetError(errorMessage, L"打开选中音频接口设备参数失败: " +
+                Win32ErrorText(GetLastError()));
+            return false;
+        }
+        *interfaceKey = std::move(openedKey);
         return true;
     }
     SetError(errorMessage, L"已映射音频接口不再存在或其 PnP 父设备已变化");
@@ -555,6 +627,183 @@ bool ReadAllValues(HKEY key, std::vector<ApoFxRegistryValue>* values,
         SetError(errorMessage, L"FxProperties 在枚举期间发生变化。");
         return false;
     }
+    return true;
+}
+
+bool ReadAudioInterfaceFxNodesAtInterface(std::wstring_view resolvedInterfaceId,
+    std::wstring_view parentInstanceId, bool* fxKeyExists,
+    std::vector<ApoAudioInterfaceFxNodeSnapshot>* nodes,
+    std::wstring* errorMessage) {
+    if (fxKeyExists == nullptr || nodes == nullptr) {
+        SetError(errorMessage, L"音频接口效果节点诊断输出无效");
+        return false;
+    }
+    RegistryKey interfaceKey;
+    if (!OpenAudioInterfaceParametersKey(resolvedInterfaceId, parentInstanceId,
+            KEY_READ, &interfaceKey, errorMessage)) {
+        return false;
+    }
+    RegistryKey fxRoot;
+    const LSTATUS fxStatus = RegOpenKeyExW(interfaceKey.get(), L"FX", 0,
+        KEY_READ | KEY_WOW64_64KEY, fxRoot.put());
+    if (fxStatus == ERROR_FILE_NOT_FOUND || fxStatus == ERROR_PATH_NOT_FOUND) {
+        *fxKeyExists = false;
+        nodes->clear();
+        return true;
+    }
+    if (fxStatus != ERROR_SUCCESS) {
+        SetError(errorMessage, L"读取音频接口 FX 节点失败: " +
+            RegistryErrorText(fxStatus));
+        return false;
+    }
+
+    DWORD subkeyCount = 0;
+    DWORD maxSubkeyNameLength = 0;
+    LSTATUS status = RegQueryInfoKeyW(fxRoot.get(), nullptr, nullptr, nullptr,
+        &subkeyCount, &maxSubkeyNameLength, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr);
+    if (status != ERROR_SUCCESS) {
+        SetError(errorMessage, L"读取音频接口 FX 节点数量失败: " +
+            RegistryErrorText(status));
+        return false;
+    }
+    if (subkeyCount > 128 || maxSubkeyNameLength > 256) {
+        SetError(errorMessage, L"音频接口 FX 节点数量超出诊断边界");
+        return false;
+    }
+
+    std::vector<ApoAudioInterfaceFxNodeSnapshot> capturedNodes;
+    capturedNodes.reserve(subkeyCount);
+    std::vector<wchar_t> nameBuffer(
+        static_cast<std::size_t>(maxSubkeyNameLength) + 2);
+    for (DWORD index = 0; index < subkeyCount; ++index) {
+        DWORD nameLength = static_cast<DWORD>(nameBuffer.size() - 1);
+        FILETIME lastWrite{};
+        status = RegEnumKeyExW(fxRoot.get(), index, nameBuffer.data(),
+            &nameLength, nullptr, nullptr, nullptr, &lastWrite);
+        if (status != ERROR_SUCCESS) {
+            SetError(errorMessage, L"枚举音频接口 FX 节点失败: " +
+                RegistryErrorText(status));
+            return false;
+        }
+        ApoAudioInterfaceFxNodeSnapshot node;
+        node.nodeName.assign(nameBuffer.data(), nameLength);
+        RegistryKey nodeKey;
+        status = RegOpenKeyExW(fxRoot.get(), node.nodeName.c_str(), 0,
+            KEY_READ | KEY_WOW64_64KEY, nodeKey.put());
+        if (status != ERROR_SUCCESS) {
+            SetError(errorMessage, L"打开音频接口 FX 节点失败: " +
+                RegistryErrorText(status));
+            return false;
+        }
+        DWORD nestedSubkeyCount = 0;
+        if (!ReadAllValues(nodeKey.get(), &node.values,
+                &nestedSubkeyCount, errorMessage)) {
+            return false;
+        }
+        capturedNodes.push_back(std::move(node));
+    }
+    std::sort(capturedNodes.begin(), capturedNodes.end(),
+        [](const auto& left, const auto& right) {
+            return CompareStringOrdinal(left.nodeName.c_str(), -1,
+                right.nodeName.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+        });
+    *fxKeyExists = true;
+    *nodes = std::move(capturedNodes);
+    return true;
+}
+
+bool ReadAudioInterfaceFxNodes(std::wstring_view endpointId,
+    std::wstring_view parentInstanceId, std::wstring_view expectedInterfaceId,
+    std::wstring_view expectedPinCategoryGuid, std::wstring* interfaceId,
+    std::wstring* pinCategoryGuid, bool* fxKeyExists,
+    std::vector<ApoAudioInterfaceFxNodeSnapshot>* nodes,
+    std::wstring* errorMessage,
+    std::vector<std::wstring>* topologyConnectedDeviceIds = nullptr) {
+    if (interfaceId == nullptr || pinCategoryGuid == nullptr ||
+        fxKeyExists == nullptr || nodes == nullptr) {
+        SetError(errorMessage, L"音频接口效果节点诊断输出无效");
+        return false;
+    }
+    std::wstring resolvedInterfaceId;
+    std::wstring resolvedPinCategory;
+    if (!ResolveConnectedAudioInterface(endpointId, parentInstanceId,
+            &resolvedInterfaceId, &resolvedPinCategory, errorMessage,
+            topologyConnectedDeviceIds)) {
+        return false;
+    }
+    if ((!expectedInterfaceId.empty() &&
+            !SameName(expectedInterfaceId, resolvedInterfaceId)) ||
+        (!expectedPinCategoryGuid.empty() &&
+            !SameName(expectedPinCategoryGuid, resolvedPinCategory))) {
+        SetError(errorMessage, L"音频端点到接口的映射在诊断期间发生变化");
+        return false;
+    }
+    *interfaceId = resolvedInterfaceId;
+    *pinCategoryGuid = resolvedPinCategory;
+    if (!ReadAudioInterfaceFxNodesAtInterface(resolvedInterfaceId,
+            parentInstanceId, fxKeyExists, nodes, errorMessage)) {
+        return false;
+    }
+    return true;
+}
+
+bool CaptureAudioInterfaceFxCandidates(
+    std::wstring_view parentInstanceId,
+    std::vector<ApoAudioInterfaceFxCandidateSnapshot>* candidates,
+    std::wstring* errorMessage) {
+    if (parentInstanceId.empty() || candidates == nullptr) {
+        SetError(errorMessage, L"音频接口候选枚举参数无效");
+        return false;
+    }
+    candidates->clear();
+    HDEVINFO deviceInfoSet = SetupDiGetClassDevsW(&KSCATEGORY_AUDIO, nullptr,
+        nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (deviceInfoSet == INVALID_HANDLE_VALUE) {
+        SetError(errorMessage, L"枚举 KSCATEGORY_AUDIO 接口失败: " +
+            Win32ErrorText(GetLastError()));
+        return false;
+    }
+    struct DeviceInfoSetGuard final {
+        HDEVINFO value;
+        ~DeviceInfoSetGuard() {
+            if (value != INVALID_HANDLE_VALUE) SetupDiDestroyDeviceInfoList(value);
+        }
+    } deviceInfoGuard{deviceInfoSet};
+
+    for (DWORD index = 0; ; ++index) {
+        SP_DEVICE_INTERFACE_DATA data{};
+        data.cbSize = sizeof(data);
+        if (!SetupDiEnumDeviceInterfaces(deviceInfoSet, nullptr,
+                &KSCATEGORY_AUDIO, index, &data)) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_NO_MORE_ITEMS) break;
+            SetError(errorMessage, L"枚举 KSCATEGORY_AUDIO 接口失败: " +
+                Win32ErrorText(error));
+            return false;
+        }
+        std::wstring path;
+        std::wstring instance;
+        if (!GetDeviceInterfaceDetail(deviceInfoSet, &data, &path, &instance) ||
+            !SameName(instance, parentInstanceId)) {
+            continue;
+        }
+        ApoAudioInterfaceFxCandidateSnapshot candidate;
+        candidate.interfaceId = std::move(path);
+        if (!ReadAudioInterfaceFxNodesAtInterface(candidate.interfaceId,
+                parentInstanceId, &candidate.fxKeyExists, &candidate.nodes,
+                &candidate.errorMessage)) {
+            if (candidate.errorMessage.empty()) {
+                candidate.errorMessage = L"读取接口 FX 节点失败，未返回具体错误";
+            }
+        }
+        candidates->push_back(std::move(candidate));
+    }
+    std::sort(candidates->begin(), candidates->end(),
+        [](const auto& left, const auto& right) {
+            return CompareStringOrdinal(left.interfaceId.c_str(), -1,
+                right.interfaceId.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+        });
     return true;
 }
 
@@ -728,6 +977,63 @@ bool ValidateOperation(const ApoInstallJournalOperation& operation,
 }
 
 }  // namespace
+
+bool ApoAudioTopologyDeviceIdMatchesInterfacePath(
+    std::wstring_view interfacePath,
+    std::wstring_view topologyConnectedDeviceId) noexcept {
+    if (SameName(interfacePath, topologyConnectedDeviceId)) return true;
+    if (topologyConnectedDeviceId.size() < 4 ||
+        topologyConnectedDeviceId.front() != L'{') {
+        return false;
+    }
+    const std::size_t closeBrace = topologyConnectedDeviceId.find(L'}');
+    if (closeBrace == std::wstring_view::npos || closeBrace < 2 ||
+        closeBrace + 1 >= topologyConnectedDeviceId.size() ||
+        topologyConnectedDeviceId[closeBrace + 1] != L'.') {
+        return false;
+    }
+    for (std::size_t index = 1; index < closeBrace; ++index) {
+        if (topologyConnectedDeviceId[index] < L'0' ||
+            topologyConnectedDeviceId[index] > L'9') {
+            return false;
+        }
+    }
+    return SameName(interfacePath,
+        topologyConnectedDeviceId.substr(closeBrace + 2));
+}
+
+bool CaptureApoAudioInterfaceFxNodes(
+    std::wstring_view endpointId,
+    std::wstring_view parentInstanceId,
+    std::wstring* interfaceId,
+    std::wstring* pinCategoryGuid,
+    bool* fxKeyExists,
+    std::vector<ApoAudioInterfaceFxNodeSnapshot>* nodes,
+    std::wstring* errorMessage,
+    std::vector<std::wstring>* topologyConnectedDeviceIds) {
+    if (errorMessage != nullptr) errorMessage->clear();
+    if (endpointId.empty() || parentInstanceId.empty() || interfaceId == nullptr ||
+        pinCategoryGuid == nullptr || fxKeyExists == nullptr || nodes == nullptr) {
+        SetError(errorMessage, L"音频接口 FX 诊断输入或输出无效");
+        return false;
+    }
+    return ReadAudioInterfaceFxNodes(endpointId, parentInstanceId, {}, {},
+        interfaceId, pinCategoryGuid, fxKeyExists, nodes, errorMessage,
+        topologyConnectedDeviceIds);
+}
+
+bool CaptureApoAudioInterfaceFxCandidates(
+    std::wstring_view parentInstanceId,
+    std::vector<ApoAudioInterfaceFxCandidateSnapshot>* candidates,
+    std::wstring* errorMessage) {
+    if (errorMessage != nullptr) errorMessage->clear();
+    if (parentInstanceId.empty() || candidates == nullptr) {
+        SetError(errorMessage, L"音频接口候选枚举输入或输出无效");
+        return false;
+    }
+    return CaptureAudioInterfaceFxCandidates(parentInstanceId, candidates,
+        errorMessage);
+}
 
 Win32ApoInstallJournalDeviceStore::Win32ApoInstallJournalDeviceStore(
     std::wstring endpointId)

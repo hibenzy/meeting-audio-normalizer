@@ -183,11 +183,18 @@ SystemGainControl::~SystemGainControl() {
 
 bool SystemGainControl::Open(const std::wstring& mappingName,
                              bool createIfMissing,
-                             std::wstring* errorMessage) {
+                             std::wstring* errorMessage,
+                             DWORD* win32Error) {
     Close();
+    if (win32Error != nullptr) {
+        *win32Error = ERROR_SUCCESS;
+    }
     if (mappingName.empty()) {
         if (errorMessage != nullptr) {
             *errorMessage = L"A shared-memory mapping name is required";
+        }
+        if (win32Error != nullptr) {
+            *win32Error = ERROR_INVALID_PARAMETER;
         }
         return false;
     }
@@ -202,6 +209,9 @@ bool SystemGainControl::Open(const std::wstring& mappingName,
         PSECURITY_DESCRIPTOR securityDescriptor = nullptr;
         if (!CreateMappingSecurityAttributes(
                 &securityAttributes, &securityDescriptor, errorMessage)) {
+            if (win32Error != nullptr) {
+                *win32Error = GetLastError();
+            }
             return false;
         }
         mappingOperation = L"CreateFileMappingW";
@@ -214,6 +224,9 @@ bool SystemGainControl::Open(const std::wstring& mappingName,
         }
     }
     if (mappingHandle_ == nullptr) {
+        if (win32Error != nullptr) {
+            *win32Error = mappingError;
+        }
         SetLastError(mappingError);
         SetError(errorMessage, mappingOperation);
         return false;
@@ -223,6 +236,11 @@ bool SystemGainControl::Open(const std::wstring& mappingName,
         mappingHandle_, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
         sizeof(SharedState)));
     if (sharedState_ == nullptr) {
+        const DWORD error = GetLastError();
+        if (win32Error != nullptr) {
+            *win32Error = error;
+        }
+        SetLastError(error);
         SetError(errorMessage, L"MapViewOfFile");
         Close();
         return false;
@@ -278,17 +296,34 @@ bool SystemGainControl::Open(const std::wstring& mappingName,
             if (errorMessage != nullptr) {
                 *errorMessage = L"The shared APO control block is not initialized";
             }
+            if (win32Error != nullptr) {
+                *win32Error = state == 0 ? ERROR_IO_PENDING : ERROR_INVALID_DATA;
+            }
             Close();
             return false;
         }
         Sleep(1);
     }
 
-    if (InterlockedCompareExchange(
-            &sharedState_->initializationState, 0, 0) != kReady ||
-        InterlockedCompareExchange(&sharedState_->abiVersion, 0, 0) != kAbiVersion) {
+    const LONG initializationState = InterlockedCompareExchange(
+        &sharedState_->initializationState, 0, 0);
+    if (initializationState != kReady) {
+        if (errorMessage != nullptr) {
+            *errorMessage = L"The shared APO control block is not ready";
+        }
+        if (win32Error != nullptr) {
+            *win32Error = initializationState == kInitializing
+                ? ERROR_IO_PENDING : ERROR_INVALID_DATA;
+        }
+        Close();
+        return false;
+    }
+    if (InterlockedCompareExchange(&sharedState_->abiVersion, 0, 0) != kAbiVersion) {
         if (errorMessage != nullptr) {
             *errorMessage = L"The shared APO control block version is unsupported";
+        }
+        if (win32Error != nullptr) {
+            *win32Error = ERROR_REVISION_MISMATCH;
         }
         Close();
         return false;
@@ -309,10 +344,17 @@ void SystemGainControl::Close() noexcept {
 }
 
 bool SystemGainControl::AcquireEndpointControl(
-    const std::wstring& endpointId, std::wstring* errorMessage) noexcept {
+    const std::wstring& endpointId, std::wstring* errorMessage,
+    DWORD* win32Error) noexcept {
+    if (win32Error != nullptr) {
+        *win32Error = ERROR_SUCCESS;
+    }
     if (sharedState_ == nullptr || endpointId.empty()) {
         if (errorMessage != nullptr) {
             *errorMessage = L"An open control mapping and endpoint ID are required";
+        }
+        if (win32Error != nullptr) {
+            *win32Error = ERROR_INVALID_PARAMETER;
         }
         return false;
     }
@@ -321,10 +363,22 @@ bool SystemGainControl::AcquireEndpointControl(
         if (errorMessage != nullptr) {
             *errorMessage = L"No shared APO endpoint control slot is available";
         }
+        if (win32Error != nullptr) {
+            *win32Error = ERROR_NOT_ENOUGH_MEMORY;
+        }
         return false;
     }
     if (endpointControlSlot_ == slotIndex && endpointControlToken_ != 0) {
-        return RefreshEndpointControlLease();
+        const bool refreshed = RefreshEndpointControlLease();
+        if (!refreshed) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"The APO endpoint control lease could not be refreshed";
+            }
+            if (win32Error != nullptr) {
+                *win32Error = ERROR_BUSY;
+            }
+        }
+        return refreshed;
     }
     if (endpointControlSlot_ != kInvalidEndpointSlot) {
         ReleaseEndpointControl();
@@ -355,6 +409,9 @@ bool SystemGainControl::AcquireEndpointControl(
         if (current != 0 && current != token && leaseFresh) {
             if (errorMessage != nullptr) {
                 *errorMessage = L"Another process currently owns APO control for this endpoint";
+            }
+            if (win32Error != nullptr) {
+                *win32Error = ERROR_BUSY;
             }
             return false;
         }

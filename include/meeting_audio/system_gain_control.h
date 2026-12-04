@@ -81,9 +81,11 @@ public:
     SystemGainControl& operator=(const SystemGainControl&) = delete;
 
     bool Open(const std::wstring& mappingName, bool createIfMissing,
-              std::wstring* errorMessage = nullptr);
+              std::wstring* errorMessage = nullptr,
+              DWORD* win32Error = nullptr);
     bool AcquireEndpointControl(const std::wstring& endpointId,
-                                std::wstring* errorMessage = nullptr) noexcept;
+                                std::wstring* errorMessage = nullptr,
+                                DWORD* win32Error = nullptr) noexcept;
     void ReleaseEndpointControl() noexcept;
     bool ReadEndpointControl(std::uint32_t endpointSlot,
                              SystemGainSnapshot* snapshot) const noexcept;

@@ -1487,3 +1487,21 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 2. 在不重写设备效果链的前提下，用当前已完成的重应用状态触发一次短音流；通过提升权限的 AudioDG 模块枚举及产品 ETW 验证 `DllGetClassObject`、`Initialize`、`ControlChannelReady`、格式协商、`LockForProcess` 和端点槽注册。若仍未加载，按日志分别核对接口级/端点级 Composite EFX、INF 服务/COM 注册、CAT/DLL 签名属性与 SetupAPI 选包结果；一次只修复已由证据定位的加载条件。
 3. Debug/Release 构建和 CTest 通过后再生成新 TEST_ONLY 包。只有产品 DLL 和回调证据通过，才重做固定系统音量、固定测试会话的内置麦克风 `0 → +6 → 0 dB` 相对 dBFS 测量。
 4. 通过增益验收后，使用对应事务恢复 Realtek 与 Equalizer APO 的写前效果链，再逐项移除产品组件、扩展包和 TEST_ONLY 证书，回读播放和共存基线。生产签名仍等待发行身份及微软签名通道；`.14` 与 Win11 实机继续暂缓。
+
+#### C2-68 `.100` GUI 控制通道恢复、拓扑映射修复与权限受阻的运行取证（2026-12-05）
+
+**代码修复。** GUI 不再尝试创建 APO 所属的 `Global\MeetingAudioNormalizer.SystemGain.v9` 映射，只打开 APO 已创建对象；活动目标音流期间每秒重试。缺失映射、拒绝访问、ABI 版本错误和端点控制租约冲突分别显示状态。切换端点、会话停止、失去控制租约或读写失败时先把增益设回 `0 dB`，释放旧端点控制权。正增益仍要求该端点的 AudioDG 回调计数与测量序号确实产生新值。共享映射 API 现在保留 Win32 错误码，自动化覆盖缺失对象不创建、ABI 不匹配及另一控制者占用。
+
+**接口选择根因及修复。** `.100` 当前拓扑 `IConnector::GetDeviceIdConnectedTo` 返回 `{2}.\\?\hdaudio#...\singlelineouttopo`，而同一 `KSCATEGORY_AUDIO` 接口的 SetupAPI 路径为 `\\?\hdaudio#...\singlelineouttopo`。旧比较要求整个字符串逐字相等，因此拒绝这个唯一匹配。新增的纯字符串匹配只在前缀符合 `{数字}.` 时去除该连接器索引，再执行不区分大小写的完整路径比较；父 PnP 实例仍须一致，最终仍须恰好匹配一个接口。新增回归用例覆盖 `{2}.`、无前缀、非数字前缀和不同路径。只读报告会记录拓扑返回值、接口候选列表、选中项与每项 `FX\<n>` 节点；此候选清单只供诊断，安装目标仍必须通过唯一拓扑匹配。
+
+**诊断工具与当前现场快照。** 新增开发者只读 CLI `meeting_apo_runtime_diagnostic.exe <report.json> [install-directory]`，将运行端点、默认 Console 端点、测试音进程及会话、指定安装目录的 GUI 设置、APO 设备选择、管理器/包 SHA-256、端点 `FxProperties`、组件/父设备绑定、拓扑接口及所有候选 `FX\<n>`、共享映射遥测和最近事务日志写入一份私有 JSON。报告路径为 `D:\TEMP\MNA-APO-runtime-diagnostic-20261205-022816.json`，SHA-256 `6B1A53491809E3D1A0265776D2CB9D2763B3D86926331FEA906E210A808F130A`。本次指定的配置目录是 `build-vs-verify\Release`，其中管理器 SHA-256 为 `a8c8d86616fc67c341d68e8584a4d3e3b9796c71a88e19422f0e45beed695650`；这是该候选目录的设置，不表示本次有 GUI 进程正在运行。
+
+现场为 Windows 10 19044。当前默认 Realtek 端点 `{FB469886-06C9-4FAD-9ED0-3C454E8DDA30}`；被测候选目录保存的 GUI 输出仍是旧端点 `{712BCB7A-9299-40E5-A8BC-CD6048F1AC57}`，APO 选择则为当前 `{FB469886-06C9-4FAD-9ED0-3C454E8DDA30}`，报告因此标记 `no_active_test_tone_settings_mismatch`。本次没有 GUI/测试音进程，尚不能确认已运行 GUI 实际采用哪个配置。端点 FxProperties 含产品 APO CLSID；PnP 子组件为 `oem26.inf` / `1.0.2.0`，父驱动为 `oem74.inf` / `6.0.8816.1`。拓扑唯一选中 `singlelineouttopo`，Pin Category `{DFF21CE1-F70F-11D0-B917-00A0C9223196}`；同父设备共枚举到 8 个接口，其中包括采集路径。当前 Medium 权限打开接口参数键仍返回 Win32 5；受保护事务目录 `C:\ProgramData\MeetingAudioNormalizerApoTransactions` 也不可枚举。控制映射对象不存在（Win32 2），现场未运行 AudioDG，故端点注册残留不能证明 APO 已加载。
+
+**ETW 门禁。** `wpr -start Audio -filemode` 返回 `0xC5585011`（无法启用系统性能跟踪策略）；另以 `logman` 启动 `Microsoft-Windows-Audio` 提供程序也返回 Access Denied。按计划在跟踪无法启动时停止本次播放试验，没有播放测试音，也未改效果链、音量、服务或驱动。AudioDG DLL 加载与 APO 初始化本轮记 **INCONCLUSIVE**。这与微软文档所述 AudioDG 承载共享模式 APO 的模型相符，但只有实际模块/事件和回调证据才可判定加载情况（[Windows Audio Architecture](https://learn.microsoft.com/windows-hardware/drivers/audio/windows-audio-architecture)、[Audio measures](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/audio-measures)）。
+
+**软件验证。** Visual Studio 18 2026 x64 Debug、Release 全量构建均成功；两种配置 CTest 各 **22/22** 通过；Release CLI `self-test` 与 APO 安装日志专项测试通过；诊断 CLI 正常生成并解析 JSON；`graphify update .` 与 `git diff --check` 通过。图谱文件仍未暂存，避免把生成图谱作为代码提交的副作用。
+
+**Computer Use 状态。** CUA 重置后可返回本机桌面应用/浏览器清单；本次桌面没有 APO 管理器或 UAC 窗口。普通桌面状态可读，但当前 Medium PowerShell 令牌是 `Administrators` 的 deny-only 成员，不能启用 WPR、枚举管理员保护的事务/接口注册表或查看 AudioDG 模块。Computer Use 的可读性不能视为可自动操作安全桌面。
+
+**下一步按证据推进。** (1) 使用管理员提升的诊断会话运行本 CLI，读取目标 `singlelineouttopo` 的全部 FX 节点与最新真实事务日志；不安装或恢复，先对照日志写前值和当前值。(2) 在同一提升会话启动一次短 Audio ETW（仅在确认可正常停止时），播放低幅测试音，并同时记录 AudioDG 的产品 DLL 路径、APO 初始化/`LockForProcess`、实时回调/测量序号；若仍不可加载，依第一条失败 HRESULT 定位修复。(3) 用当前真实 GUI 配置重新对齐 `.100` 的端点 ID，再复测 GUI 启动早于 APO、映射出现后自动连接和失败归零；在通过前不开始 `0 → +6 → 0 dB` 麦克风采样。(4) 运行时通过后固定系统与会话音量，按三轮内置麦克风相对 dBFS 判据测量；随后按本次确切事务完整恢复接口/端点链、逐包清除产品包与 TEST_ONLY 证书并验证 Equalizer APO 播放。生产签名仍须发行身份/Microsoft 渠道；`.14` 与 Win11 实机保持暂缓。

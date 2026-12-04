@@ -4306,31 +4306,10 @@ void GuiApp::WorkerMain(
     SystemGainControl apoControl;
     bool apoControlReady = false;
     std::wstring apoControlError;
+    DWORD apoControlErrorCode = initialSettings.apoCompensationEnabled
+        ? ERROR_FILE_NOT_FOUND : ERROR_SUCCESS;
     SystemGainCallbackWatchdog apoCallbackWatchdog;
     SystemGainCallbackWatchdog apoMeasurementWatchdog;
-    if (initialSettings.apoCompensationEnabled) {
-        if (apoControl.Open(SystemGainControl::kDefaultMappingName, true,
-                &apoControlError) &&
-            apoControl.AcquireEndpointControl(endpointId, &apoControlError) &&
-            apoControl.SetTargetGainDb(0.0f) && apoControl.SetEnabled(true)) {
-            apoControlReady = true;
-            std::uint64_t processCount = 0;
-            if (apoControl.ReadEndpointProcessCount(endpointId, &processCount)) {
-                apoCallbackWatchdog.Reset(processCount);
-            }
-            SystemGainEndpointMeasurement baselineMeasurement;
-            if (apoControl.ReadEndpointMeasurement(
-                    endpointId, &baselineMeasurement)) {
-                apoMeasurementWatchdog.Reset(baselineMeasurement.sequence);
-            }
-        } else {
-            if (apoControlError.empty()) {
-                apoControlError = L"APO 控制通道初始化失败";
-            }
-            apoControl.ReleaseEndpointControl();
-            apoControl.Close();
-        }
-    }
 
     auto BuildFeedbackConfig = [](const RuntimeNormalizationSettings& settings) {
         FeedbackControllerConfig config;
@@ -4396,11 +4375,13 @@ void GuiApp::WorkerMain(
     };
 
     auto HoldApoAtZero = [&](const std::wstring& status) {
-        if (apoControlReady &&
-            (!apoControl.Heartbeat() || !apoControl.SetTargetGainDb(0.0f))) {
+        if (apoControlReady) {
+            apoControl.SetTargetGainDb(0.0f);
             apoControl.ReleaseEndpointControl();
+            apoControl.Close();
             apoControlReady = false;
-            apoControlError = L"APO 安全回退命令失败，已撤销控制租约";
+            apoControlError = L"等待目标音频流重新建立 APO 控制";
+            apoControlErrorCode = ERROR_IO_PENDING;
         }
         std::lock_guard lock(snapshotMutex_);
         snapshot_.apoStatus = status;
@@ -4614,6 +4595,49 @@ void GuiApp::WorkerMain(
             &existingError);
     };
 
+    auto nextApoControlRetry = std::chrono::steady_clock::now();
+    auto TryOpenApoControl = [&](std::chrono::steady_clock::time_point now) {
+        std::wstring connectError;
+        DWORD connectErrorCode = ERROR_SUCCESS;
+        if (!apoControl.Open(SystemGainControl::kDefaultMappingName, false,
+                &connectError, &connectErrorCode)) {
+            apoControlError = std::move(connectError);
+            apoControlErrorCode = connectErrorCode;
+            nextApoControlRetry = now + std::chrono::seconds(1);
+            return false;
+        }
+        if (!apoControl.AcquireEndpointControl(
+                endpointId, &connectError, &connectErrorCode)) {
+            apoControlError = std::move(connectError);
+            apoControlErrorCode = connectErrorCode;
+            apoControl.Close();
+            nextApoControlRetry = now + std::chrono::seconds(1);
+            return false;
+        }
+        if (!apoControl.SetTargetGainDb(0.0f) ||
+            !apoControl.SetEnabled(true)) {
+            apoControlError = L"APO 控制通道初始化失败";
+            apoControlErrorCode = ERROR_INVALID_FUNCTION;
+            apoControl.Close();
+            nextApoControlRetry = now + std::chrono::seconds(1);
+            return false;
+        }
+
+        apoControlReady = true;
+        apoControlError.clear();
+        apoControlErrorCode = ERROR_SUCCESS;
+        std::uint64_t processCount = 0;
+        if (apoControl.ReadEndpointProcessCount(endpointId, &processCount)) {
+            apoCallbackWatchdog.Reset(processCount);
+        }
+        SystemGainEndpointMeasurement baselineMeasurement;
+        if (apoControl.ReadEndpointMeasurement(endpointId, &baselineMeasurement)) {
+            apoMeasurementWatchdog.Reset(baselineMeasurement.sequence);
+        }
+        nextApoControlRetry = now + std::chrono::seconds(1);
+        return true;
+    };
+
     auto nextControl = std::chrono::steady_clock::now();
     auto nextProcessCheck = nextControl;
     auto nextReplacementAttempt = nextControl;
@@ -4626,6 +4650,32 @@ void GuiApp::WorkerMain(
             GetRuntimeNormalizationSettings();
         config = BuildFeedbackConfig(liveSettings);
         engine.UpdateConfig(config);
+        const bool apoEndpointMatches =
+            liveSettings.outputEndpointId == endpointId;
+        if (!apoEndpointMatches && apoControlReady) {
+            apoControl.SetTargetGainDb(0.0f);
+            apoControl.ReleaseEndpointControl();
+            apoControl.Close();
+            apoControlReady = false;
+            apoControlError = L"播放设备已切换；APO 已归零，请停止后重新开始";
+            apoControlErrorCode = ERROR_INVALID_HANDLE;
+        } else if (!liveSettings.apoCompensationEnabled && apoControlReady) {
+            apoControl.SetTargetGainDb(0.0f);
+            apoControl.ReleaseEndpointControl();
+            apoControl.Close();
+            apoControlReady = false;
+            apoControlError.clear();
+            apoControlErrorCode = ERROR_SUCCESS;
+        }
+        const bool targetSessionActive = capture != nullptr &&
+            std::any_of(currentSessions.begin(), currentSessions.end(),
+                [](const AudioSessionInfo& session) {
+                    return session.state == AudioSessionStateActive;
+                });
+        if (liveSettings.apoCompensationEnabled && apoEndpointMatches &&
+            targetSessionActive && !apoControlReady && now >= nextApoControlRetry) {
+            TryOpenApoControl(now);
+        }
         const auto liveControlInterval =
             std::chrono::milliseconds(liveSettings.controlIntervalMs);
         if (nextControl > now + liveControlInterval) {
@@ -4820,9 +4870,12 @@ void GuiApp::WorkerMain(
             if (apoControlReady) {
                 if (!apoControl.Heartbeat()) {
                     apoControlError = L"APO 控制租约已失效";
+                    apoControlErrorCode = ERROR_BUSY;
                     apoControl.SetTargetGainDb(0.0f);
                     apoControl.ReleaseEndpointControl();
+                    apoControl.Close();
                     apoControlReady = false;
+                    nextApoControlRetry = now + std::chrono::seconds(1);
                 } else {
                     std::uint64_t processCount = 0;
                     if (apoControl.ReadEndpointProcessCount(endpointId, &processCount)) {
@@ -4865,15 +4918,21 @@ void GuiApp::WorkerMain(
                     apoControl.SetTargetGainDb(0.0f);
                     apoControl.SetEnabled(false);
                     apoControl.ReleaseEndpointControl();
+                    apoControl.Close();
                     apoControlReady = false;
                     apoControlError = L"APO 目标写入失败，已撤销控制租约";
+                    apoControlErrorCode = ERROR_INVALID_FUNCTION;
+                    nextApoControlRetry = now + std::chrono::seconds(1);
                 }
                 if (apoControlReady) {
                     if (!apoControl.Read(&apoSnapshot)) {
                         apoControl.SetTargetGainDb(0.0f);
                         apoControl.ReleaseEndpointControl();
+                        apoControl.Close();
                         apoControlReady = false;
                         apoControlError = L"无法读取 APO 实际增益，已撤销控制租约";
+                        apoControlErrorCode = ERROR_INVALID_FUNCTION;
+                        nextApoControlRetry = now + std::chrono::seconds(1);
                     } else {
                         apoSnapshotReady = true;
                     }
@@ -4882,8 +4941,30 @@ void GuiApp::WorkerMain(
 
             std::wstring apoStatus;
             if (liveSettings.apoCompensationEnabled) {
-                if (!apoControlReady) {
-                    apoStatus = L"APO 控制不可用，保持 0 dB";
+                if (!apoEndpointMatches) {
+                    apoStatus = L"播放设备已切换，APO 保持 0 dB；请停止后重新开始";
+                } else if (!targetSessionActive) {
+                    apoStatus = L"等待目标音频流，APO 保持 0 dB";
+                } else if (!apoControlReady) {
+                    switch (apoControlErrorCode) {
+                    case ERROR_FILE_NOT_FOUND:
+                    case ERROR_PATH_NOT_FOUND:
+                    case ERROR_IO_PENDING:
+                        apoStatus = L"等待音频引擎建立 APO 控制通道";
+                        break;
+                    case ERROR_ACCESS_DENIED:
+                        apoStatus = L"访问被拒绝：无法打开 APO 控制通道";
+                        break;
+                    case ERROR_REVISION_MISMATCH:
+                        apoStatus = L"APO 控制通道版本不匹配";
+                        break;
+                    case ERROR_BUSY:
+                        apoStatus = L"设备已有其他 APO 控制者";
+                        break;
+                    default:
+                        apoStatus = L"APO 控制通道连接失败";
+                        break;
+                    }
                     if (!apoControlError.empty()) {
                         apoStatus += L"（" + apoControlError + L"）";
                     }
