@@ -1505,3 +1505,19 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 **Computer Use 状态。** CUA 重置后可返回本机桌面应用/浏览器清单；本次桌面没有 APO 管理器或 UAC 窗口。普通桌面状态可读，但当前 Medium PowerShell 令牌是 `Administrators` 的 deny-only 成员，不能启用 WPR、枚举管理员保护的事务/接口注册表或查看 AudioDG 模块。Computer Use 的可读性不能视为可自动操作安全桌面。
 
 **下一步按证据推进。** (1) 使用管理员提升的诊断会话运行本 CLI，读取目标 `singlelineouttopo` 的全部 FX 节点与最新真实事务日志；不安装或恢复，先对照日志写前值和当前值。(2) 在同一提升会话启动一次短 Audio ETW（仅在确认可正常停止时），播放低幅测试音，并同时记录 AudioDG 的产品 DLL 路径、APO 初始化/`LockForProcess`、实时回调/测量序号；若仍不可加载，依第一条失败 HRESULT 定位修复。(3) 用当前真实 GUI 配置重新对齐 `.100` 的端点 ID，再复测 GUI 启动早于 APO、映射出现后自动连接和失败归零；在通过前不开始 `0 → +6 → 0 dB` 麦克风采样。(4) 运行时通过后固定系统与会话音量，按三轮内置麦克风相对 dBFS 判据测量；随后按本次确切事务完整恢复接口/端点链、逐包清除产品包与 TEST_ONLY 证书并验证 Equalizer APO 播放。生产签名仍须发行身份/Microsoft 渠道；`.14` 与 Win11 实机保持暂缓。
+
+#### C2-69 `.100` 当前端点对齐、映射缺失与签名阻塞证据（2026-12-05）
+
+**本轮代码与安全恢复改进。** 冲突事务只有在端点身份和当前 FxProperties 与事务日志目标值逐项完全相符时，才允许把事务日志标记为已应用；该路径只更新事务日志，不写设备注册表。任一值不符、仅部分相符或回到写前状态时均保留冲突并拒绝覆盖。新增测试覆盖完整目标匹配、部分不匹配、恢复侧状态及“只改日志、不改设备”。运行时诊断工具也补充了父 PnP 设备、子组件、接口候选、包/管理器哈希、端点及控制映射信息。这些是软件和模拟存储验证；本轮没有执行实机效果链写入或恢复。
+
+**`.100` 受控播放诊断。** 使用当前默认 Realtek `{0.0.0.00000000}.{FB469886-06C9-4FAD-9ED0-3C454E8DDA30}` 播放共享模式 440 Hz、幅度 0.001 测试音。诊断报告 `D:\TEMP\MNA-APO-runtime-etw-20261205.json` 中，GUI 设置端点、默认 Console 端点和测试音会话端点均为该 Realtek，报告标记 `test_target_match`；Realtek `FxProperties` 仍包含产品 APO CLSID。测试期间 AudioDG PID 23000 存在，但模块枚举返回 Access Denied（Win32 5）；`Global\MeetingAudioNormalizer.SystemGain.v9` 映射打开失败（Win32 2）。GUI 因此持续等待音频引擎，保持 APO `0 dB`。另一次 GUI 运行观察到测试会话从 50% 提升至 100%、相对初始音量读数增加约 12 dB，但控制映射仍缺失且 APO 增益保持 `0 dB`；该变化来自会话音量路径，不能记作 APO 增益通过。停止时 GUI 报告恢复原会话音量。声学增益验收尚未开始。
+
+**已排除的包版本差异。** 现装 DLL 与固定候选目录中的 DLL SHA-256 均为 `EFD6A8543B6FCAC6DFB4FEC31D3A3539AA4783A9E7BBBD869E3193F7F670BA82`；安装包 CAT SHA-256 为 `E85B41645B988FD9C706B15661ACFE821DF4C48B8C1D49125A93CE710DC4AEBB`。系统 COM 注册指向该 Driver Store DLL，`ThreadingModel=Both`。DLL 与 CAT 的 Authenticode 状态均为 `Valid`，签名者是本机 `Meeting Audio Normalizer APO Local Test`，不是微软发行/WHCP 签名。故当前没有证据表明系统装载了与候选包不同的 DLL。
+
+**签名是高优先级假设，尚非已证实根因。** APO INF 为 DLL 请求 `PETrust=true`。微软文档说明额外 PETrust 签名只有在 HCK/HLK 包包含对应特性并通过测试后才会签发；音频引擎也把“受保护图中的 APO 签名不合规”列为 `CoCreateInstance` 失败的原因（[INF SignatureAttributes / PETrust](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/inf-signatureattributes-section)、[Implementing Audio Processing Objects](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/implementing-audio-processing-objects)）。结合本机只有 Local Test 签名、AudioDG 模块访问受限、产品映射未出现，生产 PETrust 签名是最优先验证项；但本轮 ETW 无效，仍不能确认 AudioDG 没有加载 DLL 的直接原因就是 PETrust。
+
+**ETW 取证无效。** 本轮启动的通用 `Audio.Verbose.File` 跟踪产生约 1.28 GB ETL；`tracerpt` 汇总仅处理 1 个事件并报告丢失 873,546 个事件，覆盖时间 323 秒。此跟踪不能支持“产品 DLL 已加载/未加载”或 APO 初始化结论。不得再次盲目启动同一宽泛配置。本轮另尝试以用户态 `logman` 创建仅含产品 provider 的 16 MB 限量会话，但创建阶段返回 Access Denied；没有创建采集器、ETL 或启动测试音。下一轮需在获准的提升诊断会话中改为仅启用产品 TraceLogging GUID `{E591D539-47D8-4C8B-AF72-0E743711A2C4}` 与必要的 `Microsoft-Windows-Audio` 事件类别，限制缓冲区和文件大小，跟踪时间限制在短测试音窗口；丢失事件必须为 0，否则本轮仍记为 INCONCLUSIVE。如果产品 provider 无事件，仍需结合受保护进程可用的映像加载事件或 HLK/签名证据解释。
+
+**Computer Use 的边界。** 本轮 Computer Use 能读取普通桌面窗口，但无法向高完整性 APO 管理器发送点击或按键；探测显示管理器完整性级别高于控制端（RID 12288 对 RID 8192），符合 UIPI 的输入隔离行为。该现象不是普通桌面桥接整体失效，也不能通过重复点击或 PowerShell 模拟输入解决。后续验收界面应提供非提升权限的事务状态/结果读取面；UAC 安全桌面仍由 Windows 管理，不能以 GUI 可见等同于可自动确认。
+
+**软件验证及剩余门槛。** 本轮冲突日志安全对账、设备诊断信息和测试已纳入工作树；Visual Studio BuildTools 18 x64 Debug、Release 构建成功；两种配置 CTest 各 **22/22** 通过；Release CLI `self-test` 和 `git diff --check` 均通过。产品正增益、回调/测量序号、麦克风相对 dBFS、完整卸载恢复均未通过现场验收。下一步按顺序：(1) 完成窄带、限量 ETW 与一次短低幅播放，明确 APO provider 是否初始化；(2) 若没有产品加载/初始化证据，优先取得带 PETrust 属性的正式 WHCP 包或用合规预生产签名安排验证，再做干净安装；(3) 映射建立并且回调递增后，验证会话顶格后的 +6 dB、停止回退与 Equalizer APO 共存；(4) 再做三轮内置麦克风相对 dBFS 测量；(5) 使用确切安装事务恢复 Realtek/Equalizer APO 写前链并逐包验收完整卸载。发行证书/微软签名提交通道和校准条件仍是外部依赖，`.14` 保持暂缓。

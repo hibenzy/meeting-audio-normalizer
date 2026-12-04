@@ -185,6 +185,14 @@ bool RecordApoInstallJournalOperationRecovered(ApoInstallJournal* journal,
     const ApoInstallJournalDeviceSnapshot& current,
     std::wstring* errorMessage = nullptr);
 
+// Reconciles a durable conflict without touching the device only when a fresh,
+// identity-matched snapshot already satisfies every journaled final target.
+bool ResolveApoInstallJournalConflictIfAlreadyApplied(
+    ApoInstallJournal* journal,
+    const ApoInstallJournalDeviceSnapshot& current,
+    bool restoreSide,
+    std::wstring* errorMessage = nullptr);
+
 // Makes an unresolved device/package/value mismatch durable in the next
 // journal revision. The optional index identifies the first blocked step.
 bool MarkApoInstallJournalConflict(ApoInstallJournal* journal,

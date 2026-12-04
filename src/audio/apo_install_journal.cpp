@@ -1787,6 +1787,118 @@ bool RecordApoInstallJournalOperationRecovered(ApoInstallJournal* journal,
     return AdvanceOperation(journal, operationIndex, current, true, errorMessage);
 }
 
+bool ResolveApoInstallJournalConflictIfAlreadyApplied(
+    ApoInstallJournal* journal,
+    const ApoInstallJournalDeviceSnapshot& current,
+    bool restoreSide,
+    std::wstring* errorMessage) {
+    if (errorMessage != nullptr) errorMessage->clear();
+    if (journal == nullptr || !ValidateApoInstallJournal(*journal, errorMessage)) {
+        if (errorMessage != nullptr && errorMessage->empty()) {
+            *errorMessage = L"冲突恢复日志为空或无效";
+        }
+        return false;
+    }
+    if (journal->phase != ApoInstallJournalPhase::Conflict ||
+        !MatchesDeviceIdentity(*journal, current)) {
+        SetError(errorMessage, L"冲突恢复要求阶段为 Conflict 且设备身份与事务完全匹配");
+        return false;
+    }
+
+    const std::size_t firstIncomplete = FirstIncompleteOperation(*journal);
+    if (firstIncomplete >= journal->operations.size() ||
+        journal->operations[firstIncomplete].state !=
+            ApoInstallJournalOperationState::Conflict) {
+        SetError(errorMessage, L"事务没有唯一的首个冲突操作");
+        return false;
+    }
+    for (std::size_t index = 0; index < journal->operations.size(); ++index) {
+        const auto& operation = journal->operations[index];
+        if (index < firstIncomplete) {
+            if (operation.state != ApoInstallJournalOperationState::Applied) {
+                SetError(errorMessage, L"冲突前的操作并非全部已完成");
+                return false;
+            }
+        } else if (index == firstIncomplete) {
+            if (operation.state != ApoInstallJournalOperationState::Conflict) {
+                SetError(errorMessage, L"首个未完成操作没有记录为冲突");
+                return false;
+            }
+        } else if (operation.state != ApoInstallJournalOperationState::Planned) {
+            SetError(errorMessage, L"冲突后的操作并非全部处于未执行状态");
+            return false;
+        }
+    }
+
+    for (std::size_t index = 0; index < journal->operations.size(); ++index) {
+        const auto& operation = journal->operations[index];
+        bool keyExists = false;
+        const std::vector<ApoFxRegistryValue>* values = nullptr;
+        if (!GetOperationValues(current, operation.storeKind,
+                &keyExists, &values)) {
+            SetError(errorMessage, L"冲突目标效果存储当前不可用");
+            return false;
+        }
+
+        std::size_t lastStoreOperation = index;
+        std::size_t lastValueOperation = index;
+        if (operation.kind == ApoInstallJournalOperationKind::SetFxValue ||
+            operation.kind == ApoInstallJournalOperationKind::DeleteFxValue) {
+            for (std::size_t later = index + 1;
+                later < journal->operations.size(); ++later) {
+                const auto& candidate = journal->operations[later];
+                if (candidate.storeKind == operation.storeKind &&
+                    (candidate.kind == ApoInstallJournalOperationKind::SetFxValue ||
+                        candidate.kind == ApoInstallJournalOperationKind::DeleteFxValue) &&
+                    SameName(candidate.valueName, operation.valueName)) {
+                    lastValueOperation = later;
+                }
+            }
+        }
+        for (std::size_t later = index + 1;
+            later < journal->operations.size(); ++later) {
+            if (journal->operations[later].storeKind == operation.storeKind) {
+                lastStoreOperation = later;
+            }
+        }
+
+        if (lastStoreOperation == index &&
+            !MatchesDesired(operation, keyExists, *values)) {
+            SetError(errorMessage, L"当前效果存储键状态与事务最终目标不一致");
+            return false;
+        }
+        if ((operation.kind == ApoInstallJournalOperationKind::SetFxValue ||
+                operation.kind == ApoInstallJournalOperationKind::DeleteFxValue) &&
+            lastValueOperation == index) {
+            const auto desired = operation.kind ==
+                    ApoInstallJournalOperationKind::SetFxValue
+                ? operation.desiredValue
+                : std::optional<ApoFxRegistryValue>{};
+            if (!IsOptionalValueEqual(*values, operation.valueName, desired)) {
+                SetError(errorMessage,
+                    L"当前值与事务最终目标不一致，保留冲突且不覆盖设备");
+                return false;
+            }
+        }
+    }
+
+    auto updated = *journal;
+    for (std::size_t index = firstIncomplete;
+        index < updated.operations.size(); ++index) {
+        updated.operations[index].state = ApoInstallJournalOperationState::Applied;
+    }
+    updated.phase = restoreSide
+        ? ApoInstallJournalPhase::Restored
+        : ApoInstallJournalPhase::AppliedPendingValidation;
+    updated.lastError.clear();
+    if (!IncrementRevision(&updated, errorMessage) ||
+        !ValidateApoInstallJournal(updated, errorMessage)) {
+        return false;
+    }
+    *journal = std::move(updated);
+    return true;
+}
+
 bool MarkApoInstallJournalConflict(ApoInstallJournal* journal,
     std::optional<std::size_t> operationIndex, std::wstring reason,
     std::wstring* errorMessage) {

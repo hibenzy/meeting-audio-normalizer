@@ -2401,7 +2401,7 @@ ManagerResult ExecuteRestoreJournal(const std::filesystem::path& path,
         static_cast<unsigned int>(journal->operations.size()) + 1;
     for (unsigned int step = 0; step < maximumSteps; ++step) {
         const auto result = ExecuteNextApoInstallJournalOperation(
-            path.wstring(), journal, deviceStore);
+            path.wstring(), journal, deviceStore, true);
         switch (result.status) {
         case ApoInstallJournalExecutionStatus::Applied:
         case ApoInstallJournalExecutionStatus::RecoveredApplied:

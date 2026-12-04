@@ -1,5 +1,7 @@
 #include "meeting_audio/apo_component_preflight.h"
+#include "meeting_audio/apo_global_install_journal.h"
 #include "meeting_audio/apo_install_manager_journal.h"
+#include "meeting_audio/apo_install_workflow_store.h"
 #include "meeting_audio/apo_install_preflight.h"
 #include "meeting_audio/preset_store.h"
 #include "meeting_audio/session_manager.h"
@@ -385,6 +387,50 @@ std::string OperationStateName(meeting_audio::ApoInstallJournalOperationState st
     return "unknown";
 }
 
+std::string OperationKindName(meeting_audio::ApoInstallJournalOperationKind kind) {
+    switch (kind) {
+    case meeting_audio::ApoInstallJournalOperationKind::EnsureFxPropertiesKey:
+        return "ensure_fx_key";
+    case meeting_audio::ApoInstallJournalOperationKind::SetFxValue:
+        return "set_fx_value";
+    case meeting_audio::ApoInstallJournalOperationKind::DeleteFxValue:
+        return "delete_fx_value";
+    case meeting_audio::ApoInstallJournalOperationKind::RemoveFxPropertiesKeyIfEmpty:
+        return "remove_fx_key_if_empty";
+    }
+    return "unknown";
+}
+
+std::string JournalPhaseName(meeting_audio::ApoInstallJournalPhase phase) {
+    switch (phase) {
+    case meeting_audio::ApoInstallJournalPhase::Prepared: return "prepared";
+    case meeting_audio::ApoInstallJournalPhase::Applying: return "applying";
+    case meeting_audio::ApoInstallJournalPhase::AppliedPendingValidation:
+        return "applied_pending_validation";
+    case meeting_audio::ApoInstallJournalPhase::RestorePending: return "restore_pending";
+    case meeting_audio::ApoInstallJournalPhase::Restoring: return "restoring";
+    case meeting_audio::ApoInstallJournalPhase::Restored: return "restored";
+    case meeting_audio::ApoInstallJournalPhase::Conflict: return "conflict";
+    }
+    return "unknown";
+}
+
+std::string JournalFxValueJson(
+    const std::optional<meeting_audio::ApoFxRegistryValue>& value) {
+    if (!value.has_value()) return "null";
+    std::ostringstream output;
+    output << "{\"name\":" << JsonString(value->name)
+           << ",\"type\":" << value->type
+           << ",\"bytes\":" << value->data.size();
+    if (value->data.size() <= 65536) {
+        output << ",\"dataHex\":\"" << HexBytes(value->data) << '"';
+    } else {
+        output << ",\"dataHex\":null";
+    }
+    output << '}';
+    return output.str();
+}
+
 std::string JournalJson(const ApoInstallJournal& journal, bool alreadyRestored,
     std::wstring_view storagePath) {
     std::set<std::string> stores;
@@ -396,9 +442,17 @@ std::string JournalJson(const ApoInstallJournal& journal, bool alreadyRestored,
         stores.insert(store);
         if (index != 0) operations << ',';
         operations << "{\"store\":\"" << store
+                   << "\",\"kind\":\"" << OperationKindName(operation.kind)
                    << "\",\"value\":" << JsonString(operation.valueName)
                    << ",\"state\":\"" << OperationStateName(operation.state)
-                   << "\"}";
+                   << "\",\"expectedKeyExists\":"
+                   << JsonBool(operation.expectedKeyExists)
+                   << ",\"expectedCurrent\":"
+                   << JournalFxValueJson(operation.expectedCurrent)
+                   << ",\"desiredKeyExists\":"
+                   << JsonBool(operation.desiredKeyExists)
+                   << ",\"desiredValue\":"
+                   << JournalFxValueJson(operation.desiredValue) << '}';
     }
     operations << ']';
     std::ostringstream storeList;
@@ -413,16 +467,219 @@ std::string JournalJson(const ApoInstallJournal& journal, bool alreadyRestored,
     return "{\"readable\":true,\"storagePath\":" +
         JsonString(storagePath) + ",\"alreadyRestored\":" +
         JsonBool(alreadyRestored) + ",\"transactionId\":" +
-        JsonString(journal.transactionId) + ",\"schemaVersion\":" +
+        JsonString(journal.transactionId) + ",\"relatedTransactionId\":" +
+        JsonString(journal.relatedTransactionId) + ",\"schemaVersion\":" +
         std::to_string(journal.schemaVersion) + ",\"revision\":" +
         std::to_string(journal.revision) + ",\"phase\":" +
         std::to_string(static_cast<std::uint32_t>(journal.phase)) +
+        ",\"phaseName\":\"" + JournalPhaseName(journal.phase) +
+        "\",\"lastError\":" + JsonString(journal.lastError) +
         ",\"endpointGuid\":" + JsonString(journal.endpointGuid) +
         ",\"parentInstanceId\":" + JsonString(journal.parentInstanceId) +
+        ",\"componentInstanceId\":" + JsonString(journal.componentInstanceId) +
+        ",\"componentHardwareId\":" + JsonString(journal.componentHardwareId) +
+        ",\"publishedInfPath\":" + JsonString(journal.publishedInfPath) +
+        ",\"driverVersion\":" + JsonString(journal.driverVersion) +
+        ",\"packageInfName\":" + JsonString(journal.packageInfName) +
         ",\"audioInterfaceId\":" +
         JsonString(journal.originalAudioInterfaceFx.interfaceId) +
         ",\"stores\":" + storeList.str() + ",\"operations\":" +
         operations.str() + '}';
+}
+
+const char* GlobalJournalPhaseName(
+    meeting_audio::ApoGlobalInstallJournalPhase phase) {
+    using Phase = meeting_audio::ApoGlobalInstallJournalPhase;
+    switch (phase) {
+    case Phase::Prepared: return "prepared";
+    case Phase::Applying: return "applying";
+    case Phase::AppliedPendingValidation: return "applied_pending_validation";
+    case Phase::RestorePending: return "restore_pending";
+    case Phase::Restoring: return "restoring";
+    case Phase::Restored: return "restored";
+    case Phase::Conflict: return "conflict";
+    }
+    return "unknown";
+}
+
+const char* GlobalOperationKindName(
+    meeting_audio::ApoGlobalInstallOperationKind kind) {
+    using Kind = meeting_audio::ApoGlobalInstallOperationKind;
+    switch (kind) {
+    case Kind::RegistryValue: return "registry_value";
+    case Kind::ApoDllFile: return "apo_dll_file";
+    case Kind::ApoDllFileAccess: return "apo_dll_file_access";
+    }
+    return "unknown";
+}
+
+const char* GlobalOperationStateName(
+    meeting_audio::ApoGlobalInstallOperationState state) {
+    using State = meeting_audio::ApoGlobalInstallOperationState;
+    switch (state) {
+    case State::Planned: return "planned";
+    case State::IntentDurable: return "intent_durable";
+    case State::Applied: return "applied";
+    case State::Conflict: return "conflict";
+    }
+    return "unknown";
+}
+
+std::string GlobalJournalJson(
+    const meeting_audio::ApoGlobalInstallJournal& journal,
+    std::wstring_view storagePath) {
+    std::ostringstream operations;
+    operations << '[';
+    for (std::size_t index = 0; index < journal.operations.size(); ++index) {
+        if (index != 0) operations << ',';
+        const auto& operation = journal.operations[index];
+        operations << "{\"index\":" << index
+                   << ",\"kind\":\"" << GlobalOperationKindName(operation.kind)
+                   << "\",\"state\":\"" << GlobalOperationStateName(operation.state)
+                   << "\",\"objectPath\":" << JsonString(operation.objectPath)
+                   << ",\"valueName\":" << JsonString(operation.valueName)
+                   << ",\"expectedKeyExists\":"
+                   << JsonBool(operation.expectedKeyExists)
+                   << ",\"expectedValue\":"
+                   << JournalFxValueJson(operation.expectedValue)
+                   << ",\"desiredKeyExists\":"
+                   << JsonBool(operation.desiredKeyExists)
+                   << ",\"desiredValue\":"
+                   << JournalFxValueJson(operation.desiredValue)
+                   << ",\"expectedFileExists\":"
+                   << JsonBool(operation.expectedFileExists)
+                   << ",\"expectedFileSha256\":"
+                   << JsonString(operation.expectedFileSha256)
+                   << ",\"desiredFileExists\":"
+                   << JsonBool(operation.desiredFileExists)
+                   << ",\"desiredFileSha256\":"
+                   << JsonString(operation.desiredFileSha256) << '}';
+    }
+    operations << ']';
+    return "{\"readable\":true,\"storagePath\":" +
+        JsonString(storagePath) + ",\"transactionId\":" +
+        JsonString(journal.transactionId) + ",\"relatedTransactionId\":" +
+        JsonString(journal.relatedTransactionId) + ",\"isRestore\":" +
+        JsonBool(journal.isRestore) + ",\"phase\":\"" +
+        GlobalJournalPhaseName(journal.phase) + "\",\"lastError\":" +
+        JsonString(journal.lastError) + ",\"endpointId\":" +
+        JsonString(journal.endpointId) + ",\"endpointGuid\":" +
+        JsonString(journal.endpointGuid) + ",\"osBuild\":" +
+        std::to_string(journal.osBuild) + ",\"sourceDllPath\":" +
+        JsonString(journal.sourceDllPath) + ",\"targetDllPath\":" +
+        JsonString(journal.targetDllPath) + ",\"dllSha256\":" +
+        JsonString(journal.dllSha256) + ",\"managerSha256\":" +
+        JsonString(journal.managerSha256) + ",\"dllSignerName\":" +
+        JsonString(journal.dllSignerName) + ",\"dllSignerThumbprint\":" +
+        JsonString(journal.dllSignerThumbprint) +
+        ",\"allowUnprotectedAudio\":" +
+        JsonBool(journal.allowUnprotectedAudio) + ",\"operations\":" +
+        operations.str() + '}';
+}
+
+std::string WorkflowJournalJson(
+    const meeting_audio::ApoInstallWorkflowJournalSet& workflow,
+    std::wstring_view storagePath) {
+    const auto& journal = workflow.pnpJournal;
+    std::ostringstream targets;
+    targets << '[';
+    for (std::size_t index = 0; index < journal.targets.size(); ++index) {
+        if (index != 0) targets << ',';
+        const auto& target = journal.targets[index];
+        targets << "{\"endpointId\":" << JsonString(target.endpointId)
+                << ",\"endpointGuid\":" << JsonString(target.endpointGuid)
+                << ",\"endpointInstanceId\":"
+                << JsonString(target.endpointInstanceId)
+                << ",\"parentInstanceId\":"
+                << JsonString(target.parentInstanceId)
+                << ",\"renderEndpoint\":"
+                << JsonBool(target.renderEndpoint) << '}';
+    }
+    targets << ']';
+
+    std::ostringstream operations;
+    operations << '[';
+    for (std::size_t index = 0; index < journal.operations.size(); ++index) {
+        if (index != 0) operations << ',';
+        const auto& operation = journal.operations[index];
+        operations << "{\"index\":" << index
+                   << ",\"kind\":" << JsonString(meeting_audio::ToString(operation.kind))
+                   << ",\"state\":" << JsonString(meeting_audio::ToString(operation.state))
+                   << '}';
+    }
+    operations << ']';
+
+    std::ostringstream endpointJournals;
+    endpointJournals << '[';
+    for (std::size_t index = 0; index < workflow.endpointJournals.size(); ++index) {
+        if (index != 0) endpointJournals << ',';
+        const auto& endpoint = workflow.endpointJournals[index];
+        endpointJournals << "{\"path\":" << JsonString(endpoint.path.wstring())
+                         << ",\"journal\":"
+                         << JournalJson(endpoint.journal, false, storagePath)
+                         << '}';
+    }
+    endpointJournals << ']';
+
+    return "{\"readable\":true,\"kind\":\"pnp_workflow\",\"storagePath\":" +
+        JsonString(storagePath) + ",\"journalPath\":" +
+        JsonString(workflow.pnpJournalPath.wstring()) + ",\"transactionId\":" +
+        JsonString(journal.transactionId) + ",\"profile\":" +
+        JsonString(journal.profile) + ",\"phase\":" +
+        JsonString(meeting_audio::ToString(journal.phase)) +
+        ",\"lastError\":" + JsonString(journal.lastError) +
+        ",\"parentInstanceId\":" + JsonString(journal.parentInstanceId) +
+        ",\"osBuild\":" + std::to_string(journal.osBuild) +
+        ",\"targets\":" + targets.str() + ",\"operations\":" +
+        operations.str() + ",\"endpointJournals\":" +
+        endpointJournals.str() + '}';
+}
+
+std::string ReadRelatedParentTransactionJson(
+    const std::filesystem::path& directory,
+    std::wstring_view transactionId) {
+    if (transactionId.size() != 38 || transactionId.front() != L'{' ||
+        transactionId.back() != L'}') {
+        return "null";
+    }
+    const std::array<std::filesystem::path, 2> candidates = {
+        directory / (L"global-" + std::wstring(transactionId) + L".apo-journal"),
+        directory / (L"global-restore-" + std::wstring(transactionId) + L".apo-journal")};
+    for (const auto& path : candidates) {
+        std::error_code fileError;
+        const bool exists = std::filesystem::exists(path, fileError);
+        if (fileError) {
+            return "{\"readable\":false,\"path\":" +
+                JsonString(path.wstring()) + ",\"errorCode\":" +
+                std::to_string(fileError.value()) + '}';
+        }
+        if (!exists) continue;
+        if (!std::filesystem::is_regular_file(path, fileError) || fileError) {
+            return "{\"readable\":false,\"path\":" +
+                JsonString(path.wstring()) + ",\"error\":\"global journal is not a regular file\"}";
+        }
+        meeting_audio::ApoGlobalInstallJournal journal;
+        std::wstring error;
+        if (!meeting_audio::LoadApoGlobalInstallJournal(path.wstring(),
+                &journal, &error)) {
+            return "{\"readable\":false,\"path\":" +
+                JsonString(path.wstring()) + ",\"error\":" +
+                JsonString(error) + '}';
+        }
+        if (!SameId(journal.transactionId, transactionId)) {
+            return "{\"readable\":false,\"path\":" +
+                JsonString(path.wstring()) + ",\"error\":\"global journal transaction ID does not match filename\"}";
+        }
+        return GlobalJournalJson(journal, directory.wstring());
+    }
+    meeting_audio::ApoInstallWorkflowJournalSet workflow;
+    std::wstring workflowError;
+    if (meeting_audio::LoadApoInstallWorkflowJournalSet(directory,
+            std::wstring(transactionId), &workflow, &workflowError)) {
+        return WorkflowJournalJson(workflow, directory.wstring());
+    }
+    return "{\"readable\":false,\"error\":\"related parent transaction journal not found\",\"workflowError\":" +
+        JsonString(workflowError) + '}';
 }
 
 bool GetTransactionStorageDirectory(std::filesystem::path* directory,
@@ -454,6 +711,105 @@ bool ParseEndpointGuid(std::wstring_view endpointId, std::wstring* guid) {
     return true;
 }
 
+std::string ReadPendingEndpointJournalsJson(
+    const std::filesystem::path& directory,
+    std::wstring_view endpointGuid, bool* readable) {
+    if (readable != nullptr) *readable = false;
+    if (endpointGuid.size() != 38 || endpointGuid.front() != L'{' ||
+        endpointGuid.back() != L'}') {
+        return "{\"readable\":false,\"error\":\"invalid endpoint GUID\"}";
+    }
+    const std::wstring endpointToken(endpointGuid.substr(1, 36));
+    const std::wstring suffix = L"-" + endpointToken + L".apo-journal";
+    struct LoadedJournal {
+        std::filesystem::path path;
+        std::filesystem::file_time_type writeTime{};
+        ApoInstallJournal journal;
+    };
+    struct JournalReadError {
+        std::filesystem::path path;
+        std::wstring message;
+    };
+    std::vector<LoadedJournal> journals;
+    std::vector<JournalReadError> readErrors;
+    std::error_code iterationError;
+    std::filesystem::directory_iterator entry(directory, iterationError);
+    if (iterationError) {
+        return "{\"readable\":false,\"error\":\"Failed to enumerate protected endpoint journals\",\"errorCode\":" +
+            std::to_string(iterationError.value()) + '}';
+    }
+    const std::filesystem::directory_iterator end;
+    std::size_t inspected = 0;
+    for (; entry != end; entry.increment(iterationError)) {
+        if (iterationError) {
+            return "{\"readable\":false,\"error\":\"Filesystem error while enumerating endpoint journals\",\"errorCode\":" +
+                std::to_string(iterationError.value()) + '}';
+        }
+        const std::wstring name = entry->path().filename().wstring();
+        if (!std::wstring_view(name).starts_with(L"endpoint-") ||
+            !std::wstring_view(name).ends_with(L".apo-journal") ||
+            name.size() < suffix.size() ||
+            !SameId(std::wstring_view(name).substr(name.size() - suffix.size()),
+                suffix)) {
+            continue;
+        }
+        if (++inspected > 64) {
+            return "{\"readable\":false,\"error\":\"same endpoint has more than 64 journal files\"}";
+        }
+        std::error_code fileError;
+        if (!entry->is_regular_file(fileError) || fileError) {
+            readErrors.push_back({entry->path(), L"日志路径不是可读普通文件"});
+            continue;
+        }
+        LoadedJournal loaded;
+        loaded.path = entry->path();
+        loaded.writeTime = entry->last_write_time(fileError);
+        if (fileError) loaded.writeTime = std::filesystem::file_time_type::min();
+        std::wstring loadError;
+        if (!meeting_audio::LoadApoInstallJournal(loaded.path.wstring(),
+                &loaded.journal, &loadError)) {
+            readErrors.push_back({loaded.path,
+                L"读取或校验端点日志失败: " + loadError});
+            continue;
+        }
+        if (!SameId(loaded.journal.endpointGuid, endpointGuid)) {
+            readErrors.push_back({loaded.path,
+                L"日志文件名中的 endpoint GUID 与日志内容不一致"});
+            continue;
+        }
+        if (loaded.journal.phase == meeting_audio::ApoInstallJournalPhase::Prepared ||
+            loaded.journal.phase == meeting_audio::ApoInstallJournalPhase::Restored) {
+            continue;
+        }
+        journals.push_back(std::move(loaded));
+    }
+    if (readable != nullptr) *readable = true;
+    std::sort(journals.begin(), journals.end(),
+        [](const LoadedJournal& left, const LoadedJournal& right) {
+            return left.writeTime > right.writeTime;
+        });
+    std::ostringstream output;
+    output << "{\"readable\":true,\"journals\":[";
+    for (std::size_t index = 0; index < journals.size(); ++index) {
+        if (index != 0) output << ',';
+        output << "{\"path\":" << JsonString(journals[index].path.wstring())
+               << ",\"journal\":"
+               << JournalJson(journals[index].journal, false, directory.wstring())
+               << ",\"relatedParentTransaction\":"
+               << ReadRelatedParentTransactionJson(directory,
+                    journals[index].journal.relatedTransactionId)
+               << '}';
+    }
+    output << "],\"readErrors\":[";
+    for (std::size_t index = 0; index < readErrors.size(); ++index) {
+        if (index != 0) output << ',';
+        output << "{\"path\":" << JsonString(readErrors[index].path.wstring())
+               << ",\"error\":" << JsonString(readErrors[index].message) << '}';
+    }
+    output << "]}";
+    return output.str();
+}
+
 std::string ReadTransactionJson(std::wstring_view endpointId) {
     std::wstring endpointGuid;
     if (!ParseEndpointGuid(endpointId, &endpointGuid)) {
@@ -470,8 +826,14 @@ std::string ReadTransactionJson(std::wstring_view endpointId) {
     if (!meeting_audio::FindCompletedApoInstallForEndpoint(directory,
             endpointGuid, &journal, &alreadyRestored, &error,
             &noInstallationFound)) {
+        bool pendingJournalsReadable = false;
+        const std::string pendingJournals = ReadPendingEndpointJournalsJson(
+            directory, endpointGuid, &pendingJournalsReadable);
         return "{\"readable\":false,\"storagePath\":" +
-            JsonString(directory.wstring()) + ",\"error\":" + JsonString(error) + '}';
+            JsonString(directory.wstring()) + ",\"selectionError\":" +
+            JsonString(error) + ",\"pendingJournalsReadable\":" +
+            JsonBool(pendingJournalsReadable) + ",\"pendingEndpointJournals\":" +
+            pendingJournals + '}';
     }
     if (noInstallationFound) {
         return "{\"readable\":true,\"found\":false,\"storagePath\":" +

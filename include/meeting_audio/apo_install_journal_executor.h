@@ -56,6 +56,7 @@ struct ApoInstallJournalExecutionResult {
 ApoInstallJournalExecutionResult ExecuteNextApoInstallJournalOperation(
     const std::wstring& journalPath,
     ApoInstallJournal* journal,
-    ApoInstallJournalDeviceStore& deviceStore);
+    ApoInstallJournalDeviceStore& deviceStore,
+    bool restoreSide = false);
 
 }  // namespace meeting_audio

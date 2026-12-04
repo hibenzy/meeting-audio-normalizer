@@ -380,6 +380,7 @@ int RunTests() {
     using meeting_audio::MarkApoInstallJournalConflict;
     using meeting_audio::PlanApoInstallJournalRecovery;
     using meeting_audio::RecordApoInstallJournalOperationRecovered;
+    using meeting_audio::ResolveApoInstallJournalConflictIfAlreadyApplied;
     using meeting_audio::SaveApoInstallJournal;
     using meeting_audio::ValidateApoInstallJournal;
 
@@ -1166,6 +1167,74 @@ int RunTests() {
             ApoInstallJournalRecoveryAction::Conflict,
         "a blocked compare-before-write conflict can be durably recorded");
 
+    const auto makeTwoOperationConflict = []() {
+        auto conflicted = MakeJournal();
+        const auto legacyValue = MakeValue(L"LegacyEffectValue", {0x50, 0x60});
+        conflicted.originalFx.values.push_back(legacyValue);
+        meeting_audio::ApoInstallJournalOperation removeLegacy;
+        removeLegacy.kind = meeting_audio::ApoInstallJournalOperationKind::DeleteFxValue;
+        removeLegacy.valueName = legacyValue.name;
+        removeLegacy.expectedKeyExists = true;
+        removeLegacy.expectedCurrent = legacyValue;
+        removeLegacy.desiredKeyExists = true;
+        conflicted.operations.push_back(std::move(removeLegacy));
+        return conflicted;
+    };
+    auto reconciledConflict = makeTwoOperationConflict();
+    auto reconciledCurrent = MakeDeviceSnapshot(reconciledConflict.originalFx);
+    reconciledCurrent.endpointFx.values[0] =
+        *reconciledConflict.operations[0].desiredValue;
+    reconciledCurrent.endpointFx.values.erase(
+        std::remove_if(reconciledCurrent.endpointFx.values.begin(),
+            reconciledCurrent.endpointFx.values.end(),
+            [](const auto& value) { return value.name == L"LegacyEffectValue"; }),
+        reconciledCurrent.endpointFx.values.end());
+    failures += !Expect(MarkApoInstallJournalConflict(
+            &reconciledConflict, 0, L"stale conflict marker", &error),
+        "a conflict journal is prepared for target-state reconciliation");
+    const auto conflictRevision = reconciledConflict.revision;
+    failures += !Expect(ResolveApoInstallJournalConflictIfAlreadyApplied(
+            &reconciledConflict, reconciledCurrent, false, &error) &&
+        reconciledConflict.phase == ApoInstallJournalPhase::AppliedPendingValidation &&
+        reconciledConflict.revision == conflictRevision + 1 &&
+        std::all_of(reconciledConflict.operations.begin(),
+            reconciledConflict.operations.end(), [](const auto& operation) {
+                return operation.state ==
+                    meeting_audio::ApoInstallJournalOperationState::Applied;
+            }),
+        "a stale conflict is reconciled only when every final target already matches");
+
+    auto partialConflict = makeTwoOperationConflict();
+    auto partialCurrent = MakeDeviceSnapshot(partialConflict.originalFx);
+    partialCurrent.endpointFx.values[0] = *partialConflict.operations[0].desiredValue;
+    failures += !Expect(MarkApoInstallJournalConflict(
+            &partialConflict, 0, L"stale conflict marker", &error),
+        "a partial conflict journal is prepared for rejection");
+    const auto partialRevision = partialConflict.revision;
+    failures += !Expect(!ResolveApoInstallJournalConflictIfAlreadyApplied(
+            &partialConflict, partialCurrent, false, &error) &&
+        partialConflict.phase == ApoInstallJournalPhase::Conflict &&
+        partialConflict.revision == partialRevision &&
+        partialConflict.operations[0].state ==
+            meeting_audio::ApoInstallJournalOperationState::Conflict &&
+        partialConflict.operations[1].state ==
+            meeting_audio::ApoInstallJournalOperationState::Planned,
+        "partial target matches preserve the durable conflict without changes");
+
+    auto reconciledRestore = MakeJournal();
+    reconciledRestore.relatedTransactionId =
+        L"{DDDDDDDD-1111-2222-3333-444444444444}";
+    auto reconciledRestoreCurrent = MakeDeviceSnapshot(
+        reconciledRestore.originalFx);
+    reconciledRestoreCurrent.endpointFx.values[0] =
+        *reconciledRestore.operations[0].desiredValue;
+    failures += !Expect(MarkApoInstallJournalConflict(
+            &reconciledRestore, 0, L"stale restore conflict marker", &error) &&
+        ResolveApoInstallJournalConflictIfAlreadyApplied(
+            &reconciledRestore, reconciledRestoreCurrent, true, &error) &&
+        reconciledRestore.phase == ApoInstallJournalPhase::Restored,
+        "a fully satisfied restore conflict reaches Restored only in restore context");
+
     ApoInstallJournal corruptSource = MakeJournal();
     failures += !Expect(SaveApoInstallJournal(files.CorruptPath(), corruptSource, &error),
         "a second journal can be stored independently");
@@ -1304,6 +1373,54 @@ int RunTests() {
         LoadApoInstallJournal(changedValueFiles.Path(), &changedValueDurable, &error) &&
         changedValueDurable.phase == ApoInstallJournalPhase::Conflict,
         "an external value edit becomes a durable conflict without overwrite");
+    const auto changedConflictRevision = changedValueJournal.revision;
+    const auto changedValueResumeResult =
+        meeting_audio::ExecuteNextApoInstallJournalOperation(
+            changedValueFiles.Path(), &changedValueJournal, changedValueStore);
+    failures += !Expect(changedValueResumeResult.status ==
+            meeting_audio::ApoInstallJournalExecutionStatus::Conflict &&
+        changedValueStore.applyCalls == 0 &&
+        changedValueJournal.revision == changedConflictRevision &&
+        changedValueJournal.phase == ApoInstallJournalPhase::Conflict,
+        "resume leaves an unresolved external edit untouched and keeps the conflict");
+
+    auto alreadyAppliedConflict = makeTwoOperationConflict();
+    JournalFiles alreadyAppliedConflictFiles;
+    auto alreadyAppliedCurrent = MakeDeviceSnapshot(
+        alreadyAppliedConflict.originalFx);
+    alreadyAppliedCurrent.endpointFx.values[0] =
+        *alreadyAppliedConflict.operations[0].desiredValue;
+    alreadyAppliedCurrent.endpointFx.values.erase(
+        std::remove_if(alreadyAppliedCurrent.endpointFx.values.begin(),
+            alreadyAppliedCurrent.endpointFx.values.end(),
+            [](const auto& value) { return value.name == L"LegacyEffectValue"; }),
+        alreadyAppliedCurrent.endpointFx.values.end());
+    const bool alreadyAppliedConflictSaved =
+        SaveApoInstallJournal(alreadyAppliedConflictFiles.Path(),
+            alreadyAppliedConflict, &error) &&
+        MarkApoInstallJournalConflict(&alreadyAppliedConflict, 0,
+            L"stale conflict marker", &error) &&
+        SaveApoInstallJournal(alreadyAppliedConflictFiles.Path(),
+            alreadyAppliedConflict, &error);
+    FakeJournalDeviceStore alreadyAppliedConflictStore(alreadyAppliedCurrent);
+    const auto alreadyAppliedConflictResult = alreadyAppliedConflictSaved
+        ? meeting_audio::ExecuteNextApoInstallJournalOperation(
+            alreadyAppliedConflictFiles.Path(), &alreadyAppliedConflict,
+            alreadyAppliedConflictStore)
+        : meeting_audio::ApoInstallJournalExecutionResult{};
+    ApoInstallJournal alreadyAppliedConflictDurable;
+    failures += !Expect(alreadyAppliedConflictSaved &&
+        alreadyAppliedConflictResult.status ==
+            meeting_audio::ApoInstallJournalExecutionStatus::RecoveredApplied &&
+        alreadyAppliedConflictStore.verifyCalls == 1 &&
+        alreadyAppliedConflictStore.applyCalls == 0 &&
+        alreadyAppliedConflict.phase ==
+            ApoInstallJournalPhase::AppliedPendingValidation &&
+        LoadApoInstallJournal(alreadyAppliedConflictFiles.Path(),
+            &alreadyAppliedConflictDurable, &error) &&
+        alreadyAppliedConflictDurable.phase ==
+            ApoInstallJournalPhase::AppliedPendingValidation,
+        "resume reconciles exact desired values by updating only the journal");
 
     auto failedWriteJournal = MakeJournal();
     JournalFiles failedWriteFiles;

@@ -100,7 +100,7 @@ ApoInstallJournalExecutionResult ResolveApplyOutcome(
 
 ApoInstallJournalExecutionResult ExecuteNextApoInstallJournalOperation(
     const std::wstring& journalPath, ApoInstallJournal* journal,
-    ApoInstallJournalDeviceStore& deviceStore) {
+    ApoInstallJournalDeviceStore& deviceStore, bool restoreSide) {
     if (journal == nullptr) {
         return MakeResult(ApoInstallJournalExecutionStatus::JournalInvalid,
             L"事务日志为空");
@@ -111,8 +111,37 @@ ApoInstallJournalExecutionResult ExecuteNextApoInstallJournalOperation(
             validationError);
     }
     if (journal->phase == ApoInstallJournalPhase::Conflict) {
-        return MakeResult(ApoInstallJournalExecutionStatus::Conflict,
-            journal->lastError);
+        ApoInstallJournalDeviceSnapshot current;
+        std::wstring captureError;
+        if (!deviceStore.Capture(&current, &captureError)) {
+            return MakeResult(ApoInstallJournalExecutionStatus::Conflict,
+                journal->lastError + L"\n\n无法核验冲突后的当前设备状态: " +
+                    captureError);
+        }
+        if (!restoreSide && !deviceStore.VerifyPackage(*journal, current,
+                &captureError)) {
+            return MakeResult(ApoInstallJournalExecutionStatus::PackageRejected,
+                L"冲突事务的组件包未通过当前签名与身份校验: " + captureError);
+        }
+        const ApoInstallJournal beforeReconciliation = *journal;
+        std::wstring reconciliationError;
+        if (!ResolveApoInstallJournalConflictIfAlreadyApplied(journal, current,
+                restoreSide, &reconciliationError)) {
+            return MakeResult(ApoInstallJournalExecutionStatus::Conflict,
+                journal->lastError + L"\n\n当前状态未完全达到日志目标；保留冲突，未修改设备: " +
+                    reconciliationError);
+        }
+        std::wstring saveError;
+        if (!SaveApoInstallJournal(journalPath, *journal, &saveError)) {
+            *journal = beforeReconciliation;
+            return MakeResult(ApoInstallJournalExecutionStatus::PersistenceFailure,
+                L"当前设备已满足事务目标，但冲突核验结果未能写入日志；未修改设备: " +
+                    saveError);
+        }
+        return MakeResult(ApoInstallJournalExecutionStatus::RecoveredApplied,
+            restoreSide
+                ? L"冲突后回读确认恢复目标已全部满足；仅更新事务日志，未写入设备"
+                : L"冲突后回读确认安装目标已全部满足；仅更新事务日志，未写入设备");
     }
     if (journal->phase == ApoInstallJournalPhase::AppliedPendingValidation ||
         journal->phase == ApoInstallJournalPhase::Restored ||
@@ -178,8 +207,8 @@ ApoInstallJournalExecutionResult ExecuteNextApoInstallJournalOperation(
         break;
     }
 
-    const bool restoreSide = IsRestorePhase(journal->phase);
-    if (!restoreSide) {
+    const bool isRestorePhase = IsRestorePhase(journal->phase);
+    if (!isRestorePhase) {
         if (!deviceStore.VerifyPackage(*journal, current, &error)) {
             return PersistConflict(journalPath, journal, operationIndex,
                 L"组件包身份或签名校验失败: " + error,
