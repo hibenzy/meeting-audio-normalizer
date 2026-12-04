@@ -339,8 +339,9 @@ bool TestPnpBeforeEndpointAndIdentityGate() {
     const auto rejected = ExecuteNextApoInstallWorkflowStep(pnpFile.Path(),
         &pnpJournal, pnpStore, std::span(&unrelatedTransaction, 1));
     if (!Expect(rejected.status == ApoInstallWorkflowStatus::Blocked &&
+            rejected.reason.find(L"ID") != std::wstring::npos &&
             endpointStore.applyCalls == 0,
-            "a journal linked to another PnP transaction is rejected before write")) {
+            "a journal linked to another PnP transaction reports the mismatched field and is rejected before write")) {
         return false;
     }
 
@@ -358,6 +359,23 @@ bool TestPnpBeforeEndpointAndIdentityGate() {
     if (!Expect(baselineRejected.status == ApoInstallWorkflowStatus::Blocked &&
             endpointStore.applyCalls == 0,
             "an endpoint journal with a different pre-install FxProperties baseline is rejected before write")) {
+        return false;
+    }
+
+    auto restorePhaseJournal = endpointJournal;
+    restorePhaseJournal.phase = ApoInstallJournalPhase::RestorePending;
+    TempJournalFile restorePhaseFile(L"Workflow-Restore-Phase");
+    if (!Expect(restorePhaseFile.Save(restorePhaseJournal),
+            "persist an endpoint journal in the restore phase")) return false;
+    const ApoInstallWorkflowEndpointTransaction restorePhaseTransaction{
+        restorePhaseFile.Path(), &restorePhaseJournal, &endpointStore};
+    const auto restorePhaseRejected = ExecuteNextApoInstallWorkflowStep(
+        pnpFile.Path(), &pnpJournal, pnpStore,
+        std::span(&restorePhaseTransaction, 1));
+    if (!Expect(restorePhaseRejected.status == ApoInstallWorkflowStatus::Blocked &&
+            restorePhaseRejected.reason.find(L"RestorePending") != std::wstring::npos &&
+            endpointStore.applyCalls == 0,
+            "an install resume reports an endpoint restore phase and does not modify the device")) {
         return false;
     }
 

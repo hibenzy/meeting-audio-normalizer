@@ -1516,8 +1516,20 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 
 **签名是高优先级假设，尚非已证实根因。** APO INF 为 DLL 请求 `PETrust=true`。微软文档说明额外 PETrust 签名只有在 HCK/HLK 包包含对应特性并通过测试后才会签发；音频引擎也把“受保护图中的 APO 签名不合规”列为 `CoCreateInstance` 失败的原因（[INF SignatureAttributes / PETrust](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/inf-signatureattributes-section)、[Implementing Audio Processing Objects](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/implementing-audio-processing-objects)）。结合本机只有 Local Test 签名、AudioDG 模块访问受限、产品映射未出现，生产 PETrust 签名是最优先验证项；但本轮 ETW 无效，仍不能确认 AudioDG 没有加载 DLL 的直接原因就是 PETrust。
 
-**ETW 取证无效。** 本轮启动的通用 `Audio.Verbose.File` 跟踪产生约 1.28 GB ETL；`tracerpt` 汇总仅处理 1 个事件并报告丢失 873,546 个事件，覆盖时间 323 秒。此跟踪不能支持“产品 DLL 已加载/未加载”或 APO 初始化结论。不得再次盲目启动同一宽泛配置。本轮另尝试以用户态 `logman` 创建仅含产品 provider 的 16 MB 限量会话，但创建阶段返回 Access Denied；没有创建采集器、ETL 或启动测试音。下一轮需在获准的提升诊断会话中改为仅启用产品 TraceLogging GUID `{E591D539-47D8-4C8B-AF72-0E743711A2C4}` 与必要的 `Microsoft-Windows-Audio` 事件类别，限制缓冲区和文件大小，跟踪时间限制在短测试音窗口；丢失事件必须为 0，否则本轮仍记为 INCONCLUSIVE。如果产品 provider 无事件，仍需结合受保护进程可用的映像加载事件或 HLK/签名证据解释。
+**ETW 取证无效。** 本轮启动的通用 `Audio.Verbose.File` 跟踪实际产生 9,313,452,032 字节（约 8.67 GiB）的 ETL；`tracerpt` 汇总仅处理 1 个事件并报告丢失 873,546 个事件，覆盖时间 323 秒。此跟踪不能支持“产品 DLL 已加载/未加载”或 APO 初始化结论。不得再次盲目启动同一宽泛配置。本轮另尝试以用户态 `logman` 创建仅含产品 provider 的 16 MB 限量会话，但创建阶段返回 Access Denied；没有创建采集器、ETL 或启动测试音。下一轮需在获准的提升诊断会话中改为仅启用产品 TraceLogging GUID `{E591D539-47D8-4C8B-AF72-0E743711A2C4}` 与必要的 `Microsoft-Windows-Audio` 事件类别，限制缓冲区和文件大小，跟踪时间限制在短测试音窗口；丢失事件必须为 0，否则本轮仍记为 INCONCLUSIVE。如果产品 provider 无事件，仍需结合受保护进程可用的映像加载事件或 HLK/签名证据解释。
 
 **Computer Use 的边界。** 本轮 Computer Use 能读取普通桌面窗口，但无法向高完整性 APO 管理器发送点击或按键；探测显示管理器完整性级别高于控制端（RID 12288 对 RID 8192），符合 UIPI 的输入隔离行为。该现象不是普通桌面桥接整体失效，也不能通过重复点击或 PowerShell 模拟输入解决。后续验收界面应提供非提升权限的事务状态/结果读取面；UAC 安全桌面仍由 Windows 管理，不能以 GUI 可见等同于可自动确认。
 
 **软件验证及剩余门槛。** 本轮冲突日志安全对账、设备诊断信息和测试已纳入工作树；Visual Studio BuildTools 18 x64 Debug、Release 构建成功；两种配置 CTest 各 **22/22** 通过；Release CLI `self-test` 和 `git diff --check` 均通过。产品正增益、回调/测量序号、麦克风相对 dBFS、完整卸载恢复均未通过现场验收。下一步按顺序：(1) 完成窄带、限量 ETW 与一次短低幅播放，明确 APO provider 是否初始化；(2) 若没有产品加载/初始化证据，优先取得带 PETrust 属性的正式 WHCP 包或用合规预生产签名安排验证，再做干净安装；(3) 映射建立并且回调递增后，验证会话顶格后的 +6 dB、停止回退与 Equalizer APO 共存；(4) 再做三轮内置麦克风相对 dBFS 测量；(5) 使用确切安装事务恢复 Realtek/Equalizer APO 写前链并逐包验收完整卸载。发行证书/微软签名提交通道和校准条件仍是外部依赖，`.14` 保持暂缓。
+
+#### C2-70 `.100` 父事务续跑被子事务身份门禁拦截（2026-12-05）
+
+**用户提供的两张当前窗口截图。** 用户点击父事务 `{C0F385CB-FEB4-47BD-80D4-278E04FE1A89}` 的“是”后，管理器显示“事务已停止，未自动越过冲突或恢复门禁”，并报告端点效果链事务与父设备 provisioning 事务身份不匹配。第一张窗的文案是从受保护日志继续已预检 APO 操作；结合代码入口，这属于父安装/续跑工作流的确认，不能视为 `--resume-restore` 的成功结果，也没有证据说明已完成端点恢复。
+
+**源码定位。** `ExecuteNextApoInstallWorkflowStep` 在应用端点效果链操作前，要求端点日志与父 PnP 日志的父事务 ID、端点身份、父设备实例、Windows build 和组件 INF/CAT 身份匹配，并要求端点日志处于 `Prepared`、`Applying` 或 `AppliedPendingValidation`。此前代码把任何一个身份不符和非安装阶段都显示成同一句“身份不匹配”。因此截图不能单独确定实际失败字段；`RestorePending`、`Restoring`、`Restored` 或 `Conflict` 阶段也会触发该泛化错误。这个门禁在端点写入前阻止效果链步骤，必须保留。
+
+**本轮代码修复。** 安装续跑现在区分并列出具体身份字段差异；如果身份匹配但日志处于恢复/冲突阶段，则显示实际阶段及“请使用对应恢复事务入口”。新增回归测试覆盖父事务 ID 差异与 `RestorePending` 阶段，并断言设备存储写入次数仍为 0。没有将旧日志强行改绑，也没有再次运行 `.100` 安装或恢复请求。
+
+**事务文件与 ETL 清理状态。** 诊断运行确认 WPR 未录制、没有活动 `logman` ETW 会话。无效 ETL `D:\TEMP\MNA-APO-audio-runtime-20261205.etl` 的实测长度是 9,313,452,032 字节；单文件精确清理请求被本机执行策略拒绝，文件仍在，不能宣称已释放空间。新的窄带 `logman` 创建尝试同样因当前会话 Access Denied 而未产生采集器或新文件。后续需在管理员诊断会话中只读导出父/端点事务 ID、阶段、目标 endpoint GUID、包身份和各操作状态；核实前不得重试父事务或恢复事务。
+
+**提交与验证。** 前一批诊断/安全对账代码和 C2-69 已提交并推送为 `25a9d86`，GitHub 分支已回读确认。本次针对错误细分的代码通过 Visual Studio BuildTools 18 x64 Debug 与 Release 全量构建；两套 CTest 均 **22/22**，Release CLI `self-test` 通过，差异检查通过。代码与本记录待作为下一提交推送。当前产品增益、AudioDG 控制映射、声学测量与完整卸载均未完成验收；签名与管理员 ETW 仍是后续门槛。
