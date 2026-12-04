@@ -237,6 +237,120 @@ std::vector<DWORD> FindToneProcessIds() {
     return processIds;
 }
 
+struct AudioDgProcessSnapshot {
+    DWORD processId = 0;
+    DWORD sessionId = 0;
+    bool sessionReadable = false;
+    bool modulesReadable = false;
+    DWORD moduleError = ERROR_SUCCESS;
+    std::vector<std::pair<std::wstring, std::wstring>> modules;
+};
+
+bool FindAudioDgProcessIds(std::vector<DWORD>* processIds, DWORD* errorCode) {
+    if (processIds == nullptr) return false;
+    processIds->clear();
+    if (errorCode != nullptr) *errorCode = ERROR_SUCCESS;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        if (errorCode != nullptr) *errorCode = GetLastError();
+        return false;
+    }
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    if (!Process32FirstW(snapshot, &entry)) {
+        const DWORD error = GetLastError();
+        CloseHandle(snapshot);
+        if (errorCode != nullptr) *errorCode = error;
+        return false;
+    }
+    SetLastError(ERROR_SUCCESS);
+    do {
+        if (CompareStringOrdinal(entry.szExeFile, -1,
+                L"audiodg.exe", -1, TRUE) == CSTR_EQUAL) {
+            processIds->push_back(entry.th32ProcessID);
+        }
+    } while (Process32NextW(snapshot, &entry));
+    const DWORD iterationError = GetLastError();
+    CloseHandle(snapshot);
+    if (iterationError != ERROR_NO_MORE_FILES && iterationError != ERROR_SUCCESS) {
+        if (errorCode != nullptr) *errorCode = iterationError;
+        return false;
+    }
+    return true;
+}
+
+std::vector<AudioDgProcessSnapshot> CaptureAudioDgModules(
+    const std::vector<DWORD>& processIds) {
+    std::vector<AudioDgProcessSnapshot> snapshots;
+    snapshots.reserve(processIds.size());
+    for (const DWORD processId : processIds) {
+        AudioDgProcessSnapshot process;
+        process.processId = processId;
+        process.sessionReadable = ProcessIdToSessionId(processId,
+            &process.sessionId) != FALSE;
+        HANDLE moduleSnapshot = CreateToolhelp32Snapshot(
+            TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, processId);
+        if (moduleSnapshot == INVALID_HANDLE_VALUE) {
+            process.moduleError = GetLastError();
+            snapshots.push_back(std::move(process));
+            continue;
+        }
+        MODULEENTRY32W module{};
+        module.dwSize = sizeof(module);
+        if (!Module32FirstW(moduleSnapshot, &module)) {
+            process.moduleError = GetLastError();
+            CloseHandle(moduleSnapshot);
+            snapshots.push_back(std::move(process));
+            continue;
+        }
+        bool moduleLimitReached = false;
+        SetLastError(ERROR_SUCCESS);
+        do {
+            process.modules.emplace_back(module.szModule, module.szExePath);
+            if (process.modules.size() >= 8192) {
+                moduleLimitReached = true;
+                break;
+            }
+        } while (Module32NextW(moduleSnapshot, &module));
+        const DWORD iterationError = GetLastError();
+        CloseHandle(moduleSnapshot);
+        process.modulesReadable = !moduleLimitReached &&
+            iterationError == ERROR_NO_MORE_FILES;
+        if (moduleLimitReached) process.moduleError = ERROR_MORE_DATA;
+        else if (!process.modulesReadable) process.moduleError = iterationError;
+        snapshots.push_back(std::move(process));
+    }
+    return snapshots;
+}
+
+std::string AudioDgProcessesJson(
+    const std::vector<AudioDgProcessSnapshot>& processes) {
+    std::ostringstream output;
+    output << '[';
+    for (std::size_t processIndex = 0; processIndex < processes.size();
+         ++processIndex) {
+        if (processIndex != 0) output << ',';
+        const auto& process = processes[processIndex];
+        output << "{\"processId\":" << process.processId
+               << ",\"sessionId\":" << process.sessionId
+               << ",\"sessionReadable\":" << JsonBool(process.sessionReadable)
+               << ",\"modulesReadable\":" << JsonBool(process.modulesReadable)
+               << ",\"moduleError\":" << process.moduleError
+               << ",\"modules\":[";
+        for (std::size_t moduleIndex = 0; moduleIndex < process.modules.size();
+             ++moduleIndex) {
+            if (moduleIndex != 0) output << ',';
+            output << "{\"name\":"
+                   << JsonString(process.modules[moduleIndex].first)
+                   << ",\"path\":"
+                   << JsonString(process.modules[moduleIndex].second) << '}';
+        }
+        output << "]}";
+    }
+    output << ']';
+    return output.str();
+}
+
 std::string ProcessIdsJson(const std::vector<DWORD>& processIds) {
     std::ostringstream output;
     output << '[';
@@ -545,6 +659,11 @@ int ExportDiagnostic(const std::filesystem::path& outputPath,
     }
 
     const auto toneProcessIds = FindToneProcessIds();
+    std::vector<DWORD> audioDgProcessIds;
+    DWORD audioDgEnumerationError = ERROR_SUCCESS;
+    const bool audioDgProcessesReady = FindAudioDgProcessIds(
+        &audioDgProcessIds, &audioDgEnumerationError);
+    const auto audioDgProcesses = CaptureAudioDgModules(audioDgProcessIds);
     SystemGainControl control;
     std::wstring controlError;
     DWORD controlErrorCode = ERROR_SUCCESS;
@@ -686,7 +805,12 @@ int ExportDiagnostic(const std::filesystem::path& outputPath,
     } else {
         output << ",\"error\":" << JsonString(settingsError);
     }
-    output << "},\"toneProcessIds\":" << ProcessIdsJson(toneProcessIds)
+    output << "},\"audioDgInventory\":{\"readable\":"
+           << JsonBool(audioDgProcessesReady)
+           << ",\"errorCode\":" << audioDgEnumerationError
+           << ",\"processes\":"
+           << AudioDgProcessesJson(audioDgProcesses)
+           << "},\"toneProcessIds\":" << ProcessIdsJson(toneProcessIds)
            << ",\"toneEndpointIds\":[";
     for (std::size_t index = 0; index < toneEndpointIds.size(); ++index) {
         if (index != 0) output << ',';
