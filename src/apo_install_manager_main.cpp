@@ -1289,13 +1289,18 @@ ManagerResult RunGlobalResumeRequest(const ApoInstallManagerRequest& request,
         }
         return RunGlobalInstallTransaction(journalPath, &journal);
     }
-    if (!Confirm(L"将按受保护全局 APO 日志恢复并继续逐项操作。\n\n事务：" +
-            journal.transactionId + L"\n\n继续吗？",
+    if (!request.confirmResume &&
+        !Confirm(L"将按受保护全局 APO 日志恢复并继续逐项操作。\n\n事务：" +
+                journal.transactionId + L"\n\n继续吗？",
             L"Meeting Audio Normalizer APO 安装恢复")) {
         return {kExitCancelled, L"用户取消了全局 APO 事务恢复。"};
     }
     (void)storageDirectory;
-    return RunGlobalInstallTransaction(journalPath, &journal);
+    auto result = RunGlobalInstallTransaction(journalPath, &journal);
+    if (request.confirmResume) {
+        result.message += L"\n\n本次通过显式 --confirm-resume 确认；事务身份、包校验和当前状态门禁仍已执行。";
+    }
+    return result;
 }
 
 bool IsEndpointFxRegistryPath(std::wstring_view path,
@@ -2356,8 +2361,9 @@ ManagerResult RunResumeRequest(const ApoInstallManagerRequest& request) {
     if (!GetExecutableDirectory(&executableDirectory, &error)) {
         return {kExitBlocked, L"无法定位安装管理器程序目录。\n\n" + error};
     }
-    if (!Confirm(L"将从受保护事务日志恢复并继续执行已预检的 APO 操作。\n\n父事务：" +
-            request.transactionId + L"\n\n继续吗？",
+    if (!request.confirmResume &&
+        !Confirm(L"将从受保护事务日志恢复并继续执行已预检的 APO 操作。\n\n父事务：" +
+                request.transactionId + L"\n\n继续吗？",
             L"Meeting Audio Normalizer APO 恢复")) {
         return {kExitCancelled, L"用户取消了事务恢复。", {},
             {request.transactionId}};
@@ -2365,8 +2371,12 @@ ManagerResult RunResumeRequest(const ApoInstallManagerRequest& request) {
     if (!CreateOrLoadStorageDirectory(&storageDirectory, &error)) {
         return {kExitBlocked, L"无法核验受保护事务目录。\n\n" + error};
     }
-    return RunTransaction(storageDirectory,
+    auto result = RunTransaction(storageDirectory,
         executableDirectory / L"apo-packages", request.transactionId);
+    if (request.confirmResume) {
+        result.message += L"\n\n本次通过显式 --confirm-resume 确认；提升权限、事务身份、包校验和当前设备状态门禁仍已执行。";
+    }
+    return result;
 }
 
 bool FindExistingRestoreJournal(
@@ -2814,7 +2824,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     std::wstring error;
     if (!ParseApoInstallManagerRequest(arguments, &request, &error)) {
         MessageBoxW(nullptr,
-            (error + L"\n\n支持的请求：--install {endpoint-guid} [...]、--migrate-global {endpoint-guid}、--reapply {endpoint-guid} [--confirm-reapply]、--install-global {endpoint-guid} [--allow-unprotected-audio]、--resume {transaction-guid}、--remove-product-reference {endpoint-guid}、--restore {endpoint-guid} 或 --resume-restore {restore-guid}；GUI 可附加 --result-id {request-guid} --result-user-sid {user-sid}")
+            (error + L"\n\n支持的请求：--install {endpoint-guid} [...]、--migrate-global {endpoint-guid}、--reapply {endpoint-guid} [--confirm-reapply]、--install-global {endpoint-guid} [--allow-unprotected-audio]、--resume {transaction-guid} [--confirm-resume]、--remove-product-reference {endpoint-guid}、--restore {endpoint-guid} 或 --resume-restore {restore-guid}；GUI 可附加 --result-id {request-guid} --result-user-sid {user-sid}")
                 .c_str(),
             L"APO 安装管理器请求无效",
             MB_OK | MB_ICONERROR | MB_SETFOREGROUND);

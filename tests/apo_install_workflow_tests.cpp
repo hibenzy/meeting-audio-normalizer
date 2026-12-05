@@ -278,6 +278,40 @@ ApoInstallJournalDeviceSnapshot MakeEndpointSnapshot() {
     return snapshot;
 }
 
+bool ApplyDesiredOperation(ApoInstallJournalDeviceSnapshot* snapshot,
+    const ApoInstallJournalOperation& operation) {
+    if (snapshot == nullptr) return false;
+    auto* keyExists = operation.storeKind == ApoInstallJournalStoreKind::AudioInterfaceFx
+        ? &snapshot->audioInterfaceFx.keyExists : &snapshot->endpointFx.keyExists;
+    auto* values = operation.storeKind == ApoInstallJournalStoreKind::AudioInterfaceFx
+        ? &snapshot->audioInterfaceFx.values : &snapshot->endpointFx.values;
+    const auto found = std::find_if(values->begin(), values->end(),
+        [&operation](const ApoFxRegistryValue& value) {
+            return CompareStringOrdinal(value.name.data(),
+                static_cast<int>(value.name.size()), operation.valueName.data(),
+                static_cast<int>(operation.valueName.size()), TRUE) == CSTR_EQUAL;
+        });
+
+    switch (operation.kind) {
+    case ApoInstallJournalOperationKind::EnsureFxPropertiesKey:
+        *keyExists = true;
+        return true;
+    case ApoInstallJournalOperationKind::SetFxValue:
+        if (!operation.desiredValue.has_value()) return false;
+        if (found == values->end()) values->push_back(*operation.desiredValue);
+        else *found = *operation.desiredValue;
+        return true;
+    case ApoInstallJournalOperationKind::DeleteFxValue:
+        if (found != values->end()) values->erase(found);
+        return true;
+    case ApoInstallJournalOperationKind::RemoveFxPropertiesKeyIfEmpty:
+        if (!values->empty()) return false;
+        *keyExists = false;
+        return true;
+    }
+    return false;
+}
+
 bool TestPnpBeforeEndpointAndIdentityGate() {
     ApoPnpProvisionJournal pnpJournal;
     if (!Expect(BuildPnpJournal(&pnpJournal), "build the selected-parent PnP journal")) {
@@ -376,6 +410,63 @@ bool TestPnpBeforeEndpointAndIdentityGate() {
             restorePhaseRejected.reason.find(L"RestorePending") != std::wstring::npos &&
             endpointStore.applyCalls == 0,
             "an install resume reports an endpoint restore phase and does not modify the device")) {
+        return false;
+    }
+
+    auto alreadyAppliedJournal = endpointJournal;
+    auto alreadyAppliedSnapshot = endpointSnapshot;
+    for (const auto& operation : alreadyAppliedJournal.operations) {
+        if (!ApplyDesiredOperation(&alreadyAppliedSnapshot, operation)) {
+            return Expect(false, "apply endpoint journal targets to the fake snapshot");
+        }
+    }
+    if (!Expect(MarkApoInstallJournalConflict(&alreadyAppliedJournal, 0,
+            L"simulated stale conflict marker", &error),
+            "mark an install journal as conflicted after an interrupted write")) {
+        return false;
+    }
+    TempJournalFile alreadyAppliedFile(L"Workflow-Already-Applied-Conflict");
+    if (!Expect(alreadyAppliedFile.Save(alreadyAppliedJournal),
+            "persist the already-applied conflict journal")) return false;
+    FakeEndpointDeviceStore alreadyAppliedStore(alreadyAppliedSnapshot);
+    const ApoInstallWorkflowEndpointTransaction alreadyAppliedTransaction{
+        alreadyAppliedFile.Path(), &alreadyAppliedJournal, &alreadyAppliedStore};
+    const auto reconciled = ExecuteNextApoInstallWorkflowStep(pnpFile.Path(),
+        &pnpJournal, pnpStore, std::span(&alreadyAppliedTransaction, 1));
+    ApoInstallJournal durableReconciled;
+    if (!Expect(reconciled.status == ApoInstallWorkflowStatus::EndpointOperationApplied &&
+            alreadyAppliedJournal.phase == ApoInstallJournalPhase::AppliedPendingValidation &&
+            alreadyAppliedStore.verifyCalls == 1 && alreadyAppliedStore.applyCalls == 0 &&
+            LoadApoInstallJournal(alreadyAppliedFile.Path(), &durableReconciled, &error) &&
+            durableReconciled.phase == ApoInstallJournalPhase::AppliedPendingValidation,
+            "an install conflict already at its exact target is reconciled by journal-only update")) {
+        return false;
+    }
+
+    auto partialConflictJournal = endpointJournal;
+    auto partialConflictSnapshot = endpointSnapshot;
+    if (!partialConflictJournal.operations.empty() &&
+        !ApplyDesiredOperation(&partialConflictSnapshot,
+            partialConflictJournal.operations.front())) {
+        return Expect(false, "apply only the first operation to the fake partial snapshot");
+    }
+    if (!Expect(MarkApoInstallJournalConflict(&partialConflictJournal, 0,
+            L"simulated partial conflict", &error),
+            "mark a partially-applied install journal as conflicted")) {
+        return false;
+    }
+    TempJournalFile partialConflictFile(L"Workflow-Partial-Conflict");
+    if (!Expect(partialConflictFile.Save(partialConflictJournal),
+            "persist the partially-applied conflict journal")) return false;
+    FakeEndpointDeviceStore partialConflictStore(partialConflictSnapshot);
+    const ApoInstallWorkflowEndpointTransaction partialConflictTransaction{
+        partialConflictFile.Path(), &partialConflictJournal, &partialConflictStore};
+    const auto partialRejected = ExecuteNextApoInstallWorkflowStep(pnpFile.Path(),
+        &pnpJournal, pnpStore, std::span(&partialConflictTransaction, 1));
+    if (!Expect(partialRejected.status == ApoInstallWorkflowStatus::Blocked &&
+            partialConflictJournal.phase == ApoInstallJournalPhase::Conflict &&
+            partialConflictStore.verifyCalls == 1 && partialConflictStore.applyCalls == 0,
+            "a partial conflict remains blocked and never writes the endpoint")) {
         return false;
     }
 

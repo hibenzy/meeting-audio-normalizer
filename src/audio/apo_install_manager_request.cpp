@@ -172,11 +172,15 @@ bool ParseApoInstallManagerRequest(
         }
         parsed.allowUnprotectedAudio = arguments.size() == 3;
     } else if (SameName(arguments.front(), L"--resume")) {
-        if (arguments.size() != 2) {
-            SetError(errorMessage, L"--resume 只接受一个父事务 GUID");
+        if ((arguments.size() != 2 && arguments.size() != 3) ||
+            (arguments.size() == 3 &&
+                !SameName(arguments[2], L"--confirm-resume"))) {
+            SetError(errorMessage,
+                L"--resume 需要一个父事务 GUID，可选 --confirm-resume");
             return false;
         }
         parsed.action = ApoInstallManagerAction::ResumeTransaction;
+        parsed.confirmResume = arguments.size() == 3;
         if (!ParseCanonicalGuid(arguments[1], &parsed.transactionId)) {
             SetError(errorMessage, L"--resume 参数必须是带大括号的父事务 GUID");
             return false;

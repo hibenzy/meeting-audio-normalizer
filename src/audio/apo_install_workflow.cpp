@@ -161,7 +161,8 @@ ApoInstallWorkflowResult ExecuteNextApoInstallWorkflowStep(
             return MakeResult(ApoInstallWorkflowStatus::Blocked,
                 identityMismatch);
         }
-        if (!IsInstallPhase(journal.phase)) {
+        if (!IsInstallPhase(journal.phase) &&
+            journal.phase != ApoInstallJournalPhase::Conflict) {
             return MakeResult(ApoInstallWorkflowStatus::Blocked,
                 L"端点效果链事务当前阶段为 " +
                     std::wstring(InstallPhaseName(journal.phase)) +

@@ -180,8 +180,31 @@ int main() {
             resumeArguments, &request, &error) &&
             request.action == ApoInstallManagerAction::ResumeTransaction &&
             request.transactionId == L"{AAAAAAAA-1111-2222-3333-444444444444}" &&
-            request.endpointGuids.empty(),
+            request.endpointGuids.empty() && !request.confirmResume,
         "resume requests accept exactly one transaction GUID");
+
+    const std::vector<std::wstring_view> confirmedResumeArguments{
+        L"--resume", L"{AAAAAAAA-1111-2222-3333-444444444444}",
+        L"--confirm-resume"};
+    failures += !Expect(ParseApoInstallManagerRequest(
+            confirmedResumeArguments, &request, &error) &&
+            request.action == ApoInstallManagerAction::ResumeTransaction &&
+            request.transactionId == L"{AAAAAAAA-1111-2222-3333-444444444444}" &&
+            request.confirmResume,
+        "explicit resume confirmation is accepted only with the resume action");
+
+    const std::vector<std::wstring_view> invalidResumeFlagArguments{
+        L"--resume", L"{AAAAAAAA-1111-2222-3333-444444444444}", L"--force"};
+    failures += !Expect(!ParseApoInstallManagerRequest(
+            invalidResumeFlagArguments, &request, &error),
+        "resume rejects unsupported confirmation and force flags");
+
+    const std::vector<std::wstring_view> restoreWithResumeConfirmationArguments{
+        L"--restore", L"{01234567-89AB-CDEF-0123-456789ABCDEF}",
+        L"--confirm-resume"};
+    failures += !Expect(!ParseApoInstallManagerRequest(
+            restoreWithResumeConfirmationArguments, &request, &error),
+        "resume confirmation is rejected for restore requests");
 
     const std::vector<std::wstring_view> removeProductReferenceArguments{
         L"--remove-product-reference",
