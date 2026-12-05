@@ -1,6 +1,6 @@
 # 会话音量到顶后的 APO 增益与播放设备选择
 
-**当前进度（2026-12-05，本机 .100）**　分支为 `codex/apo-device-gain-plan`。C2-71 已安全对账并续跑 C0F 父事务；对应子日志进入 `AppliedPendingValidation`，设备效果链没有被本次对账改写。C2-72 在新 Release GUI 中完成了活动 Realtek 端点与测试音目标一致的运行诊断：会话到达 100%，端点链中有 Realtek、Equalizer APO 和本产品 CLSID；组件 `oem26.inf` 1.0.2.0 已启动，隔离 COM 注册存在，安装 DLL 与包内哈希相同，目录签名为本地 TEST 证书。但 AudioDG 未创建控制映射，GUI 多次重试后仍报 `OpenFileMappingW` Win32 2；当前没有证据证明产品 APO 已加载或实际增益生效。导致 AudioDG 不实例化本产品 APO 的具体 HRESULT 尚未取得。**本地 TEST 签名不满足受保护音频 PETrust 要求是一个待验证假设**，不得通过关闭受保护音频策略来绕过。下一步先取得 AudioDG/Audio ETW 的具体激活失败原因并准备有效 PETrust 签名包；只有看到本产品回调和测量序号增长后，才测数字 `+6 dB`、内置麦克风相对电平和 Equalizer APO 共存。完整卸载仍待后续，`.14` 与 Win11 实机验收暂缓。详细证据见 C2-71、C2-72。
+**当前进度（2026-12-05，本机 .100）**　分支为 `codex/apo-device-gain-plan`。C2-71 已安全对账并续跑 C0F 父事务；对应子日志进入 `AppliedPendingValidation`，设备效果链没有被本次对账改写。C2-72 在新 Release GUI 中完成了活动 Realtek 端点与测试音目标一致的运行诊断：会话到达 100%，端点链中有 Realtek、Equalizer APO 和本产品 CLSID；组件 `oem26.inf` 1.0.2.0 已启动，隔离 COM 注册存在，安装 DLL 与包内哈希相同，目录签名为本地 TEST 证书。但 AudioDG 未创建控制映射，GUI 多次重试后仍报 `OpenFileMappingW` Win32 2；当前没有证据证明产品 APO 已加载或实际增益生效。导致 AudioDG 不实例化本产品 APO 的具体 HRESULT 尚未取得。**本地 TEST 签名不满足受保护音频 PETrust 要求是一个待验证假设**，不得通过关闭受保护音频策略来绕过。下一步先取得 AudioDG/Audio ETW 的具体激活失败原因并准备有效 PETrust 签名包；只有看到本产品回调和测量序号增长后，才测数字 `+6 dB`、内置麦克风相对电平和 Equalizer APO 共存。完整卸载仍待后续，`.14` 与 Win11 实机验收暂缓。详细证据见 C2-71、C2-72、C2-73。
 
 **2026-11-25 历史观察（当前状态见 C2-9）。** 当天 `.100` WASAPI 只读枚举共 18 个 Render 端点，唯一 `ACTIVE` 端点为默认 Realtek；NVIDIA 目标 `{61E5A091-0D73-4344-A6D0-C2B3EDAF485A}` 为 `NOTPRESENT`。15:40 后置设备基线确认 Realtek P17 `{A89D1151-AD5E-4B47-B21C-34B1FE5AF14D}` 仍为活动默认输出，旧 R6 CLSID `{743DBBC0-7F11-4AC0-9D8E-77841AC10A01}` 已从 Composite EFX 链清除；当时预检报 `EFFECT_CHAIN_UNVERIFIED`，因为 Equalizer APO 的 legacy EFX 与 Realtek OEM Composite EFX 同时存在，处理顺序尚未验证。仅恢复了 Composite 值到同一 HDAUDIO 父设备保存的 OEM 基线 `{A29EB043-6CE2-4ee2-B38C-F58719E0D88F}`；Equalizer APO 的 `{EC1CC9CE-…}` EFX、`{EACD2258-…}` PreMix 和其它 FxProperties 均保留。该端点随后因父设备重枚举换为 C2-9 记录的新 GUID；当天独立后置基线 `build-vs-verify/local-100-baseline-20261125-r2-post-cleanup.json` SHA-256 `8D7E1CCF791C75A767D0BE1F345ECFE0E439E442C1704D6088BBFD35D44FD547`，清理材料见 `build-vs-verify/local100-realtek-r6-cleanup-20261125/`。
 
@@ -1563,3 +1563,13 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 **下一步可执行顺序。** 1) 在不改设备配置的前提下，修正并保留一次可复查的 `Microsoft-Windows-Audio` 与产品 provider 同步 ETW，要求采集器配置/ETL 存在且 `Events Lost=0`；若得到 CoCreate/格式协商/`LockForProcess` HRESULT，按第一个失败点修复。2) 从微软发行渠道取得能满足 `PETrust` 声明的包（发行身份与 HLK/WHCP 提交资格仍待解决），在 `.100` 默认受保护音频策略下验证 DLL 激活、初始化、映射、回调计数和测量序号；此项之前不执行设备链写入。3) 只有满足上述运行门槛后，用同一 Realtek 端点和会话做数字增益及停止回退，再使用内置麦克风测相对 dBFS。4) 最后按明确唯一事务恢复端点链和产品包，保留 Equalizer APO 并验收实际播放。`.14` 暂不测试。
 
 **本轮状态复核。** 低幅测试音已结束，GUI 已停止且报告原始音量恢复；APO 仍安装并在 FxProperties 中引用，实际增益未通过。未做声压测量、驱动包卸载、证书清理或生产签名测试。C2-71 的 Debug/Release 构建、CTest 22/22 和 CLI `self-test` 结果仍适用于其代码改动；本节为现场诊断与文档更新，没有新源码改动。
+
+#### C2-73 用户点击父事务确认后的截图与事务编号核对（2026-12-05）
+
+**截图结果。** 用户提供的两张截图显示确认恢复父事务 `{C0F385CB-FEB4-47BD-80D4-278E04FE1A89}` 后，管理器停止并报告“端点效果链事务与父设备 provisioning 事务身份不匹配”。这与 C2-71 中通过新版管理器续跑的父事务 `{C0F385CB-DEB8-430B-96BD-65AE5A7C733B}` 不是同一 GUID；后者的成功回执不能证明截图中的事务已解决，也不能证明前者可安全继续。
+
+**版本与根因边界。** 当前源码在身份不匹配时会列出具体字段名；身份匹配但阶段不允许安装续跑时会报告实际日志阶段。截图中的泛化文案与当前源码路径不一致，提示需要核验该次操作实际启动的管理器路径与 SHA-256，但截图本身不足以证明运行了哪个二进制。本轮本地 Release 诊断所用管理器 SHA-256 为 `F21490EDA8F7588C2BFBC8D90105DD955D5BA3995FA20FC0DC5431292DFAB245`，仅作为比对基准，不代表截图窗口实际运行的文件。不能据此把另一 GUID 的子日志改绑或执行恢复写入。
+
+**当前只读报告。** 本轮用 `build-vs-verify\Release\meeting_apo_runtime_diagnostic.exe` 导出 `D:\TEMP\MNA-APO-runtime-final-20261205.json`，生成时间 `2026-12-05T08:04:45Z`。报告确认当前默认控制台端点与 GUI 设置目标均为 Realtek `{FB469886-06C9-4FAD-9ED0-3C454E8DDA30}`；没有活动测试音和 AudioDG 进程，控制映射仍以 Win32 error 2 不存在。当前进程无权枚举受保护事务目录，错误为 Win32 5，因此这份报告没有读取截图父事务或其端点子日志；它也不是该父事务的恢复结果。此次只读诊断没有改变设备、FxProperties、驱动包或证书。
+
+**下一步门槛。** 先用提升权限的只读诊断读取并逐字段核对截图 GUID 对应的父日志、端点子日志、阶段、组件包哈希与操作当前值；同时核验实际管理器 SHA-256。若证据确认安全对账条件满足，才可使用当前已修复版本走对应事务入口；若父/子身份、阶段或当前值仍有一项不匹配，保持停机并报告具体差异。完成该核对前不重试这个旧父 GUID，也不扩展到其它端点。当前分支的工作流冲突对账代码与测试已提交并推送；产品 AudioDG 加载、实际 `+6 dB`、麦克风相对测量和完整卸载仍未验收。
