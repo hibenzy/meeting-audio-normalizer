@@ -59,7 +59,7 @@ foreach ($profile in @(
     Assert-Contains $profile.Text ("(?m)^Class\s*=\s*$($profile.Class)\s*$") "$($profile.Name) APO INF has the wrong class."
     Assert-Contains $profile.Text ("NTamd64\.10\.0\.\.\.$($profile.Minimum)") "$($profile.Name) APO INF has the wrong OS floor."
     Assert-Contains $profile.Text ([regex]::Escape("SWC\$expectedComponentId")) "$($profile.Name) APO INF has a different component ID."
-    Assert-Contains $profile.Text '(?m)^DriverVer\s*=\s*\d{1,2}/\d{1,2}/\d{4},1\.0\.2\.0\s*$' "$($profile.Name) APO INF must use the current component package version."
+    Assert-Contains $profile.Text '(?m)^DriverVer\s*=\s*\d{1,2}/\d{1,2}/\d{4},1\.0\.2\.1\s*$' "$($profile.Name) APO INF must use the current component package version."
     Assert-Contains $profile.Text ([regex]::Escape($expectedClsid)) "$($profile.Name) APO INF has a different COM CLSID."
     Assert-Contains $profile.Text ([regex]::Escape($expectedApoInterface)) "$($profile.Name) APO INF has a different primary APO interface."
     Assert-Contains $profile.Text '(?m)^HKR,Classes\\CLSID\\%SYSTEM_GAIN_APO_CLSID%\\InProcServer32,,0x00020000,%13%\\MeetingAudioNormalizerSystemGainAPO\.dll\s*$' "$($profile.Name) registration must use a package-local DLL and device-relative HKR key."

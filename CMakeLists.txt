@@ -163,6 +163,28 @@ if(MSVC)
     target_compile_options(meeting_audio_system_gain PRIVATE /W4 /permissive- /EHsc /utf-8)
 endif()
 
+add_library(meeting_audio_system_gain_apo_runtime STATIC
+    src/audio/system_gain_control.cpp
+    src/audio/system_gain_meter.cpp
+    src/audio/system_gain_stage.cpp
+)
+
+target_include_directories(meeting_audio_system_gain_apo_runtime PRIVATE include)
+target_compile_definitions(meeting_audio_system_gain_apo_runtime PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+)
+target_link_libraries(meeting_audio_system_gain_apo_runtime PRIVATE advapi32)
+
+if(MSVC)
+    target_compile_options(meeting_audio_system_gain_apo_runtime PRIVATE
+        /W4 /permissive- /EHsc /utf-8)
+    set_property(TARGET meeting_audio_system_gain_apo_runtime PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+endif()
+
 add_library(meeting_audio_system_apo SHARED
     src/apo/system_gain_apo.cpp
     src/apo/system_gain_apo.def
@@ -179,10 +201,12 @@ target_compile_definitions(meeting_audio_system_apo PRIVATE
 
 if(MSVC)
     target_compile_options(meeting_audio_system_apo PRIVATE /W4 /permissive- /EHsc)
+    set_property(TARGET meeting_audio_system_apo PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 endif()
 
 target_link_libraries(meeting_audio_system_apo PRIVATE
-    meeting_audio_system_gain
+    meeting_audio_system_gain_apo_runtime
     ole32
     uuid
 )

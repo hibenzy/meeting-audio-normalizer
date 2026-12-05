@@ -1577,3 +1577,17 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 **续跑后只读复核。** `D:\TEMP\MNA-APO-runtime-admin-after-resume-20261205.json`（`2026-12-05T08:24:23Z`）与操作前快照比较：Composite EFX `,15` 类型及 236 字节内容完全相同；产品 `,7` 仍不存在；子日志 revision 仍为 3、阶段仍为 `AppliedPendingValidation`；父日志仍为 `ComponentReady`。确认此次续跑没有改写端点效果链或事务日志。四个同端点子日志均为 `AppliedPendingValidation`，因此按端点自动选择恢复目标仍不唯一；精确父 GUID 续跑能定位其中一个事务。
 
 **下一步。** 继续 C2-72 的运行时诊断，取得 AudioDG 加载/产品 APO 初始化 HRESULT；必要时推进满足 PETrust 的签名包。只有映射、回调和测量序号增长后，才验收实际 `+6 dB`、内置麦克风相对 dBFS、Equalizer APO 共存，再按明确唯一事务做完整卸载。当前未对设备、FxProperties、驱动包或证书执行写入，`.14` 仍暂缓。
+
+#### C2-74 `.100` APO 动态 UCRT 候选与 PETrust 签名门槛（2026-12-05）
+
+**本轮修复。** Windows 10 APO DLL 及其私有增益支持代码现在使用动态 UCRT（Release `/MD`、Debug `/MDd`）。为避免改动桌面程序运行库，将 APO 支持代码放入独立静态目标 `meeting_audio_system_gain_apo_runtime`；GUI、CLI 和安装管理器仍沿用项目原有静态运行库。APO 仍关闭内嵌 manifest。这个调整针对微软 Windows 10 APO 开发指引中的运行库要求，但尚未由目标 AudioDG 的成功加载证明为本机未加载根因。[微软 APO 实现指引](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/implementing-audio-processing-objects)
+
+包版本升至 `1.0.2.1`，同步更新 Win10/Win11 INF、包生成器、源 INF 校验器和 manifest 校验器。首次生成被 `verify_apo_component_package.ps1` 中遗漏的旧版本断言拦截；同步该断言后重建成功，没有产生设备操作。候选目录为 `D:\TEMP\MNA-APO-candidate-1.0.2.1-20261205`。Win10/Win11 两个包的 InfVerif 均报告 INF valid；Inf2Cat signability 均为 Errors None、Warnings None；两个 manifest 完整性校验通过。Win10 APO DLL SHA-256 为 `E7DAEE0353EC62270314E31CA77CF75C517FF6E9494DE64A9137A39AE7F41EC7`。这两套仍是 **UnsignedCandidate**；静态 Win11 包结果不代表 Win11 实机兼容或运行通过。
+
+**自动化验证。** Visual Studio 18 2026 x64 Debug、Release 全量构建成功；Debug 与 Release CTest 各 **22/22**；Release CLI `self-test` 通过；Win10/Win11 包 manifest 校验及 `git diff --check` 通过。APO DLL 链接现依赖动态 UCRT，但 DLL/管理器当前构建本身未签名，候选包也未安装。
+
+**签名门槛核实。** 本机旧 `CN=Meeting Audio Normalizer APO Local Test` 证书只在 Root/TrustedPublisher 中留下公开证书副本，`CurrentUser\My` 和 `LocalMachine\My` 没有对应私钥。新 Release 管理器与 APO DLL 的 Authenticode 状态都是 `NotSigned`，所以管理器的同签名者预检会拒绝该候选。更关键的是 Win10 INF 请求 `SignatureAttributes.PETrust` / `PETrust=true`；微软说明此附加属性只有包含对应 HCK/HLK 特性且通过测试后才会签发。新建自签证书只能供本机 TEST_ONLY 文件身份检查，不能满足受保护 AudioDG 所需的 PETrust；因此本轮没有生成自签证书、修改信任存储、安装或重应用设备包，也没有降低受保护音频策略。[微软 PETrust INF 属性](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/inf-signatureattributes-section)
+
+**当前设备验收状态。** 本轮仅构建软件与静态包，没有访问或写入 `.100` 的端点效果链、驱动包、证书或 AudioDG 配置；不把上一节日志续跑回执当作 APO 激活。C2-73 的现场快照仍表明产品 CLSID 位于 Realtek Composite EFX，但 AudioDG 控制映射、产品初始化/回调及实际增益未证实。Equalizer APO 共存、`+6 dB` 数字增益、内置麦克风相对 dBFS、完整卸载恢复与生产签名均未验收。
+
+**下一步执行顺序。** 1) 取得可提交 WHCP/HLK 包的 Partner Center 发行身份与 EV 证书，并准备包含 PETrust 所需测试项的签名流程；仅有本机自签或一般 Authenticode CAT 不够。2) 使用该流程返回的正式 PETrust 包，按包清单、INF/CAT/DLL 哈希、签名身份与目标 Windows build 做只读验证；同时确保管理器与 DLL 的应用签名策略满足其同签名者预检。3) 由提升权限会话对 `.100` 当前明确唯一目标和事务基线做只读核对后，才安装/重应用一次 Win10 包；不得重放身份不明或多事务自动选择。4) 在默认受保护音频策略下取得产品 DLL 加载、APO 初始化/`LockForProcess`、共享映射及回调递增证据，再测会话到顶后的数字增益、停止回退、Equalizer APO 共存和三轮内置麦克风相对 dBFS。5) 依据唯一安装事务恢复接口/端点写前状态、清理产品包与测试证书并做实际播放验收。此后才能评估 `.14`；本轮未测试 `.14` 或 Win11 实机。

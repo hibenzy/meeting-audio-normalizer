@@ -32,7 +32,7 @@ if (-not $expectedProfiles.ContainsKey([string]$manifest.Profile)) {
 $profile = $expectedProfiles[[string]$manifest.Profile]
 if ($manifest.MinimumWindowsBuild -ne $profile.MinimumWindowsBuild -or
     $manifest.ComponentClass -ne $profile.ComponentClass -or
-    $manifest.DriverVersion -ne '1.0.2.0' -or
+    $manifest.DriverVersion -ne '1.0.2.1' -or
     $manifest.ComponentHardwareId -ne 'SWC\VEN_MAN&CID_SYSTEM_GAIN_APO' -or
     $manifest.ApoClsid -ne '{5942E524-E2ED-4EAB-A5B7-9B2587240838}') {
     throw 'The package profile metadata does not match the supported source profile.'
