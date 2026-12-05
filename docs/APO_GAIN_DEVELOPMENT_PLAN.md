@@ -1566,10 +1566,14 @@ PnP 查询将产品 SoftwareComponent `SWD\DRIVERENUM\{58CA9A72-4A5A-4A5A-AF0E-4
 
 #### C2-73 用户点击父事务确认后的截图与事务编号核对（2026-12-05）
 
-**截图结果。** 用户提供的两张截图显示确认恢复父事务 `{C0F385CB-FEB4-47BD-80D4-278E04FE1A89}` 后，管理器停止并报告“端点效果链事务与父设备 provisioning 事务身份不匹配”。这与 C2-71 中通过新版管理器续跑的父事务 `{C0F385CB-DEB8-430B-96BD-65AE5A7C733B}` 不是同一 GUID；后者的成功回执不能证明截图中的事务已解决，也不能证明前者可安全继续。
+**截图和日志父子关系。** 用户截图中的父事务是 `{C0F385CB-FEB4-47BD-80D4-278E04FE1A89}`。提升权限报告确认其父 PnP 日志阶段为 `ComponentReady`，对应子日志 `{FDC6B2CF-388D-45F2-A125-D60B23883B32}` 的 `relatedTransactionId` 正是该父 GUID；端点 GUID `{FB469886-06C9-4FAD-9ED0-3C454E8DDA30}`、Realtek 父设备实例、组件实例、INF 名称及版本 `1.0.2.0` 匹配。C2-71 将子日志 FDC 记在父 `{C0F385CB-DEB8-430B-96BD-65AE5A7C733B}` 下，与当前持久化父子关系冲突。缺少旧回执，无法确定是当时命令 GUID 还是报告关联抄录错误；保留这项历史记录不一致，不推定其原因。
 
 **版本与根因边界。** 当前源码在身份不匹配时会列出具体字段名；身份匹配但阶段不允许安装续跑时会报告实际日志阶段。截图中的泛化文案与当前源码路径不一致，提示需要核验该次操作实际启动的管理器路径与 SHA-256，但截图本身不足以证明运行了哪个二进制。本轮本地 Release 诊断所用管理器 SHA-256 为 `F21490EDA8F7588C2BFBC8D90105DD955D5BA3995FA20FC0DC5431292DFAB245`，仅作为比对基准，不代表截图窗口实际运行的文件。不能据此把另一 GUID 的子日志改绑或执行恢复写入。
 
-**当前只读报告。** 本轮用 `build-vs-verify\Release\meeting_apo_runtime_diagnostic.exe` 导出 `D:\TEMP\MNA-APO-runtime-final-20261205.json`，生成时间 `2026-12-05T08:04:45Z`。报告确认当前默认控制台端点与 GUI 设置目标均为 Realtek `{FB469886-06C9-4FAD-9ED0-3C454E8DDA30}`；没有活动测试音和 AudioDG 进程，控制映射仍以 Win32 error 2 不存在。当前进程无权枚举受保护事务目录，错误为 Win32 5，因此这份报告没有读取截图父事务或其端点子日志；它也不是该父事务的恢复结果。此次只读诊断没有改变设备、FxProperties、驱动包或证书。
+**普通权限只读报告。** `build-vs-verify\Release\meeting_apo_runtime_diagnostic.exe` 导出的 `D:\TEMP\MNA-APO-runtime-final-20261205.json`（`2026-12-05T08:04:45Z`）确认 Realtek 是默认端点、没有活动测试音，映射以 Win32 error 2 不存在；普通权限枚举受保护事务目录返回 Win32 5。随后使用提升权限生成 `D:\TEMP\MNA-APO-runtime-admin-final-20261205.json`（`2026-12-05T08:19:00Z`），成功读取父/子日志和四份同端点已完成日志。
 
-**下一步门槛。** 先用提升权限的只读诊断读取并逐字段核对截图 GUID 对应的父日志、端点子日志、阶段、组件包哈希与操作当前值；同时核验实际管理器 SHA-256。若证据确认安全对账条件满足，才可使用当前已修复版本走对应事务入口；若父/子身份、阶段或当前值仍有一项不匹配，保持停机并报告具体差异。完成该核对前不重试这个旧父 GUID，也不扩展到其它端点。当前分支的工作流冲突对账代码与测试已提交并推送；产品 AudioDG 加载、实际 `+6 dB`、麦克风相对测量和完整卸载仍未验收。
+**精确父事务续跑与回执。** 使用 Release 管理器 SHA-256 `F21490EDA8F7588C2BFBC8D90105DD955D5BA3995FA20FC0DC5431292DFAB245`，对截图中的精确 GUID 执行 `--resume {C0F385CB-FEB4-47BD-80D4-278E04FE1A89} --confirm-resume`。通过受保护结果回执取得退出码 `6`，原文为“安装日志已完成；APO 仍待 AudioDG 加载、回调与实际增益验证。”当前管理器没有复现身份不匹配。
+
+**续跑后只读复核。** `D:\TEMP\MNA-APO-runtime-admin-after-resume-20261205.json`（`2026-12-05T08:24:23Z`）与操作前快照比较：Composite EFX `,15` 类型及 236 字节内容完全相同；产品 `,7` 仍不存在；子日志 revision 仍为 3、阶段仍为 `AppliedPendingValidation`；父日志仍为 `ComponentReady`。确认此次续跑没有改写端点效果链或事务日志。四个同端点子日志均为 `AppliedPendingValidation`，因此按端点自动选择恢复目标仍不唯一；精确父 GUID 续跑能定位其中一个事务。
+
+**下一步。** 继续 C2-72 的运行时诊断，取得 AudioDG 加载/产品 APO 初始化 HRESULT；必要时推进满足 PETrust 的签名包。只有映射、回调和测量序号增长后，才验收实际 `+6 dB`、内置麦克风相对 dBFS、Equalizer APO 共存，再按明确唯一事务做完整卸载。当前未对设备、FxProperties、驱动包或证书执行写入，`.14` 仍暂缓。
