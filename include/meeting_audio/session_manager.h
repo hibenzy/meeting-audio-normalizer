@@ -20,7 +20,9 @@ struct AudioSessionInfo {
     std::wstring processPath;
     AudioSessionState state = AudioSessionStateInactive;
     float volumeScalar = 0.0f;
+    float peakScalar = 0.0f;
     bool muted = false;
+    bool hasPeakMeter = false;
 };
 
 class SessionManager {

@@ -12,6 +12,9 @@
 !/dist/MeetingAudioNormalizer-v0.4.3-x64.zip
 !/dist/MeetingAudioNormalizer-v0.4.4-x64/
 !/dist/MeetingAudioNormalizer-v0.4.4-x64.zip
+!/dist/MeetingAudioNormalizer-v1.0.1-windows-x64/
+!/dist/MeetingAudioNormalizer-v1.0.1-windows-x64.zip
+!/dist/MeetingAudioNormalizer-v1.0.1-windows-x64.zip.sha256
 
 # User-specific runtime settings stay local; the package contains its own
 # clean default settings file.

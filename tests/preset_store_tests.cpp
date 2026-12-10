@@ -18,6 +18,13 @@
 #endif
 
 int main() {
+    const meeting_audio::Preset defaults;
+    assert(std::abs(defaults.correctionSpeedDbPerSecond - 3.0f) < 0.001f);
+    assert(defaults.controlIntervalMs == 500);
+    assert(defaults.voiceBand.enabled);
+    assert(defaults.voiceBand.lowHz == 150);
+    assert(defaults.voiceBand.highHz == 4000);
+
     wchar_t tempDirectory[MAX_PATH]{};
     assert(GetTempPathW(static_cast<DWORD>(std::size(tempDirectory)), tempDirectory) != 0);
     const auto path = std::filesystem::path(tempDirectory) / L"meeting_audio_normalizer_preset_test.manpreset";
@@ -79,15 +86,32 @@ int main() {
     }
     meeting_audio::Preset legacyPreset;
     assert(meeting_audio::LoadPreset(path.c_str(), &legacyPreset, &error));
-    assert(std::abs(legacyPreset.correctionSpeedDbPerSecond - 9.0f) < 0.001f);
+    assert(std::abs(legacyPreset.correctionSpeedDbPerSecond - 3.0f) < 0.001f);
     assert(std::abs(legacyPreset.maxCorrectionMagnitudeDb - 36.0f) < 0.001f);
-    assert(legacyPreset.controlIntervalMs == 200);
+    assert(legacyPreset.controlIntervalMs == 500);
     assert(std::abs(legacyPreset.silenceGateDbfs - (-72.0f)) < 0.001f);
     assert(legacyPreset.uiScalePercent == 100);
-    assert(!legacyPreset.voiceBand.enabled);
-    assert(legacyPreset.voiceBand.lowHz == 1000);
+    assert(legacyPreset.voiceBand.enabled);
+    assert(legacyPreset.voiceBand.lowHz == 150);
     assert(legacyPreset.voiceBand.highHz == 4000);
     assert(!legacyPreset.hasWindowPlacement);
+
+    {
+        std::ofstream oldRelease(path, std::ios::trunc);
+        oldRelease << "version=9\n"
+                   << "correction_speed_db_per_second=9\n"
+                   << "control_interval_ms=200\n"
+                   << "voice_band_enabled=0\n"
+                   << "voice_band_low_hz=1000\n"
+                   << "voice_band_high_hz=4000\n";
+    }
+    meeting_audio::Preset oldReleasePreset;
+    assert(meeting_audio::LoadPreset(path.c_str(), &oldReleasePreset, &error));
+    assert(std::abs(oldReleasePreset.correctionSpeedDbPerSecond - 9.0f) < 0.001f);
+    assert(oldReleasePreset.controlIntervalMs == 200);
+    assert(!oldReleasePreset.voiceBand.enabled);
+    assert(oldReleasePreset.voiceBand.lowHz == 1000);
+    assert(oldReleasePreset.voiceBand.highHz == 4000);
 
     {
         std::ofstream invalid(path, std::ios::trunc);

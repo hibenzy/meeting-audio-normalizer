@@ -15,10 +15,10 @@ struct Preset {
     float silenceGateDbfs = -72.0f;
     TargetMetric targetMetric = TargetMetric::RmsDbfs;
     int uiScalePercent = 100;
-    float correctionSpeedDbPerSecond = 9.0f;
+    float correctionSpeedDbPerSecond = 3.0f;
     float maxCorrectionMagnitudeDb = 36.0f;
-    int controlIntervalMs = 200;
-    VoiceBandSettings voiceBand;
+    int controlIntervalMs = 500;
+    VoiceBandSettings voiceBand{true, 150, 4000};
     std::wstring processPath;
     int windowX = 0;
     int windowY = 0;

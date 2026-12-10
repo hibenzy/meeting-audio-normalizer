@@ -18,6 +18,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <format>
@@ -50,6 +51,9 @@ constexpr int kExpandedWindowHeight = 1020;
 constexpr int kCompactWindowHeight = 680;
 constexpr int kWindowMargin = 20;
 constexpr int kValueLabelWidth = 65;
+constexpr float kAudibleSessionPeakThreshold = 0.001f;
+constexpr auto kAudioEvidenceWindow = std::chrono::milliseconds(1500);
+constexpr auto kAudioEvidenceSampleInterval = std::chrono::milliseconds(400);
 constexpr int kVisualizationLeft = 20;
 constexpr int kVisualizationRight = 760;
 constexpr UINT ID_REFRESH = 1001;
@@ -101,18 +105,23 @@ struct Target {
     std::wstring label;
     std::size_t sessionCount = 0;
     std::size_t activeSessionCount = 0;
+    float peakScalar = 0.0f;
     float volumePercent = 0.0f;
+    bool peakMeterAvailable = false;
+    bool recentlyAudible = false;
     bool hasActiveVolume = false;
+    std::deque<std::pair<std::chrono::steady_clock::time_point, bool>>
+        recentAudioSamples;
 };
 
 struct RuntimeNormalizationSettings {
     TargetMetric targetMetric = TargetMetric::RmsDbfs;
     float targetLevel = -20.0f;
     float silenceGateDbfs = -72.0f;
-    float correctionSpeedDbPerSecond = 9.0f;
+    float correctionSpeedDbPerSecond = 3.0f;
     float maxCorrectionMagnitudeDb = 36.0f;
-    int controlIntervalMs = 200;
-    VoiceBandSettings voiceBand;
+    int controlIntervalMs = 500;
+    VoiceBandSettings voiceBand{true, 150, 4000};
 };
 
 struct UiSnapshot {
@@ -330,7 +339,7 @@ private:
     HFONT compactFont_ = nullptr;
     UINT dpi_ = USER_DEFAULT_SCREEN_DPI;
     int uiScalePercent_ = 100;
-    VoiceBandSettings voiceBandSettings_{};
+    VoiceBandSettings voiceBandSettings_{true, 150, 4000};
     TargetMetric activeTargetMetric_ = TargetMetric::RmsDbfs;
     int rmsTargetSliderPosition_ = -200;
     int lufsTargetSliderPosition_ = -180;
@@ -339,6 +348,7 @@ private:
     bool diagnosticsVisible_ = false;
     bool startHidden_ = false;
     std::wstring preferredProcessPath_;
+    bool targetSelectionManual_ = false;
     int visualizationLeft_ = kVisualizationLeft;
     int visualizationRight_ = kVisualizationRight;
     int visualizationTop_ = 350;
@@ -388,8 +398,8 @@ std::filesystem::path QuickGuideFilePath() {
 }
 
 std::wstring DefaultQuickGuideText() {
-    return L"在应用工作状态下（有声音时），将系统音量调整合适。\r\n"
-           L"依次点“刷新”、“检测3秒并设置目标”、“开始均衡”。\r\n"
+    return L"在应用工作状态下，将系统音量调整合适。\r\n"
+           L"依次选择有声音的会议应用、检测3秒并设置目标、开始均衡。\r\n"
            L"之后也可以更改“目标控制音量”调整。\r\n"
            L"停止均衡后，可以重新执行上述操作。";
 }
@@ -712,14 +722,14 @@ void GuiApp::CreateControls() {
     sessionVolumeValueLabel_ = label(L"50%", 710, 192, 65, 22);
 
     correctionSpeedNameLabel_ = label(L"调整速度", 20, 230, 110, 22);
-    correctionSpeedSlider_ = slider(ID_CORRECTION_SPEED, 5, 200, 90, 140, 222, 560);
-    correctionSpeedValueLabel_ = label(L"9.0 dB/s", 710, 230, 65, 22);
+    correctionSpeedSlider_ = slider(ID_CORRECTION_SPEED, 5, 200, 30, 140, 222, 560);
+    correctionSpeedValueLabel_ = label(L"3.0 dB/s", 710, 230, 65, 22);
     maxCorrectionNameLabel_ = label(L"最大调整量", 20, 268, 110, 22);
     maxCorrectionSlider_ = slider(ID_MAX_CORRECTION, 1, 36, 36, 140, 260, 560);
     maxCorrectionValueLabel_ = label(L"±36 dB", 710, 268, 65, 22);
     controlIntervalNameLabel_ = label(L"检测间隔", 20, 306, 110, 22);
-    controlIntervalSlider_ = slider(ID_CONTROL_INTERVAL, 50, 500, 200, 140, 298, 560);
-    controlIntervalValueLabel_ = label(L"200 ms", 710, 306, 65, 22);
+    controlIntervalSlider_ = slider(ID_CONTROL_INTERVAL, 50, 500, 500, 140, 298, 560);
+    controlIntervalValueLabel_ = label(L"500 ms", 710, 306, 65, 22);
     explanationLabel1_ = label(L"RMS dBFS 反应快；Momentary LUFS 更接近听感，约需 400 ms。目标控制音量是要达到的音量标准。", 20, 342, 740, 22);
     explanationLabel2_ = label(L"系统音量影响所有程序；目标会话音量只设置选定程序及其子进程，并作为均衡基线。", 20, 364, 740, 22);
     explanationLabel3_ = label(L"调整速度 = 每秒最大 dB 变化；最大调整量 = 相对基线的累计上下限。", 20, 386, 740, 22);
@@ -1110,6 +1120,16 @@ void GuiApp::RefreshTargets(bool announce) {
         return;
     }
     const auto previousTargets = targets_;
+    DWORD previousSelectedProcessId = 0;
+    std::wstring previousSelectedProcessPath;
+    const int previousSelectedIndex = static_cast<int>(
+        SendMessageW(sessionCombo_, CB_GETCURSEL, 0, 0));
+    if (previousSelectedIndex >= 0 &&
+        previousSelectedIndex < static_cast<int>(previousTargets.size())) {
+        previousSelectedProcessId = previousTargets[previousSelectedIndex].processId;
+        previousSelectedProcessPath = previousTargets[previousSelectedIndex].processPath;
+    }
+    const auto sampleTime = std::chrono::steady_clock::now();
     SessionManager manager;
     std::wstring error;
     if (!manager.Refresh(&error)) {
@@ -1141,90 +1161,194 @@ void GuiApp::RefreshTargets(bool announce) {
         } else if (!found->hasActiveVolume) {
             found->volumePercent = session.volumeScalar * 100.0f;
         }
+        if (session.hasPeakMeter) {
+            found->peakMeterAvailable = true;
+            if (!session.muted && session.volumeScalar > 0.0f) {
+                found->peakScalar = std::max(found->peakScalar, session.peakScalar);
+            }
+        }
     }
+
+    for (auto& target : targets_) {
+        const auto previous = std::find_if(
+            previousTargets.begin(), previousTargets.end(), [&](const Target& candidate) {
+                return candidate.processId == target.processId &&
+                    SamePath(candidate.processPath, target.processPath);
+            });
+        if (previous != previousTargets.end()) {
+            target.recentAudioSamples = previous->recentAudioSamples;
+        }
+
+        if (target.recentAudioSamples.empty() ||
+            sampleTime - target.recentAudioSamples.back().first >=
+                kAudioEvidenceSampleInterval) {
+            const bool audible = target.peakMeterAvailable &&
+                target.peakScalar >= kAudibleSessionPeakThreshold;
+            target.recentAudioSamples.emplace_back(sampleTime, audible);
+        }
+        while (!target.recentAudioSamples.empty() &&
+            sampleTime - target.recentAudioSamples.front().first > kAudioEvidenceWindow) {
+            target.recentAudioSamples.pop_front();
+        }
+        const auto audibleSampleCount = std::count_if(
+            target.recentAudioSamples.begin(), target.recentAudioSamples.end(),
+            [](const auto& sample) { return sample.second; });
+        target.recentlyAudible = audibleSampleCount >= 2;
+    }
+
     std::unordered_map<std::wstring, int> displayNameCounts;
     for (const auto& target : targets_) {
         ++displayNameCounts[target.displayName];
     }
     for (auto& target : targets_) {
         const bool ambiguous = displayNameCounts[target.displayName] > 1;
+        const wchar_t* activity = L"非活动";
+        if (target.recentlyAudible) {
+            activity = L"近期有声音";
+        } else if (target.activeSessionCount > 0) {
+            activity = L"活动，待确认声音";
+        }
         target.label = ambiguous
-            ? std::format(L"{} · PID {} · {}会话 · 会话数:{} · 音量:{:.1f}%",
+            ? std::format(L"{} · PID {} · {} · 会话数:{} · 音量:{:.1f}%",
                 target.displayName,
                 target.processId,
-                target.activeSessionCount > 0 ? L"活动" : L"非活动",
+                activity,
                 target.sessionCount,
                 target.volumePercent)
-            : std::format(L"{} · {}会话 · 会话数:{} · 音量:{:.1f}%",
+            : std::format(L"{} · {} · 会话数:{} · 音量:{:.1f}%",
                 target.displayName,
-                target.activeSessionCount > 0 ? L"活动" : L"非活动",
+                activity,
                 target.sessionCount,
                 target.volumePercent);
     }
-    const auto sameTarget = [](const Target& left, const Target& right) {
-        return left.processId == right.processId &&
-            SamePath(left.processPath, right.processPath) &&
-            left.sessionCount == right.sessionCount &&
-            left.activeSessionCount == right.activeSessionCount;
-    };
-    const bool targetSetChanged = previousTargets.size() != targets_.size() ||
-        std::any_of(previousTargets.begin(), previousTargets.end(), [&](const Target& previous) {
-            const auto current = std::find_if(targets_.begin(), targets_.end(),
-                [&](const Target& candidate) { return candidate.processId == previous.processId; });
-            return current == targets_.end() || !sameTarget(previous, *current);
-        });
-    if (!announce && !targetSetChanged) {
-        return;
-    }
+
     std::sort(targets_.begin(), targets_.end(), [](const Target& left, const Target& right) {
         const bool leftMeeting = LooksLikeMeetingApp(left.processPath);
         const bool rightMeeting = LooksLikeMeetingApp(right.processPath);
         if (leftMeeting != rightMeeting) {
             return leftMeeting > rightMeeting;
         }
+        if (left.recentlyAudible != right.recentlyAudible) {
+            return left.recentlyAudible > right.recentlyAudible;
+        }
         if (left.activeSessionCount != right.activeSessionCount) {
             return left.activeSessionCount > right.activeSessionCount;
         }
         return left.label < right.label;
     });
+
+    const auto sameTarget = [](const Target& left, const Target& right) {
+        return left.processId == right.processId &&
+            SamePath(left.processPath, right.processPath) &&
+            left.sessionCount == right.sessionCount &&
+            left.activeSessionCount == right.activeSessionCount &&
+            left.peakMeterAvailable == right.peakMeterAvailable &&
+            left.recentlyAudible == right.recentlyAudible &&
+            left.label == right.label;
+    };
+    const bool targetListChanged = previousTargets.size() != targets_.size() ||
+        std::any_of(previousTargets.begin(), previousTargets.end(), [&](const Target& previous) {
+            const auto current = std::find_if(targets_.begin(), targets_.end(),
+                [&](const Target& candidate) { return candidate.processId == previous.processId; });
+            return current == targets_.end() || !sameTarget(previous, *current);
+        });
+    if (!announce && !targetListChanged) {
+        return;
+    }
+
     SendMessageW(sessionCombo_, CB_RESETCONTENT, 0, 0);
     for (const auto& target : targets_) {
         SendMessageW(sessionCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(target.label.c_str()));
     }
+
+    const auto previousSelection = std::find_if(
+        targets_.begin(), targets_.end(), [&](const Target& target) {
+            return target.processId == previousSelectedProcessId &&
+                SamePath(target.processPath, previousSelectedProcessPath);
+        });
+    const bool keepManualSelection = targetSelectionManual_ &&
+        previousSelection != targets_.end();
+    const auto isExternalProcess = [](const Target& target) {
+        return target.processId != GetCurrentProcessId();
+    };
+    const auto findExternalTarget = [&](auto matches) {
+        return std::find_if(targets_.begin(), targets_.end(), [&](const Target& target) {
+            return isExternalProcess(target) && matches(target);
+        });
+    };
+    const auto preferredAudible = findExternalTarget([&](const Target& target) {
+        return target.recentlyAudible &&
+            SamePath(target.processPath, preferredProcessPath_);
+    });
+    const auto audibleMeeting = findExternalTarget([](const Target& target) {
+        return target.recentlyAudible && LooksLikeMeetingApp(target.processPath);
+    });
+    const auto audibleExternal = findExternalTarget([](const Target& target) {
+        return target.recentlyAudible;
+    });
+    const auto preferredExternal = findExternalTarget([&](const Target& target) {
+        return SamePath(target.processPath, preferredProcessPath_);
+    });
+    const auto activeMeeting = findExternalTarget([](const Target& target) {
+        return target.activeSessionCount > 0 && LooksLikeMeetingApp(target.processPath);
+    });
+    const auto activeExternal = findExternalTarget([](const Target& target) {
+        return target.activeSessionCount > 0;
+    });
+    const auto meetingExternal = findExternalTarget([](const Target& target) {
+        return LooksLikeMeetingApp(target.processPath);
+    });
+    const auto anyExternal = findExternalTarget([](const Target&) { return true; });
+
+    auto selected = targets_.end();
+    if (keepManualSelection) {
+        selected = previousSelection;
+    } else if (preferredAudible != targets_.end()) {
+        selected = preferredAudible;
+    } else if (audibleMeeting != targets_.end()) {
+        selected = audibleMeeting;
+    } else if (audibleExternal != targets_.end()) {
+        selected = audibleExternal;
+    } else if (preferredExternal != targets_.end()) {
+        selected = preferredExternal;
+    } else if (activeMeeting != targets_.end()) {
+        selected = activeMeeting;
+    } else if (activeExternal != targets_.end()) {
+        selected = activeExternal;
+    } else if (meetingExternal != targets_.end()) {
+        selected = meetingExternal;
+    } else {
+        selected = anyExternal;
+    }
+
     if (!targets_.empty()) {
-        const auto selectedPreferred = std::find_if(
-            targets_.begin(), targets_.end(), [&](const Target& target) {
-                return SamePath(target.processPath, preferredProcessPath_);
-            });
-        const auto selectedTarget = std::find_if(
-            targets_.begin(), targets_.end(), [](const Target& target) {
-                return target.activeSessionCount > 0 &&
-                    LooksLikeMeetingApp(target.processPath);
-            });
-        const auto selectedActive = std::find_if(
-            targets_.begin(), targets_.end(), [](const Target& target) {
-                return target.activeSessionCount > 0;
-            });
-        const auto selectedMeeting = std::find_if(
-            targets_.begin(), targets_.end(), [](const Target& target) {
-                return LooksLikeMeetingApp(target.processPath);
-            });
-        const auto selected = selectedPreferred != targets_.end() ? selectedPreferred :
-            selectedTarget != targets_.end() ? selectedTarget :
-            selectedActive != targets_.end() ? selectedActive :
-            selectedMeeting != targets_.end() ? selectedMeeting : targets_.begin();
-        const int selectedIndex = static_cast<int>(std::distance(targets_.begin(), selected));
-        SendMessageW(sessionCombo_, CB_SETCURSEL, selectedIndex, 0);
-        UpdateSelectedTargetInfo();
-        if (announce || targetSetChanged) {
-            SetStatus(std::format(
-            L"已自动选择 {}（PID {}）。播放正常声音后点击“检测3秒并设置目标”，检测平均值会自动写入目标控制音量。",
-            selected->displayName,
-            selected->processId));
+        if (selected != targets_.end()) {
+            const int selectedIndex = static_cast<int>(std::distance(targets_.begin(), selected));
+            SendMessageW(sessionCombo_, CB_SETCURSEL, selectedIndex, 0);
+            targetSelectionManual_ = keepManualSelection;
+            UpdateSelectedTargetInfo();
+            if (announce || targetListChanged) {
+                const std::wstring reason = keepManualSelection
+                    ? L"保留手动选择"
+                    : selected->recentlyAudible ? L"近期检测到声音" : L"声音待确认";
+                SetStatus(std::format(
+                    L"已选择 {}（PID {}），{}。播放会议声音后可点击“检测3秒并设置目标”确认。",
+                    selected->displayName,
+                    selected->processId,
+                    reason));
+            }
+        } else {
+            SendMessageW(sessionCombo_, CB_SETCURSEL, static_cast<WPARAM>(-1), 0);
+            targetSelectionManual_ = false;
+            UpdateSelectedTargetInfo();
+            if (announce || targetListChanged) {
+                SetStatus(L"当前只检测到均衡器自身的音频会话，请手动选择会议应用。其他应用出现会话后会自动检测。");
+            }
         }
     } else {
+        targetSelectionManual_ = false;
         SetWindowTextW(selectionInfoLabel_, L"");
-        if (announce || targetSetChanged) {
+        if (announce || targetListChanged) {
             SetStatus(L"暂未找到可控制的音频会话");
         }
     }
@@ -1236,13 +1360,18 @@ void GuiApp::UpdateSelectedTargetInfo() {
     }
     const int selected = static_cast<int>(SendMessageW(sessionCombo_, CB_GETCURSEL, 0, 0));
     if (selected < 0 || selected >= static_cast<int>(targets_.size())) {
-        SetWindowTextW(selectionInfoLabel_, L"请选择一个进程。两个 Zoom 进程可能分别负责界面和会议音频，请用“检测3秒并设置目标”确认。");
+        SetWindowTextW(selectionInfoLabel_, L"请选择会议声音所在的进程。目标进程及其子进程的音量都会纳入均衡。");
         return;
     }
     const auto& target = targets_[selected];
-    const auto activity = target.activeSessionCount > 0
-        ? L"当前有活动音频会话"
-        : L"当前没有活动音频会话";
+    const wchar_t* activity = L"当前没有活动音频会话";
+    if (target.recentlyAudible) {
+        activity = L"最近检测到声音";
+    } else if (target.activeSessionCount > 0) {
+        activity = target.peakMeterAvailable
+            ? L"会话运行中，声音待确认"
+            : L"会话运行中，峰值电平不可用";
+    }
     SetWindowTextW(selectionInfoLabel_, std::format(
         L"{}（PID {}）\n路径: {}；{}。请在会议播放声音或讲话时点击“检测3秒并设置目标”确认目标。",
         target.displayName,
@@ -1711,7 +1840,7 @@ bool GuiApp::LoadOrCreateSettings() {
         return true;
     }
 
-    settings.controlIntervalMs = 200;
+    settings.controlIntervalMs = 500;
     ApplySettingsToControls(settings);
     CaptureWindowPlacement(&settings);
     if (!meeting_audio::SavePreset(path.c_str(), settings, &error)) {
@@ -3122,6 +3251,7 @@ LRESULT GuiApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         case ID_SESSION:
             if (HIWORD(wParam) == CBN_SELCHANGE) {
+                targetSelectionManual_ = true;
                 UpdateSelectedTargetInfo();
             }
             break;
@@ -3129,7 +3259,7 @@ LRESULT GuiApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             if (HIWORD(wParam) == CBN_SELCHANGE) {
                 UpdateTargetMetricControls();
                 const int defaultInterval = ReadTargetMetric() == TargetMetric::MomentaryLufs
-                    ? 400 : 200;
+                    ? 400 : 500;
                 SendMessageW(controlIntervalSlider_, TBM_SETPOS, TRUE, defaultInterval);
                 UpdateSliderLabels();
                 ApplyRuntimeSliderChanges();

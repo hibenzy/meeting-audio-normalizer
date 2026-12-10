@@ -186,6 +186,10 @@ bool SessionManager::Refresh(std::wstring* errorMessage) {
             info.muted = muted != FALSE;
         }
 
+        Microsoft::WRL::ComPtr<IAudioMeterInformation> meter;
+        info.hasPeakMeter = SUCCEEDED(control.As(&meter)) &&
+            SUCCEEDED(meter->GetPeakValue(&info.peakScalar));
+
         sessions_.push_back(std::move(info));
     }
 
