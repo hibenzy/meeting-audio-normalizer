@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(MeetingAudioNormalizer VERSION 1.0.1 LANGUAGES CXX)
+project(MeetingAudioNormalizer VERSION 1.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -67,6 +67,7 @@ target_link_libraries(meeting_tone_source PRIVATE
 
 add_executable(meeting_normalizer_gui WIN32
     src/gui_main.cpp
+    src/update_service.cpp
     src/gui_resources.rc
     src/audio/feedback_controller.cpp
     src/audio/level_analyzer.cpp
@@ -99,6 +100,8 @@ target_link_libraries(meeting_normalizer_gui PRIVATE
     shell32
     comctl32
     comdlg32
+    winhttp
+    bcrypt
 )
 
 if(BUILD_TESTING)
@@ -126,6 +129,56 @@ if(BUILD_TESTING)
     )
 
     add_test(NAME level_analyzer_tests COMMAND level_analyzer_tests)
+
+    add_executable(audio_stats_accumulator_tests
+        tests/audio_stats_accumulator_tests.cpp
+        src/audio/level_analyzer.cpp
+    )
+
+    target_include_directories(audio_stats_accumulator_tests PRIVATE include src)
+
+    target_compile_definitions(audio_stats_accumulator_tests PRIVATE
+        UNICODE
+        _UNICODE
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+    )
+
+    if(MSVC)
+        target_compile_options(audio_stats_accumulator_tests PRIVATE /W4 /permissive- /EHsc)
+    endif()
+
+    target_link_libraries(audio_stats_accumulator_tests PRIVATE
+        ole32
+        uuid
+    )
+
+    add_test(NAME audio_stats_accumulator_tests COMMAND audio_stats_accumulator_tests)
+
+    add_executable(update_service_tests
+        tests/update_service_tests.cpp
+        src/update_service.cpp
+    )
+
+    target_include_directories(update_service_tests PRIVATE include src)
+
+    target_compile_definitions(update_service_tests PRIVATE
+        UNICODE
+        _UNICODE
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+    )
+
+    if(MSVC)
+        target_compile_options(update_service_tests PRIVATE /W4 /permissive- /EHsc /utf-8)
+    endif()
+
+    target_link_libraries(update_service_tests PRIVATE
+        winhttp
+        bcrypt
+    )
+
+    add_test(NAME update_service_tests COMMAND update_service_tests)
 
     add_executable(feedback_controller_tests
         tests/feedback_controller_tests.cpp

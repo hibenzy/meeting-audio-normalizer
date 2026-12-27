@@ -5,7 +5,9 @@
 #include "meeting_audio/preset_store.h"
 #include "meeting_audio/session_manager.h"
 #include "meeting_audio/version.h"
+#include "audio/audio_stats_accumulator.h"
 #include "gui_resources.h"
+#include "update_service.h"
 
 #include <Windows.h>
 #include <commdlg.h>
@@ -37,6 +39,8 @@ namespace {
 
 constexpr UINT WM_APP_TRAY = WM_APP + 1;
 constexpr UINT WM_APP_STATE = WM_APP + 2;
+constexpr UINT WM_APP_UPDATE_CHECK_COMPLETE = WM_APP + 3;
+constexpr UINT WM_APP_UPDATE_DOWNLOAD_COMPLETE = WM_APP + 4;
 constexpr UINT TIMER_REFRESH = 1;
 constexpr UINT TIMER_QUICK_GUIDE = 2;
 constexpr wchar_t kWindowClassName[] = L"MeetingAudioNormalizerWindow";
@@ -78,13 +82,16 @@ constexpr UINT ID_DIAGNOSTICS = 1021;
 constexpr UINT ID_AUTOSTART = 1022;
 constexpr UINT ID_UI_SCALE = 1023;
 constexpr UINT ID_VOICE_BAND_SETTINGS = 1024;
+constexpr UINT ID_CHECK_UPDATES = 1025;
 constexpr UINT ID_TRAY_OPEN = 2001;
 constexpr UINT ID_TRAY_START = 2002;
 constexpr UINT ID_TRAY_STOP = 2003;
 constexpr UINT ID_TRAY_EXIT = 2004;
 constexpr UINT ID_TRAY_ABOUT = 2005;
 constexpr UINT ID_TRAY_GUIDE = 2006;
+constexpr UINT ID_TRAY_CHECK_UPDATES = 2007;
 
+using meeting_audio::AudioStatsAccumulator;
 using meeting_audio::AudioSessionInfo;
 using meeting_audio::AudioStats;
 using meeting_audio::FeedbackControllerConfig;
@@ -96,6 +103,8 @@ using meeting_audio::SessionManager;
 using meeting_audio::SessionVolumeObservation;
 using meeting_audio::TargetMetric;
 using meeting_audio::VoiceBandSettings;
+
+using meeting_audio::updates::ReleaseInfo;
 
 struct Target {
     DWORD processId = 0;
@@ -143,77 +152,15 @@ struct UiSnapshot {
     std::wstring error;
 };
 
-class AudioStatsAccumulator {
-public:
-    void Reset() {
-        frames_ = 0;
-        sumSquares_ = 0.0;
-        peak_ = 0.0f;
-        hasNonSilentAudio_ = false;
-        momentaryLufs_ = -96.0f;
-        shortTermLufs_ = -96.0f;
-        momentaryLufsValid_ = false;
-        shortTermLufsValid_ = false;
-    }
-
-    void Add(const AudioStats& stats) {
-        if (stats.frames == 0) {
-            return;
-        }
-        if (stats.momentaryLufsValid) {
-            momentaryLufs_ = stats.momentaryLufs;
-            momentaryLufsValid_ = true;
-        }
-        if (stats.shortTermLufsValid) {
-            shortTermLufs_ = stats.shortTermLufs;
-            shortTermLufsValid_ = true;
-        }
-
-        frames_ += stats.frames;
-        if (!stats.silent) {
-            const float rms = std::pow(10.0f, stats.rmsDbfs / 20.0f);
-            sumSquares_ += static_cast<double>(rms) * rms * stats.frames;
-            peak_ = std::max(peak_, std::pow(10.0f, stats.peakDbfs / 20.0f));
-            hasNonSilentAudio_ = true;
-        }
-    }
-
-    AudioStats Finish() const {
-        AudioStats result;
-        result.frames = frames_ > std::numeric_limits<std::uint32_t>::max()
-            ? std::numeric_limits<std::uint32_t>::max()
-            : static_cast<std::uint32_t>(frames_);
-        result.momentaryLufs = momentaryLufs_;
-        result.shortTermLufs = shortTermLufs_;
-        result.momentaryLufsValid = momentaryLufsValid_;
-        result.shortTermLufsValid = shortTermLufsValid_;
-        if (frames_ == 0 || !hasNonSilentAudio_) {
-            return result;
-        }
-
-        const float rms = static_cast<float>(std::sqrt(sumSquares_ / frames_));
-        result.rmsDbfs = meeting_audio::LevelAnalyzer::LinearToDb(rms);
-        result.peakDbfs = meeting_audio::LevelAnalyzer::LinearToDb(peak_);
-        result.silent = false;
-        return result;
-    }
-
-private:
-    std::uint64_t frames_ = 0;
-    double sumSquares_ = 0.0;
-    float peak_ = 0.0f;
-    bool hasNonSilentAudio_ = false;
-    float momentaryLufs_ = -96.0f;
-    float shortTermLufs_ = -96.0f;
-    bool momentaryLufsValid_ = false;
-    bool shortTermLufsValid_ = false;
-};
-
 class GuiApp {
 public:
     explicit GuiApp(HINSTANCE instance, bool startHidden)
         : instance_(instance), startHidden_(startHidden) {}
     ~GuiApp() {
+        updateCancelRequested_ = true;
+        if (updateWorker_.joinable()) {
+            updateWorker_.join();
+        }
         StopNormalization();
         StopProbe();
     }
@@ -247,6 +194,10 @@ private:
     void ShowTrayMenu();
     void ShowQuickGuide();
     void ShowQuickGuidePrompt();
+    void CheckForUpdates();
+    void StartUpdateDownload(const ReleaseInfo& release);
+    void HandleUpdateCheckComplete();
+    void HandleUpdateDownloadComplete();
     bool LoadOrCreateQuickGuide();
     bool IsAutoStartEnabled() const;
     bool SetAutoStartEnabled(bool enabled) const;
@@ -294,6 +245,7 @@ private:
     HWND window_ = nullptr;
     HWND sessionCombo_ = nullptr;
     HWND titleLabel_ = nullptr;
+    HWND updateButton_ = nullptr;
     HWND targetAppNameLabel_ = nullptr;
     HWND controlModeLabel_ = nullptr;
     HWND targetSlider_ = nullptr;
@@ -357,14 +309,24 @@ private:
     std::vector<Target> targets_;
     std::thread worker_;
     std::thread probeWorker_;
+    std::thread updateWorker_;
     std::atomic_bool stopRequested_{false};
     std::atomic_bool running_{false};
     std::atomic_bool probeRunning_{false};
     std::atomic_bool stopProbeRequested_{false};
+    std::atomic_bool updateBusy_{false};
+    std::atomic_bool updateCancelRequested_{false};
     std::mutex snapshotMutex_;
+    std::mutex updateMutex_;
     std::mutex runtimeSettingsMutex_;
     RuntimeNormalizationSettings runtimeSettings_;
     UiSnapshot snapshot_;
+    bool updateSucceeded_ = false;
+    bool updateAvailable_ = false;
+    bool updateInstallerStarted_ = false;
+    ReleaseInfo updateRelease_;
+    std::wstring updateMessage_;
+    bool windowMoveSizeLoop_ = false;
     std::wstring startupSettingsStatus_;
     std::wstring quickGuideText_;
     bool quickGuideVisible_ = false;
@@ -400,6 +362,8 @@ std::filesystem::path QuickGuideFilePath() {
 std::wstring DefaultQuickGuideText() {
     return L"在应用工作状态下，将系统音量调整合适。\r\n"
            L"依次选择有声音的会议应用、检测3秒并设置目标、开始均衡。\r\n"
+           L"“均衡效果”中的RMS按检测间隔显示帧加权平均值。\r\n"
+           L"主窗口或托盘菜单可手动检查GitHub稳定版更新。\r\n"
            L"之后也可以更改“目标控制音量”调整。\r\n"
            L"停止均衡后，可以重新执行上述操作。";
 }
@@ -629,8 +593,16 @@ void GuiApp::ConstrainWindowPosition(WINDOWPOS* position) const {
     int y = moving ? position->y : current.top;
     int width = sizing ? position->cx : current.right - current.left;
     int height = sizing ? position->cy : current.bottom - current.top;
-    RECT proposed{x, y, x + width, y + height};
-    const HMONITOR monitor = MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST);
+    POINT monitorPoint{x + width / 2, y + height / 2};
+    // MonitorFromRect can keep selecting the source display until most of the
+    // window overlaps the destination, so use the drag cursor during move/size.
+    if (moving && windowMoveSizeLoop_) {
+        POINT cursor{};
+        if (GetCursorPos(&cursor)) {
+            monitorPoint = cursor;
+        }
+    }
+    const HMONITOR monitor = MonitorFromPoint(monitorPoint, MONITOR_DEFAULTTONEAREST);
     MONITORINFO monitorInfo{sizeof(MONITORINFO)};
     if (monitor == nullptr || !GetMonitorInfoW(monitor, &monitorInfo)) {
         return;
@@ -677,6 +649,10 @@ void GuiApp::CreateControls() {
         return control;
     };
     titleLabel_ = label(L"会议音量均衡", 20, 14, 280, 26);
+    updateButton_ = CreateWindowW(L"BUTTON", L"检查更新",
+        WS_CHILD | WS_VISIBLE, Scale(640), Scale(14), Scale(120), Scale(26),
+        window_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_CHECK_UPDATES)),
+        instance_, nullptr);
     targetAppNameLabel_ = label(L"目标应用", 20, 52, 70, 22);
     sessionCombo_ = CreateWindowW(L"COMBOBOX", nullptr,
         WS_CHILD | WS_VISIBLE | WS_VSCROLL | CBS_DROPDOWNLIST,
@@ -802,6 +778,7 @@ void GuiApp::ApplyFontsToControls() {
     for (HWND control : {sessionCombo_, targetMetricCombo_, targetSlider_, systemVolumeSlider_, sessionVolumeSlider_,
                          correctionSpeedSlider_, maxCorrectionSlider_, controlIntervalSlider_,
                          startButton_, probeButton_, stopButton_, applySettingsButton_, advancedButton_,
+                         updateButton_,
                          voiceBandSettingsButton_,
                          saveSettingsButton_, restoreSettingsButton_, refreshButton_,
                          diagnosticsButton_,
@@ -859,6 +836,7 @@ void GuiApp::LayoutControls() {
     visualizationRight_ = Scale(right);
 
     place(titleLabel_, 20, 14, 280, 26, true);
+    place(updateButton_, std::max(300, right - 120), 14, 120, 26, true);
     place(targetAppNameLabel_, 20, 52, 70, 22, true);
     place(sessionCombo_, 100, 48, std::max(80, refreshX - 10 - 100), 160, true);
     place(controlModeLabel_, kWindowMargin, 86, 70, 22, true);
@@ -1892,6 +1870,181 @@ void GuiApp::ShowAbout() {
         MB_OK | MB_ICONINFORMATION);
 }
 
+void GuiApp::CheckForUpdates() {
+    bool expectedIdle = false;
+    if (!updateBusy_.compare_exchange_strong(expectedIdle, true)) {
+        SetStatus(L"正在处理更新，请稍候。");
+        return;
+    }
+    if (updateWorker_.joinable()) {
+        updateWorker_.join();
+    }
+    updateCancelRequested_ = false;
+    SetWindowTextW(updateButton_, L"检查中...");
+    EnableWindow(updateButton_, FALSE);
+    SetStatus(L"正在连接 GitHub 检查稳定版更新...");
+    updateWorker_ = std::thread([this] {
+        ReleaseInfo release;
+        bool available = false;
+        bool succeeded = false;
+        std::wstring message;
+        try {
+            succeeded = meeting_audio::updates::CheckLatestRelease(
+                meeting_audio::kVersion, &updateCancelRequested_,
+                &release, &available, &message);
+        } catch (...) {
+            message = L"检查更新时发生错误。";
+        }
+        {
+            std::lock_guard lock(updateMutex_);
+            updateSucceeded_ = succeeded;
+            updateAvailable_ = available;
+            updateInstallerStarted_ = false;
+            updateRelease_ = std::move(release);
+            updateMessage_ = std::move(message);
+        }
+        PostMessageW(window_, WM_APP_UPDATE_CHECK_COMPLETE, 0, 0);
+    });
+}
+
+void GuiApp::HandleUpdateCheckComplete() {
+    if (updateWorker_.joinable()) {
+        updateWorker_.join();
+    }
+    updateBusy_ = false;
+    SetWindowTextW(updateButton_, L"检查更新");
+    EnableWindow(updateButton_, TRUE);
+
+    bool succeeded = false;
+    bool available = false;
+    ReleaseInfo release;
+    std::wstring message;
+    {
+        std::lock_guard lock(updateMutex_);
+        succeeded = updateSucceeded_;
+        available = updateAvailable_;
+        release = updateRelease_;
+        message = updateMessage_;
+    }
+    if (!succeeded) {
+        if (message.empty()) message = L"检查更新失败。";
+        SetStatus(message);
+        MessageBoxW(window_, message.c_str(), L"检查更新失败", MB_OK | MB_ICONERROR);
+        return;
+    }
+    if (!available) {
+        const std::wstring latestVersion(release.version.begin(), release.version.end());
+        const std::wstring result = release.version == meeting_audio::kVersion
+            ? std::format(L"当前已是最新稳定版 {}。", latestVersion)
+            : std::format(L"GitHub 当前最新稳定版是 {}。当前程序版本为 {}。",
+                latestVersion, meeting_audio::kVersionWide);
+        SetStatus(result);
+        MessageBoxW(window_, result.c_str(), L"检查更新", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    const std::wstring releaseVersion(release.version.begin(), release.version.end());
+    std::wstring prompt = std::format(
+        L"发现 Meeting Audio Normalizer 稳定版 {}。\n\n更新说明：\n{}\n\n"
+        L"是否下载、校验并安装此版本？",
+        releaseVersion,
+        release.notes.empty() ? L"此版本未提供更新说明。" : release.notes);
+    constexpr std::size_t kMaximumNotesCharacters = 3000;
+    if (prompt.size() > kMaximumNotesCharacters + 300) {
+        prompt.resize(kMaximumNotesCharacters + 300);
+        prompt += L"\n……";
+    }
+    const int answer = MessageBoxW(window_, prompt.c_str(), L"发现稳定版更新",
+        MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON1);
+    if (answer == IDYES) {
+        StartUpdateDownload(release);
+    } else {
+        SetStatus(L"已取消安装更新。");
+    }
+}
+
+void GuiApp::StartUpdateDownload(const ReleaseInfo& release) {
+    bool expectedIdle = false;
+    if (!updateBusy_.compare_exchange_strong(expectedIdle, true)) {
+        SetStatus(L"正在处理更新，请稍候。");
+        return;
+    }
+    if (updateWorker_.joinable()) {
+        updateWorker_.join();
+    }
+    updateCancelRequested_ = false;
+    SetWindowTextW(updateButton_, L"下载中...");
+    EnableWindow(updateButton_, FALSE);
+    SetStatus(std::format(L"正在下载并校验稳定版 {}...",
+        std::wstring(release.version.begin(), release.version.end())));
+    updateWorker_ = std::thread([this, release] {
+        bool succeeded = false;
+        std::wstring message;
+        try {
+            std::filesystem::path archivePath;
+            succeeded = meeting_audio::updates::DownloadAndVerifyRelease(
+                release, &updateCancelRequested_, &archivePath, &message);
+            if (succeeded && !updateCancelRequested_) {
+                std::wstring modulePath(32768, L'\0');
+                const DWORD moduleLength = GetModuleFileNameW(
+                    nullptr, modulePath.data(), static_cast<DWORD>(modulePath.size()));
+                if (moduleLength == 0 || moduleLength >= modulePath.size()) {
+                    succeeded = false;
+                    message = L"无法定位当前程序，不能安装更新。";
+                } else {
+                    const std::filesystem::path executablePath(
+                        modulePath.substr(0, moduleLength));
+                    const auto installerScript = executablePath.parent_path() /
+                        L"tools" / L"update_and_restart.ps1";
+                    succeeded = meeting_audio::updates::LaunchUpdateInstaller(
+                        installerScript, archivePath, executablePath.parent_path(),
+                        GetCurrentProcessId(), &message);
+                }
+            }
+        } catch (...) {
+            succeeded = false;
+            message = L"下载或启动更新安装程序时发生错误。";
+        }
+        {
+            std::lock_guard lock(updateMutex_);
+            updateSucceeded_ = succeeded;
+            updateInstallerStarted_ = succeeded;
+            updateMessage_ = succeeded
+                ? std::format(L"稳定版 {} 已下载并通过 SHA256 校验。",
+                    std::wstring(release.version.begin(), release.version.end()))
+                : std::move(message);
+        }
+        PostMessageW(window_, WM_APP_UPDATE_DOWNLOAD_COMPLETE, 0, 0);
+    });
+}
+
+void GuiApp::HandleUpdateDownloadComplete() {
+    if (updateWorker_.joinable()) {
+        updateWorker_.join();
+    }
+    updateBusy_ = false;
+    SetWindowTextW(updateButton_, L"检查更新");
+    EnableWindow(updateButton_, TRUE);
+    bool succeeded = false;
+    bool installerStarted = false;
+    std::wstring message;
+    {
+        std::lock_guard lock(updateMutex_);
+        succeeded = updateSucceeded_;
+        installerStarted = updateInstallerStarted_;
+        message = updateMessage_;
+    }
+    if (!succeeded || !installerStarted) {
+        SetStatus(message.empty() ? L"下载或安装更新失败。" : message);
+        MessageBoxW(window_, message.c_str(), L"更新失败", MB_OK | MB_ICONERROR);
+        return;
+    }
+    MessageBoxW(window_,
+        L"更新包已下载并通过 SHA256 校验。程序将关闭，由更新程序替换文件并重新启动。",
+        L"正在安装更新", MB_OK | MB_ICONINFORMATION);
+    DestroyWindow(window_);
+}
+
 bool GuiApp::LoadOrCreateQuickGuide() {
     const std::filesystem::path path = QuickGuideFilePath();
     const std::wstring defaultText = DefaultQuickGuideText();
@@ -2283,7 +2436,7 @@ void GuiApp::DrawVisualization(HDC hdc) {
         SetTextColor(hdc, RGB(35, 43, 52));
     };
 
-    drawCard(0, useLufs ? L"当前控制值" : L"实时 RMS",
+    drawCard(0, useLufs ? L"当前控制值" : L"区间 RMS",
         hasMeasurement ? std::format(L"{:.1f} {}", measuredLevel, useLufs ? L"LUFS" : L"dBFS") : L"--",
         hasMeasurement ? blue : gray);
     drawCard(1, L"Momentary LUFS", snapshot.momentaryLufsValid ? std::format(L"{:.1f}", snapshot.momentaryLufs) : L"--", snapshot.momentaryLufsValid ? blue : gray);
@@ -2905,9 +3058,12 @@ void GuiApp::WorkerMain(
             &existingError);
     };
 
-    auto nextControl = std::chrono::steady_clock::now();
-    auto nextProcessCheck = nextControl;
-    auto nextReplacementAttempt = nextControl;
+    const auto firstTick = std::chrono::steady_clock::now();
+    auto nextProcessCheck = firstTick;
+    auto nextReplacementAttempt = firstTick;
+    auto activeControlInterval =
+        std::chrono::milliseconds(initialSettings.controlIntervalMs);
+    auto nextControl = firstTick + activeControlInterval;
     AudioStats latest{};
     AudioStatsAccumulator statsWindow;
     while (!stopRequested_) {
@@ -2918,8 +3074,10 @@ void GuiApp::WorkerMain(
         engine.UpdateConfig(config);
         const auto liveControlInterval =
             std::chrono::milliseconds(liveSettings.controlIntervalMs);
-        if (nextControl > now + liveControlInterval) {
+        if (liveControlInterval != activeControlInterval) {
+            activeControlInterval = liveControlInterval;
             nextControl = now + liveControlInterval;
+            statsWindow.Reset();
         }
         if (capture == nullptr) {
             if (now >= nextReplacementAttempt) {
@@ -3180,6 +3338,7 @@ void GuiApp::ShowTrayMenu() {
     AppendMenuW(menu, MF_STRING | (running_ ? MF_GRAYED : 0), ID_TRAY_START, L"开始均衡");
     AppendMenuW(menu, MF_STRING | (running_ ? 0 : MF_GRAYED), ID_TRAY_STOP, L"停止并恢复");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, ID_TRAY_CHECK_UPDATES, L"检查更新");
     AppendMenuW(menu, MF_STRING, ID_TRAY_GUIDE, L"使用说明");
     AppendMenuW(menu, MF_STRING, ID_TRAY_ABOUT, L"关于");
     AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"退出");
@@ -3221,6 +3380,7 @@ LRESULT GuiApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             }
             break;
         case ID_REFRESH: RefreshTargets(); break;
+        case ID_CHECK_UPDATES: CheckForUpdates(); break;
         case ID_START: StartNormalization(); break;
         case ID_STOP: StopNormalization(); break;
         case ID_PROBE: ProbeSelectedTarget(); break;
@@ -3268,6 +3428,7 @@ LRESULT GuiApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         case ID_TRAY_OPEN: ShowWindowFromTray(); break;
         case ID_TRAY_START: StartNormalization(); break;
         case ID_TRAY_STOP: StopNormalization(); break;
+        case ID_TRAY_CHECK_UPDATES: CheckForUpdates(); break;
         case ID_TRAY_GUIDE: ShowQuickGuide(); break;
         case ID_TRAY_ABOUT: ShowAbout(); break;
         case ID_TRAY_EXIT: DestroyWindow(window_); break;
@@ -3285,6 +3446,12 @@ LRESULT GuiApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     case WM_APP_STATE:
         UpdateUi();
+        return 0;
+    case WM_APP_UPDATE_CHECK_COMPLETE:
+        HandleUpdateCheckComplete();
+        return 0;
+    case WM_APP_UPDATE_DOWNLOAD_COMPLETE:
+        HandleUpdateDownloadComplete();
         return 0;
     case WM_APP_TRAY:
         if (lParam == WM_LBUTTONDBLCLK) ShowWindowFromTray();
@@ -3308,6 +3475,12 @@ LRESULT GuiApp::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_WINDOWPOSCHANGING:
         ConstrainWindowPosition(reinterpret_cast<WINDOWPOS*>(lParam));
         return DefWindowProcW(window_, message, wParam, lParam);
+    case WM_ENTERSIZEMOVE:
+        windowMoveSizeLoop_ = true;
+        return 0;
+    case WM_EXITSIZEMOVE:
+        windowMoveSizeLoop_ = false;
+        return 0;
     case WM_DPICHANGED: {
         dpi_ = LOWORD(wParam);
         RecreateFonts();
