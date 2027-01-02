@@ -89,7 +89,7 @@ int main() {
     assert(std::abs(legacyPreset.correctionSpeedDbPerSecond - 3.0f) < 0.001f);
     assert(std::abs(legacyPreset.maxCorrectionMagnitudeDb - 36.0f) < 0.001f);
     assert(legacyPreset.controlIntervalMs == 500);
-    assert(std::abs(legacyPreset.silenceGateDbfs - (-72.0f)) < 0.001f);
+    assert(std::abs(legacyPreset.silenceGateDbfs - (-60.0f)) < 0.001f);
     assert(legacyPreset.uiScalePercent == 100);
     assert(legacyPreset.voiceBand.enabled);
     assert(legacyPreset.voiceBand.lowHz == 150);

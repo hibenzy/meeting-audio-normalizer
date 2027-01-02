@@ -98,8 +98,6 @@ bool LoadPreset(const std::wstring& path, Preset* preset, std::wstring* errorMes
         return false;
     }
     Preset loaded;
-    // Settings files created before the silence gate existed used -72 dBFS.
-    loaded.silenceGateDbfs = -72.0f;
     bool windowXSet = false;
     bool windowYSet = false;
     bool windowWidthSet = false;

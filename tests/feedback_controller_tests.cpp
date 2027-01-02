@@ -96,7 +96,7 @@ void TestCorrectionBounds() {
     assert(loud.shouldSetVolume);
 
     controller.Reset(0.5f);
-    const auto limitedBoost = controller.Update(MakeStats(-70.0f), start);
+    const auto limitedBoost = controller.Update(MakeStats(-50.0f), start);
     assert(std::abs(limitedBoost.correctionDb - 6.0206f) < 0.01f);
     assert(std::abs(limitedBoost.sessionScalar - 1.0f) < 0.001f);
     const auto loudAfterLimitedBoost = controller.Update(
@@ -194,7 +194,7 @@ void TestLowLevelNoiseFreezesAndResumes() {
 
 void TestSilenceGateCanBeConfigured() {
     meeting_audio::FeedbackControllerConfig config;
-    config.silenceGateDbfs = -60.0f;
+    assert(config.silenceGateDbfs == -60.0f);
     meeting_audio::FeedbackController controller(config);
     controller.Reset(0.5f);
     const auto start = Clock::now();

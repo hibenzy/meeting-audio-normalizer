@@ -2,7 +2,13 @@
 
 Windows 视频会议音量均衡 GUI/命令行应用。
 
-当前稳定版本：`1.1.0`。
+当前稳定版本：`1.1.1`。
+
+## 1.1.1 静音门限设置
+
+- 新建设置和缺少静音门限字段的旧设置默认使用 `-60 dBFS`，比旧默认提高 `12 dB`，减少无人说话时底噪触发音量调整。
+- 可在“高级设置”→“检测设置…”中调整静音门限，范围为 `-96` 至 `-24 dBFS`；确认后立即生效，点击“保存设置”保留。
+- 已明确保存的静音门限值继续保留；升级后可在“检测设置…”中改为 `-60 dBFS` 或其他合适值。
 
 ## 1.1.0 稳定版改进
 
@@ -191,4 +197,4 @@ powershell -ExecutionPolicy Bypass -File .\tools\validate_phase1.ps1
 
 程序目录下的 `MeetingAudioNormalizer.settings` 是固定设置文件。启动时如果文件存在，程序会把其中的设置读入界面；如果文件不存在，会自动创建默认文件：控制模式 RMS dBFS、系统音量 `100%`、目标会话音量 `50%`、调整速度 `3.0 dB/s`、最大调整量 `±36 dB`、检测间隔 `500 ms`、人声频段检测开启且范围为 `150–4000 Hz`。文件中已保存的设置继续生效；缺少的字段使用当前默认值。点击“保存设置”会覆盖该文件，点击“恢复设置”会重新读取该文件。滑块拖动会立即应用到 Windows 音量或运行中的均衡器；如果要把当前值持久化到设置文件，仍需点击“保存设置”。
 
-GUI 主窗口标题和托盘菜单中的“关于”均显示当前版本号。版本号和开发者信息位于 `include/meeting_audio/version.h`；修改后重新编译 Release 版本即可。发布新版本时，先执行 Release 构建和 CTest，再把新的 EXE、`README.md`、使用说明和 `tools\update_and_restart.ps1` 复制到 `dist\MeetingAudioNormalizer-v{版本号}-windows-x64`，生成带版本号的 ZIP 和 SHA-256 清单并附加到 GitHub Release。当前发布版本为 `1.1.0`。
+GUI 主窗口标题和托盘菜单中的“关于”均显示当前版本号。版本号和开发者信息位于 `include/meeting_audio/version.h`；修改后重新编译 Release 版本即可。发布新版本时，先执行 Release 构建和 CTest，再把新的 EXE、`README.md`、使用说明和 `tools\update_and_restart.ps1` 复制到 `dist\MeetingAudioNormalizer-v{版本号}-windows-x64`，生成带版本号的 ZIP 和 SHA-256 清单并附加到 GitHub Release。当前发布版本为 `1.1.1`。
