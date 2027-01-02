@@ -126,7 +126,7 @@ struct Target {
 struct RuntimeNormalizationSettings {
     TargetMetric targetMetric = TargetMetric::RmsDbfs;
     float targetLevel = -20.0f;
-    float silenceGateDbfs = -72.0f;
+    float silenceGateDbfs = -60.0f;
     float correctionSpeedDbPerSecond = 3.0f;
     float maxCorrectionMagnitudeDb = 36.0f;
     int controlIntervalMs = 500;
@@ -720,7 +720,7 @@ void GuiApp::CreateControls() {
     restoreSettingsButton_ = CreateWindowW(L"BUTTON", L"恢复设置",
         WS_CHILD | WS_VISIBLE, Scale(319), Scale(116), Scale(82), Scale(28),
         window_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_RESTORE_SETTINGS)), instance_, nullptr);
-    voiceBandSettingsButton_ = CreateWindowW(L"BUTTON", L"检测频段...",
+    voiceBandSettingsButton_ = CreateWindowW(L"BUTTON", L"检测设置...",
         WS_CHILD | WS_VISIBLE, Scale(282), Scale(116), Scale(108), Scale(28),
         window_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(ID_VOICE_BAND_SETTINGS)), instance_, nullptr);
     startButton_ = CreateWindowW(L"BUTTON", L"开始均衡",
@@ -1504,7 +1504,7 @@ void GuiApp::ShowVoiceBandSettingsDialog() {
         VoiceBandSettingsDialogProc,
         reinterpret_cast<LPARAM>(this));
     if (result == -1) {
-        SetStatus(L"无法打开人声频段设置窗口。");
+        SetStatus(L"无法打开检测设置窗口。");
     }
 }
 
@@ -1522,6 +1522,13 @@ INT_PTR CALLBACK GuiApp::VoiceBandSettingsDialogProc(
                 app->voiceBandSettings_.lowHz, FALSE);
             SetDlgItemInt(dialog, IDC_VOICE_BAND_HIGH_HZ,
                 app->voiceBandSettings_.highHz, FALSE);
+            float silenceGateDbfs = -60.0f;
+            {
+                std::lock_guard lock(app->runtimeSettingsMutex_);
+                silenceGateDbfs = app->runtimeSettings_.silenceGateDbfs;
+            }
+            SetDlgItemInt(dialog, IDC_SILENCE_GATE_DBFS,
+                static_cast<UINT>(std::lround(silenceGateDbfs)), TRUE);
             const BOOL enabled = app->voiceBandSettings_.enabled ? TRUE : FALSE;
             EnableWindow(GetDlgItem(dialog, IDC_VOICE_BAND_LOW_HZ), enabled);
             EnableWindow(GetDlgItem(dialog, IDC_VOICE_BAND_HIGH_HZ), enabled);
@@ -1546,22 +1553,33 @@ INT_PTR CALLBACK GuiApp::VoiceBandSettingsDialogProc(
             dialog, IDC_VOICE_BAND_LOW_HZ, &lowTranslated, FALSE);
         const UINT highHz = GetDlgItemInt(
             dialog, IDC_VOICE_BAND_HIGH_HZ, &highTranslated, FALSE);
+        BOOL silenceGateTranslated = FALSE;
+        const int silenceGateDbfs = static_cast<int>(GetDlgItemInt(
+            dialog, IDC_SILENCE_GATE_DBFS, &silenceGateTranslated, TRUE));
         if (!lowTranslated || !highTranslated || lowHz < 50 ||
-            highHz > 20000 || lowHz >= highHz) {
+            highHz > 20000 || lowHz >= highHz || !silenceGateTranslated ||
+            silenceGateDbfs < -96 || silenceGateDbfs > -24) {
             MessageBoxW(dialog,
-                L"请输入有效频段：50 Hz ≤ 低频截止 < 高频截止 ≤ 20000 Hz。",
-                L"频段设置无效", MB_OK | MB_ICONWARNING);
+                L"请输入有效频段（50 Hz ≤ 低频截止 < 高频截止 ≤ 20000 Hz）和静音门限（-96 至 -24 dBFS）。",
+                L"检测设置无效", MB_OK | MB_ICONWARNING);
             return TRUE;
         }
         app->voiceBandSettings_ = {
             IsDlgButtonChecked(dialog, IDC_VOICE_BAND_ENABLED) == BST_CHECKED,
             lowHz,
             highHz};
+        {
+            std::lock_guard lock(app->runtimeSettingsMutex_);
+            app->runtimeSettings_.silenceGateDbfs =
+                static_cast<float>(silenceGateDbfs);
+        }
         app->ApplyRuntimeSliderChanges();
-        app->SetStatus(app->voiceBandSettings_.enabled
-            ? std::format(L"人声频段检测已启用：{}–{} Hz；仅影响 RMS/LUFS 分析，不改变播放音频。",
-                lowHz, highHz)
-            : L"人声频段检测已关闭；恢复全频段 RMS/LUFS 分析。");
+        app->SetStatus(std::format(
+            L"检测设置已应用：静音门限 {:.0f} dBFS{}；点击“保存设置”可保留此值。",
+            static_cast<float>(silenceGateDbfs),
+            app->voiceBandSettings_.enabled
+                ? std::format(L"，人声频段 {}–{} Hz", lowHz, highHz)
+                : L"，使用全频段分析"));
         EndDialog(dialog, IDOK);
         return TRUE;
     }

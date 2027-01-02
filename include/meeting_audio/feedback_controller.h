@@ -21,7 +21,7 @@ struct FeedbackControllerConfig {
     TargetMetric targetMetric = TargetMetric::RmsDbfs;
     float targetDbfs = -20.0f;
     float targetLufs = -18.0f;
-    float silenceGateDbfs = -72.0f;
+    float silenceGateDbfs = -60.0f;
     float deadZoneDb = 0.75f;
     float minCorrectionDb = -36.0f;
     float maxCorrectionDb = 30.0f;
