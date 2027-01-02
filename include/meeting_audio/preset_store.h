@@ -12,7 +12,7 @@ struct Preset {
     int sessionVolumePercent = 50;
     float targetDbfs = -20.0f;
     float targetLufs = -18.0f;
-    float silenceGateDbfs = -72.0f;
+    float silenceGateDbfs = -60.0f;
     TargetMetric targetMetric = TargetMetric::RmsDbfs;
     int uiScalePercent = 100;
     float correctionSpeedDbPerSecond = 3.0f;

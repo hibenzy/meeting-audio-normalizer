@@ -33,7 +33,7 @@ void FeedbackController::SetConfig(FeedbackControllerConfig config) {
     config_.targetDbfs = std::clamp(config_.targetDbfs, -96.0f, 0.0f);
     config_.targetLufs = std::clamp(config_.targetLufs, -60.0f, 0.0f);
     config_.silenceGateDbfs = std::clamp(
-        ClampFinite(config_.silenceGateDbfs, -72.0f), -96.0f, -24.0f);
+        ClampFinite(config_.silenceGateDbfs, -60.0f), -96.0f, -24.0f);
     config_.deadZoneDb = std::max(0.0f, ClampFinite(config_.deadZoneDb, 0.75f));
     config_.minCorrectionDb = ClampFinite(config_.minCorrectionDb, -36.0f);
     config_.maxCorrectionDb = ClampFinite(config_.maxCorrectionDb, 30.0f);
